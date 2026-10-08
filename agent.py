@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import time
 
+import instr
 import tools
 from instr import payload_sha1, sha1_text
 
@@ -55,6 +56,7 @@ class AgentLoop:
         self.perms = perms
         self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms)
         self.session = session
+        self.use_cache = os.environ.get("AT_CACHE") == "1"   # 显式回放模式, 默认关
         self.messages = []
         if preload:
             self.messages = list(preload)   # resume: 旧会话消息原样搬入, 不再注系统提示词
@@ -123,19 +125,36 @@ class AgentLoop:
 
     # ------ Pieces ------
     def _call_llm(self):
-        """build → trace → send(带退避重试). 发出去的 payload 与回来的响应都全量落事件."""
+        """build → trace → send(带退避重试). 发出去的 payload 与回来的响应都全量落事件.
+        AT_CACHE=1 时先查回放缓存(同 payload 命中历史响应, 不发网络, usage 记账单列)."""
         payload = self.provider.build_payload(
             self.messages, tools=self.registry.schemas() or None)
         sha = payload_sha1(payload)
         self.bus.emit("llm_request", provider=self.provider.name,
                       model=self.provider.model, payload=payload, payload_sha1=sha)
+        if self.use_cache:
+            hit = instr.cache_get(sha)
+            if hit is not None:
+                try:
+                    result = self.provider._parse(hit, 0)
+                    result.cached = True
+                except Exception:
+                    result = None
+                if result is not None:
+                    self.bus.emit("llm_response", provider=self.provider.name,
+                                  model=self.provider.model, message=result.message,
+                                  usage=result.usage, finish_reason=result.finish_reason,
+                                  latency_ms=0, cached=True, _raw=hit)
+                    return result
         for attempt in range(RETRIES + 1):
             result = self.provider.send(payload)
             if result is not None:
+                if self.use_cache:
+                    instr.cache_put(sha, result.raw)
                 self.bus.emit("llm_response", provider=self.provider.name,
                               model=self.provider.model, message=result.message,
                               usage=result.usage, finish_reason=result.finish_reason,
-                              latency_ms=result.latency_ms, cached=False,
+                              latency_ms=result.latency_ms, cached=result.cached,
                               _raw=result.raw)
                 return result
             self.bus.emit("error", where="provider.send",

@@ -1,0 +1,7 @@
+{"type": "prompt", "text": "回放自检: 跑个 echo 并读 a.txt"}
+{"type": "setup", "files": {"a.txt": "line1\nline2\n"}}
+{"type": "ask", "answers": ["always"]}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"echo replay-ok\"}"}}]}}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]}}
+{"type": "step", "message": {"content": "自检通过: echo 输出 replay-ok, a.txt 两行."}}
+{"type": "expect", "iterations": 3, "tool_calls": 2, "final_text": "自检通过: echo 输出 replay-ok, a.txt 两行.", "perm_decisions": ["allow", "allow"], "asks_consumed": 1, "files_exist": ["a.txt"], "files_absent": [], "tool_oks": [true, true]}

@@ -1,0 +1,5 @@
+{"type": "prompt", "text": "发一个坏 JSON 参数的调用看护栏"}
+{"type": "ask", "answers": ["always"]}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "b1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\": \"echo x\""}}]}}
+{"type": "step", "message": {"content": "坏参数被拦下并回喂, 未执行任何命令."}}
+{"type": "expect", "iterations": 2, "tool_calls": 1, "final_contains": "坏参数", "perm_decisions": ["allow"], "asks_consumed": 1, "files_exist": [], "files_absent": [], "tool_oks": [false]}

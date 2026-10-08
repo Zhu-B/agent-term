@@ -1,0 +1,282 @@
+# -*- coding: utf-8 -*-
+"""_verify.py — 回放自证(M3): 剧本驱动真 agent loop, golden trace 逐字节 diff.
+
+家法(wechat-eye req.jsonl 灌 stdin 的升级版):
+  req/<场景>.jsonl 剧本 → FakeProvider(不联网) + 真工具(临时沙箱) + 真权限门 →
+  断言终态 → trace 归一化(剥 ts/latency/duration, 沙箱路径→<SB>) →
+  与 req/golden/<场景>.golden.jsonl 逐行 diff, 一模一样才过.
+
+确定性来源: FakeProvider 灭网络方差, 沙箱灭环境方差 —— loop/权限/事件序列
+逐字节可复现, 这是 trace-diff 能当回归判据的前提, 也是研究定位要的
+"可复现仪器"性质.
+
+场景文件行类型:
+  {"type":"prompt","text":...}                      本轮用户指令
+  {"type":"setup","files":{相对路径:内容}}           沙箱预置文件
+  {"type":"ask","answers":["deny"|"allow"|"always"]} 权限问答(按提问顺序消费)
+  {"type":"step","message":{assistant 消息}}          FakeProvider 剧本一步
+  {"type":"expect",...}                              终态断言
+
+用法:
+  python _verify.py                  # 全场景回归(golden 缺失时新建并标注 NEW)
+  python _verify.py --update-golden  # 刻意改了行为之后重铸 golden
+"""
+from __future__ import annotations
+
+import glob
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import agent
+import instr
+import perms as perms_mod
+import provider as provider_mod
+import session as session_mod
+from provider import ChatResult
+from tools import build_registry
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+REQ = os.path.join(BASE, "req")
+GOLDEN = os.path.join(REQ, "golden")
+# 归一化时剥掉的随机量: ts/latency/duration 天然随机; content_sha1 是对原始内容
+# (可能内嵌绝对路径)算的哈希, 路径归一救不了它, 当回归判据会假红 —— trace 里保留, 只是不 diff
+VOLATILE = {"ts", "latency_ms", "duration_ms", "content_sha1"}
+
+
+# ------ FakeProvider ------
+class FakeProvider(provider_mod.Provider):
+    """照剧本吐响应; 剧本耗尽 = 场景或实现有 bug, 大声失败.
+    继承真 Provider —— AT_CACHE 回放路径会调 self._parse(hit) 重构缓存响应,
+    假 provider 没有这方法的话命中也会被吞成 miss(实测踩过)."""
+
+    def __init__(self, steps, count_sends=False):
+        super().__init__("fake", {"base_url": "", "key_env": "AT_FAKE_KEY",
+                                  "model": "fake-model", "family": "test"})
+        self.available = True
+        self.steps = list(steps)
+        self.i = 0
+        self.sends = 0
+        self.count_sends = count_sends
+
+    def build_payload(self, messages, tools=None, **extra):
+        return {"model": self.model, "messages": messages, "tools": tools or []}
+
+    def send(self, payload):
+        if self.count_sends:
+            self.sends += 1
+        if self.i >= len(self.steps):
+            raise RuntimeError("剧本耗尽但 loop 还在要响应(场景或实现有 bug)")
+        msg = dict(self.steps[self.i])
+        self.i += 1
+        finish = "tool_calls" if msg.get("tool_calls") else "stop"
+        usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+        # raw 要长成真响应信封的形状: AT_CACHE 回放路径会拿它走 provider._parse
+        raw = {"choices": [{"message": {"role": "assistant", **msg},
+                            "finish_reason": finish}], "usage": usage}
+        return ChatResult(message={"role": "assistant", **msg},
+                          usage=usage, finish_reason=finish,
+                          latency_ms=3, raw=raw)
+
+
+# ------ Scenario ------
+def load_scenario(path):
+    prompt, setup, asks, steps, expect = "", {}, [], [], {}
+    with open(path, encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            d = json.loads(ln)
+            t = d.get("type")
+            if t == "prompt":
+                prompt = d["text"]
+            elif t == "setup":
+                setup.update(d.get("files") or {})
+            elif t == "ask":
+                asks.extend(d.get("answers") or [])
+            elif t == "step":
+                steps.append(d["message"])
+            elif t == "expect":
+                expect.update(d)
+    return {"name": os.path.splitext(os.path.basename(path))[0], "prompt": prompt,
+            "setup": setup, "asks": asks, "steps": steps, "expect": expect}
+
+
+def run_scenario(sc):
+    """跑一场. 返回 (归一化 trace 行, 断言结果 [(名,ok,详情)], 沙箱路径)."""
+    sb = tempfile.mkdtemp(prefix="at_v_")
+    for rel, content in sc["setup"].items():
+        fp = os.path.join(sb, rel.replace("/", os.sep))
+        if os.path.dirname(rel):
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    trace_path = os.path.join(sb, "trace.jsonl")
+    bus = instr.EventBus("v_" + sc["name"], [instr.jsonl_sink(trace_path)])
+    sess = session_mod.Session("v_" + sc["name"], os.path.join(sb, "session.jsonl"))
+    queue = list(sc["asks"])
+
+    def ask_fn(tool, args):
+        return queue.pop(0) if queue else "deny"
+
+    loop = agent.AgentLoop(FakeProvider(sc["steps"]), build_registry(), bus,
+                           sysprompt="verify", cwd=sb, session=sess,
+                           perms=perms_mod.Perms(ask_fn=ask_fn))
+    summary = loop.run_turn(sc["prompt"])
+
+    with open(trace_path, encoding="utf-8") as f:
+        events = [json.loads(ln) for ln in f if ln.strip()]
+    canon = [canon_line(ev, sb) for ev in events]
+
+    ex = sc["expect"]
+    results = []
+
+    def chk(name, cond, detail=""):
+        results.append((name, bool(cond), detail))
+
+    chk("iterations", summary.iterations == ex.get("iterations"),
+        "%s != %s" % (summary.iterations, ex.get("iterations")))
+    tcs = [e for e in events if e["type"] == "tool_call"]
+    chk("tool_calls", len(tcs) == ex.get("tool_calls"),
+        "%s != %s" % (len(tcs), ex.get("tool_calls")))
+    if "final_text" in ex:
+        chk("final_text", summary.final_text == ex["final_text"],
+            repr(summary.final_text))
+    if "final_contains" in ex:
+        chk("final_contains", ex["final_contains"] in summary.final_text,
+            repr(summary.final_text))
+    if "perm_decisions" in ex:
+        got = [e["data"]["decision"] for e in events if e["type"] == "perm_decision"]
+        chk("perm_decisions", got == ex["perm_decisions"], "%s != %s" % (got, ex["perm_decisions"]))
+    chk("asks_consumed", (len(sc["asks"]) - len(queue)) == ex.get("asks_consumed", len(sc["asks"])),
+        "剩 %d 未消费" % len(queue))
+    for rel in ex.get("files_exist", []):
+        chk("exist:%s" % rel, os.path.exists(os.path.join(sb, rel)))
+    for rel in ex.get("files_absent", []):
+        chk("absent:%s" % rel, not os.path.exists(os.path.join(sb, rel)))
+    if "tool_oks" in ex:
+        got = [e["data"]["ok"] for e in events if e["type"] == "tool_result"]
+        chk("tool_oks", got == ex["tool_oks"], "%s != %s" % (got, ex["tool_oks"]))
+
+    return canon, results, sb
+
+
+# ------ Normalize ------
+def canon_line(ev, sandbox):
+    """事件归一化: 剥随机键 + 沙箱路径(正反斜杠两种形态)替换成 <SB>, 再排序键输出."""
+    def strip(o):
+        if isinstance(o, dict):
+            return {k: strip(v) for k, v in sorted(o.items()) if k not in VOLATILE}
+        if isinstance(o, list):
+            return [strip(x) for x in o]
+        return o
+    s = json.dumps(strip(ev), ensure_ascii=False, sort_keys=True)
+    for variant in (sandbox, sandbox.replace("\\", "/")):
+        s = s.replace(variant, "<SB>")
+    return s
+
+
+# ------ Cache self-check ------
+def cache_selfcheck() -> list:
+    """AT_CACHE=1: 同 payload 第二次调用应命中缓存, provider.send 零调用."""
+    checks = []
+    cache_dir = tempfile.mkdtemp(prefix="at_v_cache_")
+    old = (os.environ.get("AT_CACHE"), os.environ.get("AT_CACHE_DIR"))
+    steps = [{"content": "缓存答案"}]
+    try:
+        os.environ["AT_CACHE"] = "1"
+        os.environ["AT_CACHE_DIR"] = cache_dir
+        outs = []
+        for _ in range(2):
+            fp = FakeProvider(steps, count_sends=True)
+            bus = instr.EventBus("v_cache", [])
+            loop = agent.AgentLoop(fp, build_registry(), bus, sysprompt="verify",
+                                   cwd=tempfile.gettempdir())
+            s = loop.run_turn("同一问题")
+            outs.append((s.final_text, fp.sends))
+        checks.append(("cache:二次 send=0", outs[0][1] == 1 and outs[1][1] == 0,
+                       "sends=%s,%s" % (outs[0][1], outs[1][1])))
+        checks.append(("cache:答案一致", outs[0][0] == outs[1][0] == "缓存答案", ""))
+    finally:
+        os.environ.pop("AT_CACHE", None)
+        if old[0] is not None:
+            os.environ["AT_CACHE"] = old[0]
+        os.environ.pop("AT_CACHE_DIR", None)
+        if old[1] is not None:
+            os.environ["AT_CACHE_DIR"] = old[1]
+        shutil.rmtree(cache_dir, ignore_errors=True)
+    return checks
+
+
+# ------ Main ------
+def main(argv):
+    update = "--update-golden" in argv
+    paths = sorted(glob.glob(os.path.join(REQ, "*.jsonl")))
+    if not paths:
+        print("req/ 里没有场景文件")
+        return 1
+    os.makedirs(GOLDEN, exist_ok=True)
+
+    n_fail = 0
+    print("== 回放回归(%d 个场景) ==" % len(paths))
+    for p in paths:
+        sc = load_scenario(p)
+        try:
+            canon, results, sb = run_scenario(sc)
+        except Exception as ex:
+            print("FAIL %-18s 跑挂: %s: %s" % (sc["name"], type(ex).__name__, ex))
+            n_fail += 1
+            continue
+        bad = [r for r in results if not r[1]]
+        gpath = os.path.join(GOLDEN, sc["name"] + ".golden.jsonl")
+        if update or not os.path.exists(gpath):
+            with open(gpath, "w", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(canon) + "\n")
+            status = "UPD" if update else "NEW"
+        else:
+            with open(gpath, encoding="utf-8") as f:
+                golden = [ln.rstrip("\n") for ln in f if ln.strip()]
+            status = "PASS" if golden == canon else "DIFF"
+        detail = ""
+        if bad:
+            detail += " 断言✗: " + ", ".join("%s(%s)" % (r[0], r[2]) for r in bad)
+        if status == "DIFF":
+            with open(gpath, encoding="utf-8") as f:
+                golden = [ln.rstrip("\n") for ln in f if ln.strip()]
+            for i in range(max(len(golden), len(canon))):
+                g = golden[i] if i < len(golden) else "<缺>"
+                c = canon[i] if i < len(canon) else "<缺>"
+                if g != c:
+                    detail += " 首个差异@事件%d:\n    golden: %s\n    now   : %s" % (
+                        i + 1, g[:160], c[:160])
+                    break
+        ok = (status in ("PASS", "NEW", "UPD")) and not bad
+        if not ok:
+            n_fail += 1
+            detail += " 沙箱保留: %s" % sb
+        else:
+            shutil.rmtree(sb, ignore_errors=True)
+        print("%-4s %-18s events=%-3d%s" % (status, sc["name"], len(canon), detail))
+
+    print("== AT_CACHE 回放缓存自检 ==")
+    for name, ok, detail in cache_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print()
+    if n_fail:
+        print("VERIFY FAILED: %d 项红" % n_fail)
+        return 1
+    print("VERIFY ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

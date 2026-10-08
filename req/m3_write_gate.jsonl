@@ -1,0 +1,6 @@
+{"type": "prompt", "text": "写三个文件, 第一个会被拒"}
+{"type": "ask", "answers": ["deny", "always"]}
+{"type": "step", "message": {"content": "先写两个", "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "write", "arguments": "{\"path\": \"gated.txt\", \"content\": \"被拒也活\"}"}}, {"id": "w2", "type": "function", "function": {"name": "write", "arguments": "{\"path\": \"ok.txt\", \"content\": \"过门\"}"}}]}}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "w3", "type": "function", "function": {"name": "write", "arguments": "{\"path\": \"ok2.txt\", \"content\": \"不再问\"}"}}]}}
+{"type": "step", "message": {"content": "写了 ok.txt 和 ok2.txt, gated.txt 被拒."}}
+{"type": "expect", "iterations": 3, "tool_calls": 3, "final_text": "写了 ok.txt 和 ok2.txt, gated.txt 被拒.", "perm_decisions": ["deny", "allow", "allow"], "asks_consumed": 2, "files_exist": ["ok.txt", "ok2.txt"], "files_absent": ["gated.txt"], "tool_oks": [false, true, true]}

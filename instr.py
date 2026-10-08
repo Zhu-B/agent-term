@@ -30,6 +30,35 @@ TRACE_DIR = os.path.join(RUN_DIR, "trace")
 RAW_DIR = os.path.join(TRACE_DIR, "raw")
 
 
+def _cache_dir() -> str:
+    """回放缓存目录. AT_CACHE_DIR 可重定向(_verify 自检用), 惰性取值."""
+    return os.environ.get("AT_CACHE_DIR") or os.path.join(RUN_DIR, "cache")
+
+
+def cache_get(sha: str):
+    """AT_CACHE=1 时按请求 payload sha1 取缓存的历史响应, 没有/坏文件都返回 None."""
+    path = os.path.join(_cache_dir(), sha + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def cache_put(sha: str, raw) -> None:
+    """历史响应按请求 sha1 落缓存(已存在不重写). 只在 AT_CACHE=1 时被调用."""
+    d = _cache_dir()
+    path = os.path.join(d, sha + ".json")
+    if os.path.exists(path):
+        return
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(raw, ensure_ascii=False, default=str))
+    except Exception:
+        pass  # 缓存写失败不伤主流程
+
+
 def payload_sha1(payload) -> str:
     """同 payload 识别键(家法: sort_keys + ensure_ascii=False)."""
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)

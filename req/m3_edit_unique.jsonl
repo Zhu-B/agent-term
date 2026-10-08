@@ -1,0 +1,8 @@
+{"type": "prompt", "text": "改 target.txt, 顺带展示 edit 护栏"}
+{"type": "setup", "files": {"target.txt": "hello world\n", "dup.txt": "aa\naa\n"}}
+{"type": "ask", "answers": ["allow", "allow"]}
+{"type": "step", "message": {"content": "先试 dup", "tool_calls": [{"id": "e1", "type": "function", "function": {"name": "edit", "arguments": "{\"path\": \"dup.txt\", \"old_string\": \"aa\", \"new_string\": \"bb\"}"}}]}}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "e2", "type": "function", "function": {"name": "edit", "arguments": "{\"path\": \"target.txt\", \"old_string\": \"hello world\", \"new_string\": \"hello replay\"}"}}]}}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "g1", "type": "function", "function": {"name": "grep", "arguments": "{\"pattern\": \"hello replay\", \"glob\": \"*.txt\"}"}}]}}
+{"type": "step", "message": {"content": "target 已改为 hello replay, dup 因多处命中未动."}}
+{"type": "expect", "iterations": 4, "tool_calls": 3, "final_contains": "hello replay", "perm_decisions": ["allow", "allow", "allow"], "asks_consumed": 2, "files_exist": ["target.txt", "target.txt.bak"], "files_absent": [], "tool_oks": [false, true, true]}

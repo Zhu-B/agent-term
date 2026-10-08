@@ -255,7 +255,8 @@ def _backup(path):
 
 
 def run_write(args, ctx):
-    path = _resolve(ctx, args.get("path") or args.get("file_path") or "")
+    orig = args.get("path") or args.get("file_path") or ""
+    path = _resolve(ctx, orig)
     content = args.get("content")
     if not path:
         return ToolRet(False, "missing 'path'")
@@ -267,12 +268,13 @@ def run_write(args, ctx):
     bak = _backup(path)
     with open(path, "w", encoding="utf-8", newline="") as f:
         f.write(content)
-    note = "旧文件已备份 %s" % bak if bak else "新建文件"
-    return ToolRet(True, "已写入 %s (%d 字符, %s)" % (path, len(content), note))
+    note = "旧文件已备份 %s.bak" % orig if bak else "新建文件"
+    return ToolRet(True, "已写入 %s (%d 字符, %s)" % (orig, len(content), note))
 
 
 def run_edit(args, ctx):
-    path = _resolve(ctx, args.get("path") or args.get("file_path") or "")
+    orig = args.get("path") or args.get("file_path") or ""
+    path = _resolve(ctx, orig)
     old = args.get("old_string")
     new = args.get("new_string", "")
     if not path:
@@ -284,17 +286,17 @@ def run_edit(args, ctx):
     if old == new:
         return ToolRet(False, "old_string 与 new_string 相同, 无需编辑")
     if not os.path.isfile(path):
-        return ToolRet(False, "no such file: %s" % path)
+        return ToolRet(False, "no such file: %s" % orig)
     try:
         with open(path, "r", encoding="utf-8") as f:
             text = f.read()
     except UnicodeDecodeError:
-        return ToolRet(False, "%s 不是 utf-8 文本, 拒绝盲改" % path)
+        return ToolRet(False, "%s 不是 utf-8 文本, 拒绝盲改" % orig)
     except OSError as ex:
         return ToolRet(False, "read failed: %s" % ex)
     count = text.count(old)
     if count == 0:
-        return ToolRet(False, "old_string 在 %s 中找不到(要求精确匹配含空白). 先 read 看原文再改." % path)
+        return ToolRet(False, "old_string 在 %s 中找不到(要求精确匹配含空白). 先 read 看原文再改." % orig)
     if count > 1:
         return ToolRet(False, "old_string 命中 %d 处, 必须唯一; 加长上下文再试" % count)
     _backup(path)
@@ -303,7 +305,7 @@ def run_edit(args, ctx):
         f.write(new_text)
     line_no = new_text[:new_text.index(new)].count("\n") + 1 if new else text[:text.index(old)].count("\n") + 1
     return ToolRet(True, "已替换 %s 第 %d 行附近 (%d 字符 → %d 字符, 旧文件已备份 .bak)"
-                   % (path, line_no, len(old), len(new)))
+                   % (orig, line_no, len(old), len(new)))
 
 
 WRITE = {

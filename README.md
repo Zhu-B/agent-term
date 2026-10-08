@@ -64,6 +64,20 @@ at.py(装配/入口)
 | `instr.py` | 事件总线 + trace 落盘; `_` 前缀私有字段不落盘; raw 响应按 sha1 去重另存 |
 | `usage.py` | token 记账: trace 即账本, 缓存命中单列 |
 
+## 测试
+
+```bash
+python _verify.py                  # 全场景回归, 零联网零花费
+python _verify.py --update-golden  # 刻意改了行为之后重铸 golden
+```
+
+`req/*.jsonl` 是剧本(FakeProvider 照着吐预设模型响应), 驱动**真** agent loop + **真**工具
+(临时沙箱) + **真**权限门跑完整轮; 断言终态(文件落没落盘/权限序列/配对), 事件轨迹归一化后与
+`req/golden/*.golden.jsonl` 逐字节 diff —— 全绿 = 平台没有退化. 加新场景 = 往 req/ 丢一个新
+jsonl, 首跑自动铸 golden.
+
+`AT_CACHE=1` 开回放缓存: 同 payload 命中历史响应不发网络(崩溃重放/实验省钱基线用), 默认关.
+
 ## 设计红线
 
 1. **key 只读环境变量**, 代码与 trace 里永远只有 env 名 —— 没设置就降级提示, 不崩
@@ -79,7 +93,7 @@ at.py(装配/入口)
 | M0 | agent 骨干: 事件总线 + provider 层 + 主循环 + bash/read | ✅ |
 | M1 | 交互 REPL + 会话持久化 + token 记账 + Ctrl+C 三态 | ✅ |
 | M2 | 权限门 + write/edit/grep/glob | ✅ |
-| M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) | |
+| M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) + AT_CACHE 回放缓存 | ✅ |
 | M4 | MCP client(可挂任意 stdio MCP server) | |
 | M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | |
 | M6 | SSE 流式 + Anthropic 协议适配器 + 实验旋钮注入缝 | |

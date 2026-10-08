@@ -45,13 +45,15 @@ def load_providers() -> dict:
 class ChatResult:
     """一次调用的规范形结果 —— 所有 provider 家差异在此抹平."""
 
-    def __init__(self, message, usage, finish_reason, latency_ms, raw, reasoning=None):
+    def __init__(self, message, usage, finish_reason, latency_ms, raw,
+                 reasoning=None, cached=False):
         self.message = message          # 规范形 assistant 消息(可能带 tool_calls)
         self.usage = usage              # {"prompt_tokens","completion_tokens","total_tokens"}
         self.finish_reason = finish_reason  # "stop" | "tool_calls" | "length" | ...
         self.latency_ms = latency_ms
         self.raw = raw                  # 原始响应 JSON 整体(插桩证据, 走 raw_sink 落盘)
         self.reasoning = reasoning      # DeepSeek-R1 系剥出来的 reasoning_content
+        self.cached = cached            # AT_CACHE 回放命中(usage 记账单列, 不混算)
 
 
 class Provider:

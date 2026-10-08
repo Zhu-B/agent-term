@@ -101,7 +101,8 @@ jsonl, 首跑自动铸 golden.
 ## 环境备注
 
 - Windows 11 + Python 3.13 首要测试环境; 代码保持 POSIX 可移植(tui 有 termios 后备)
-- bash 工具优先走 Git Bash(`bash -c`), 无 bash 的机器退回 cmd.exe
-- 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030
+- bash 工具选 bash 的顺序: PATH 里的**真 bash**(Git Bash 优先) → cmd.exe; **跳过 WSL 启动器**
+  (WindowsApps/System32 下的 bash.exe —— 它往 stderr 吐 UTF-16 的 WSL 警告会污染工具输出)
+- 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030, 行尾统一 LF
 
 Python ≥ 3.8(用了 walrus 之外的现代特性按 3.8 收敛; 3.13 实测).

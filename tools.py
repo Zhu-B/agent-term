@@ -124,10 +124,31 @@ def _decode_console(b: bytes) -> str:
         return b.decode(os.environ.get("AT_FALLBACK_ENCODING", "gb18030"), "replace")
 
 
+# WSL 启动器所在的目录名: 那个 bash.exe 是 WSL 的入口, 活在另一个文件系统世界,
+# 且启动时往 stderr 吐 UTF-16 的 WSL 警告(如 localhost 代理提示), 会污染每次工具
+# 输出(同事机器实测: echo 9B 变 145B, 回归网 DIFF 抓获) —— 选 bash 时跳过
+WSL_LAUNCHER_DIRS = {"windowsapps", "system32", "syswow64"}
+
+
+def _find_bash():
+    """PATH 顺序找真 bash(优先 Git Bash), 跳过 WSL 启动器; 找不到返回 None."""
+    for dir_ in os.environ.get("PATH", "").split(os.pathsep):
+        if not dir_:
+            continue
+        cand = os.path.join(dir_, "bash.exe")
+        if not os.path.isfile(cand):
+            continue
+        if os.path.basename(os.path.normpath(dir_)).lower() in WSL_LAUNCHER_DIRS:
+            continue
+        return cand
+    return None
+
+
 def _bash_argv(cmd):
     """有 Git Bash 就走它(POSIX 语法+通配符展开, Claude Code 在 Windows 同款做法);
-    argv 直传不经 shell, 免 cmd.exe 的引号/通配符两层坑. 没有才退回 cmd.exe."""
-    bash = shutil.which("bash")
+    argv 直传不经 shell, 免 cmd.exe 的引号/通配符两层坑. 只有 WSL 启动器或啥都
+    没有时才退回 cmd.exe."""
+    bash = _find_bash()
     if bash:
         return [bash, "-c", cmd], False
     return cmd, True  # shell=True → cmd.exe
@@ -155,6 +176,9 @@ def run_bash(args, ctx):
         return ToolRet(False, "timeout after %ds: %s" % (timeout, cmd[:200]))
     out = _decode_console(r.stdout or b"")
     err = _decode_console(r.stderr or b"")
+    # 行尾统一: cmd.exe 输出 CRLF, bash 是 LF —— 归一成 LF, 跨机器输出才一致
+    out = out.replace("\r\n", "\n")
+    err = err.replace("\r\n", "\n")
     if not use_shell and _WIN_BACKSLASH_PATH.search(cmd):
         # 给模型的纠错信号(E2E 实测: glm 拿 C:\Users 喂 bash -c, 反斜杠被当转义符吃掉)
         out += "\n(hint: 这台机器的 bash 会把反斜杠当转义符吃掉, Windows 路径请用" \

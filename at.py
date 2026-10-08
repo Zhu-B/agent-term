@@ -111,19 +111,25 @@ def after_turn(summary):
 
 
 # ------ Slash commands ------
-def _slash(text, st) -> str:
-    """处理 /命令. st 是 REPL 状态袋(loop/session/trace_path 可被 /resume /clear 重建).
-    返回 "exit" 表示退出 REPL."""
-    cmd = text.split()[0].lower()
+# 裸写整行命中也当命令(实测坑: 用户裸写 exit, 结果被当任务发给模型白烧 token);
+# 只有"整行恰好等于"才命中, "q learning 是什么" 这类带尾巴的不误杀
+BARE_COMMANDS = {"exit": "exit", "quit": "exit", "q": "exit",
+                 "help": "help", "usage": "usage", "resume": "resume",
+                 "clear": "clear"}
+
+
+def _slash(cmd, st) -> str:
+    """处理命令(已归一化的命令词). st 是 REPL 状态袋(loop/session/trace_path 可被
+    /resume /clear 重建). 返回 "exit" 表示退出 REPL."""
     p, args = st["provider"], st["args"]
-    if cmd in ("/exit", "/quit", "/q"):
+    if cmd in ("exit", "quit", "q"):
         return "exit"
-    if cmd == "/help":
-        print("命令: /usage 本会话token账  /resume 续上一会话  /clear 新会话  "
-              "/exit 退出(或双击 Ctrl+C)")
-    elif cmd == "/usage":
+    if cmd == "help":
+        print("命令: usage 本会话token账 · resume 续上一会话 · clear 新会话 · "
+              "exit 退出(或双击 Ctrl+C). 斜杠 /usage 和裸写 usage 都行")
+    elif cmd == "usage":
         print(usage_mod.report_for_session(st["trace_path"]))
-    elif cmd == "/resume":
+    elif cmd == "resume":
         try:
             files = sorted(f for f in os.listdir(session_mod.SESSIONS_DIR)
                            if f.endswith(".jsonl"))
@@ -147,7 +153,7 @@ def _slash(text, st) -> str:
                                      cwd=st["cwd"], session=st["session"], preload=msgs)
         print("已续上 %s(%d 条消息) · trace %s"
               % (cands[-1], len(msgs), st["trace_path"]))
-    elif cmd == "/clear":
+    elif cmd == "clear":
         sess_new = session_mod.Session.new(cwd=st["cwd"])
         sess_new.meta(provider=p.name, model=p.model, event="clear_in_repl")
         st["session"] = sess_new
@@ -192,8 +198,14 @@ def repl(p, args, editor_factory=None):
             text = line.strip()
             if not text:
                 continue
-            if text.startswith("/"):
-                if _slash(text, st) == "exit":
+            cmd = None
+            first = text.split()[0].lower()
+            if first.startswith("/"):
+                cmd = first[1:] or None          # /usage → usage
+            elif text.lower() in BARE_COMMANDS:  # 裸写整行命中 → 命令
+                cmd = BARE_COMMANDS[text.lower()]
+            if cmd:
+                if _slash(cmd, st) == "exit":
                     break
                 continue
             try:

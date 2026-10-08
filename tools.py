@@ -12,6 +12,8 @@
 """
 from __future__ import annotations
 
+import fnmatch
+import glob as globmod
 import json
 import os
 import re
@@ -48,6 +50,9 @@ class ToolRegistry:
     def register(self, tool):
         self.tools[tool["name"]] = tool
 
+    def get(self, name):
+        return self.tools.get(name)
+
     def schemas(self):
         """转 OpenAI tools 参数. 调用方注意: 返回空列表时整键不发(见 provider.build_payload)."""
         return [{"type": "function",
@@ -62,22 +67,30 @@ class ToolRegistry:
         if tool is None:
             return ToolRet(False, "unknown tool: %s (可用工具: %s)"
                            % (name, ", ".join(sorted(self.tools))))
-        if isinstance(args_raw, str):
-            s = args_raw.strip()
-            try:
-                args = json.loads(s) if s else {}
-            except Exception:
-                return ToolRet(False, "arguments 不是合法 JSON: %r" % args_raw[:200])
-        elif isinstance(args_raw, dict):
-            args = args_raw
-        else:
-            args = {}
-        if not isinstance(args, dict):
-            return ToolRet(False, "arguments 必须是 JSON 对象: %r" % args_raw[:200])
+        ok, args = parse_args(args_raw)
+        if not ok:
+            return ToolRet(False, "arguments 不是合法 JSON 对象: %r" % args_raw[:200])
         try:
             return tool["run"](args, ctx)
         except Exception as ex:
             return ToolRet(False, "tool crashed: %s: %s" % (type(ex).__name__, ex))
+
+
+def parse_args(args_raw):
+    """宽容解析工具 arguments → (ok, dict). agent 层问权限也用它拿 args 做展示."""
+    if isinstance(args_raw, str):
+        s = args_raw.strip()
+        try:
+            args = json.loads(s) if s else {}
+        except Exception:
+            return False, {}
+    elif isinstance(args_raw, dict):
+        args = args_raw
+    else:
+        args = {}
+    if isinstance(args, dict):
+        return True, args
+    return False, {}
 
 
 # ------ Helpers ------
@@ -232,8 +245,229 @@ READ = {
 }
 
 
+# ------ Tool: write / edit ------
+def _backup(path):
+    """写前备份(path.bak, 已有 .bak 就覆盖). 家法: 改文件永远留退路."""
+    if os.path.exists(path):
+        shutil.copy2(path, path + ".bak")
+        return path + ".bak"
+    return None
+
+
+def run_write(args, ctx):
+    path = _resolve(ctx, args.get("path") or args.get("file_path") or "")
+    content = args.get("content")
+    if not path:
+        return ToolRet(False, "missing 'path'")
+    if not isinstance(content, str):
+        return ToolRet(False, "missing 'content' (string)")
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    bak = _backup(path)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    note = "旧文件已备份 %s" % bak if bak else "新建文件"
+    return ToolRet(True, "已写入 %s (%d 字符, %s)" % (path, len(content), note))
+
+
+def run_edit(args, ctx):
+    path = _resolve(ctx, args.get("path") or args.get("file_path") or "")
+    old = args.get("old_string")
+    new = args.get("new_string", "")
+    if not path:
+        return ToolRet(False, "missing 'path'")
+    if not isinstance(old, str) or not old:
+        return ToolRet(False, "missing 'old_string' (非空 string, 要精确唯一匹配的原文)")
+    if not isinstance(new, str):
+        return ToolRet(False, "'new_string' 必须是 string")
+    if old == new:
+        return ToolRet(False, "old_string 与 new_string 相同, 无需编辑")
+    if not os.path.isfile(path):
+        return ToolRet(False, "no such file: %s" % path)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except UnicodeDecodeError:
+        return ToolRet(False, "%s 不是 utf-8 文本, 拒绝盲改" % path)
+    except OSError as ex:
+        return ToolRet(False, "read failed: %s" % ex)
+    count = text.count(old)
+    if count == 0:
+        return ToolRet(False, "old_string 在 %s 中找不到(要求精确匹配含空白). 先 read 看原文再改." % path)
+    if count > 1:
+        return ToolRet(False, "old_string 命中 %d 处, 必须唯一; 加长上下文再试" % count)
+    _backup(path)
+    new_text = text.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(new_text)
+    line_no = new_text[:new_text.index(new)].count("\n") + 1 if new else text[:text.index(old)].count("\n") + 1
+    return ToolRet(True, "已替换 %s 第 %d 行附近 (%d 字符 → %d 字符, 旧文件已备份 .bak)"
+                   % (path, line_no, len(old), len(new)))
+
+
+WRITE = {
+    "name": "write",
+    "description": ("把整份内容写入文件(utf-8, 覆盖式). 覆盖已有文件前自动备份为 <path>.bak. "
+                    "适合新建文件或整文件重写; 局部修改请用 edit(精确替换, 更省 token). "
+                    "相对路径相对当前工作目录."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "目标文件路径"},
+            "content": {"type": "string", "description": "完整文件内容"},
+        },
+        "required": ["path", "content"],
+    },
+    "risk": "write",
+    "run": run_write,
+}
+
+EDIT = {
+    "name": "edit",
+    "description": ("在文件里做一处精确文本替换: old_string 必须与原文完全一致(含缩进/空白)且全文件唯一, "
+                    "命中 0 处或多处都会报错并说明. 改前自动备份 .bak. "
+                    "改代码片段/配置行用它, 别整文件重写."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "目标文件路径"},
+            "old_string": {"type": "string", "description": "要被替换的原文(精确匹配, 须唯一)"},
+            "new_string": {"type": "string", "description": "替换成的文本(空串=删除)"},
+        },
+        "required": ["path", "old_string", "new_string"],
+    },
+    "risk": "write",
+    "run": run_edit,
+}
+
+
+# ------ Tool: grep / glob ------
+SKIP_DIRS = {"run", "__pycache__", ".git", "node_modules", ".venv", "dist"}
+SKIP_SUFFIX = (".exe", ".dll", ".png", ".jpg", ".zip", ".pyc", ".pdf", ".xlsx")
+
+
+def _iter_files(root, glob_filter=None):
+    """遍历 root 下文本文件(跳过 SKIP_DIRS/二进制后缀/大文件), 或 root 本身是文件时就它一个."""
+    if os.path.isfile(root):
+        yield root
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fn in sorted(filenames):
+            if fn.endswith(SKIP_SUFFIX):
+                continue
+            if glob_filter and not fnmatch.fnmatch(fn, glob_filter):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(full) > 4 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            yield full
+
+
+def run_grep(args, ctx):
+    pattern = args.get("pattern") or ""
+    if not pattern:
+        return ToolRet(False, "missing 'pattern' (正则)")
+    root = _resolve(ctx, args.get("path") or ".")
+    glob_filter = args.get("glob") or None
+    ignore_case = bool(args.get("ignore_case", False))
+    try:
+        max_results = min(int(args.get("max_results", 200)), 1000)
+    except (TypeError, ValueError):
+        max_results = 200
+    try:
+        rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    except re.error as ex:
+        return ToolRet(False, "正则错误: %s" % ex)
+    if not os.path.exists(root):
+        return ToolRet(False, "no such path: %s" % root)
+    base = os.path.dirname(root) if os.path.isfile(root) else root
+    hits, truncated = [], False
+    for full in _iter_files(root, glob_filter):
+        rel = os.path.relpath(full, base)
+        try:
+            with open(full, "rb") as f:
+                if b"\x00" in f.read(1024):
+                    continue  # 二进制
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f, 1):
+                    if rx.search(line):
+                        hits.append("%s:%d:%s" % (rel, i, line.strip()[:200]))
+                        if len(hits) >= max_results:
+                            truncated = True
+                            break
+        except OSError:
+            continue
+        if truncated:
+            break
+    if not hits:
+        return ToolRet(True, "(无匹配: pattern=%s root=%s)" % (pattern, root))
+    return ToolRet(True, "\n".join(hits), truncated)
+
+
+def run_glob(args, ctx):
+    pattern = args.get("pattern") or ""
+    if not pattern:
+        return ToolRet(False, "missing 'pattern' (如 '*.py' 或 '**/*.md')")
+    root = _resolve(ctx, args.get("path") or ".")
+    if not os.path.isdir(root):
+        return ToolRet(False, "no such dir: %s" % root)
+    rels = []
+    for m in globmod.glob(os.path.join(root, pattern), recursive=True):
+        rel = os.path.relpath(m, root)
+        parts = rel.split(os.sep)
+        if any(p in SKIP_DIRS for p in parts[:-1]):   # 跳过 run/.git 等, 与 grep 同规矩
+            continue
+        rels.append(rel)
+    rels.sort()
+    if not rels:
+        return ToolRet(True, "(无匹配: %s)" % pattern)
+    clipped, truncated = _clip("\n".join(rels), head=500, tail=0, max_chars=32000)
+    return ToolRet(True, clipped, truncated or len(rels) > 500)
+
+
+GREP = {
+    "name": "grep",
+    "description": ("在目录(或单文件)里按正则搜文本, 返回 文件:行号:内容. 默认搜当前工作目录, "
+                    "可用 glob 参数过滤文件名(如 '*.py'), ignore_case 忽略大小写. "
+                    "自动跳过 run/__pycache__/.git/二进制/大文件. 最多返回 200 条(可调)."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "正则表达式"},
+            "path": {"type": "string", "description": "搜索根路径, 默认当前目录"},
+            "glob": {"type": "string", "description": "文件名过滤, 如 '*.py'"},
+            "ignore_case": {"type": "boolean", "description": "忽略大小写, 默认 false"},
+            "max_results": {"type": "integer", "description": "最大条数, 默认 200, 上限 1000"},
+        },
+        "required": ["pattern"],
+    },
+    "risk": "read",
+    "run": run_grep,
+}
+
+GLOB = {
+    "name": "glob",
+    "description": "按通配符列文件路径, 如 '*.py'(当前层) 或 '**/*.md'(递归). 返回排序后的相对路径列表.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string", "description": "通配符, 支持 ** 递归"},
+            "path": {"type": "string", "description": "根目录, 默认当前目录"},
+        },
+        "required": ["pattern"],
+    },
+    "risk": "read",
+    "run": run_glob,
+}
+
+
 # ------ Register ------
-BUILTIN = [BASH, READ]
+BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB]
 
 
 def build_registry(tools=None):

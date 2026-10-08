@@ -18,6 +18,7 @@ Windows 三坑的对付:
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 import unicodedata
@@ -218,6 +219,31 @@ class LineEditor:
         col = display_width(self.prompt) + display_width(text[:pos]) + 1
         self.w.write("\x1b[%dG" % col)
         self.w.flush()
+
+
+# ------ Permission confirm(M2) ------
+def confirm(tool, args) -> str:
+    """权限确认框. 返回 "allow" | "always" | "deny". 回车/无效输入=拒绝(安全默认);
+    Ctrl+C 不在这里接 —— 让它冒泡给 run_turn 当"拒绝并中断整轮"处理."""
+    name = tool.get("name", "?")
+    if name == "bash":
+        detail = str(args.get("command") or "")[:80]
+    elif name in ("write", "edit"):
+        detail = str(args.get("path") or args.get("file_path") or "")
+    else:
+        detail = json.dumps(args, ensure_ascii=False)[:80] if args else ""
+    print(YELLOW + BOLD + "⚠ %s %s" % (name, detail) + RST, flush=True)
+    while True:
+        try:
+            ans = input(YELLOW + "[y]允许 [a]本会话总允许 [n]拒绝(回车): " + RST).strip().lower()
+        except EOFError:
+            return "deny"
+        if ans in ("y", "yes"):
+            return "allow"
+        if ans == "a":
+            return "always"
+        if ans in ("", "n", "no"):
+            return "deny"
 
 
 # ------ Console prep(Windows) ------

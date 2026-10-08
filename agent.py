@@ -46,13 +46,14 @@ class TurnSummary:
 
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
-                 cwd=None, session=None, preload=None):
+                 cwd=None, session=None, preload=None, perms=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
         self.max_iters = max_iters
         self.abort = AbortFlag()
-        self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort)
+        self.perms = perms
+        self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms)
         self.session = session
         self.messages = []
         if preload:
@@ -152,7 +153,7 @@ class AgentLoop:
             args_raw = fn.get("arguments") or ""
             self.bus.emit("tool_call", name=name, args_raw=args_raw, call_id=call_id)
             t0 = time.time()
-            ret = self.registry.dispatch(name, args_raw, self.ctx)
+            ret = self._gate_and_dispatch(name, args_raw)
             duration_ms = int((time.time() - t0) * 1000)
             self.bus.emit("tool_result", call_id=call_id, ok=ret.ok,
                           content_len=len(ret.content), content_sha1=sha1_text(ret.content),
@@ -164,6 +165,19 @@ class AgentLoop:
             if self.abort.stop:
                 return True
         return False
+
+    def _gate_and_dispatch(self, name, args_raw):
+        """M2 权限门: 过门才执行; 拒绝不是异常 —— 拒绝消息作为 error ToolRet 回喂模型自纠."""
+        if self.perms is None:
+            return self.registry.dispatch(name, args_raw, self.ctx)
+        tool = self.registry.get(name) or {"name": name, "risk": "write"}
+        _, parsed = tools.parse_args(args_raw)
+        verdict, by = self.perms.decide(tool, parsed)
+        self.bus.emit("perm_decision", name=name, decision=verdict, allowed_by=by)
+        if verdict == "allow":
+            return self.registry.dispatch(name, args_raw, self.ctx)
+        return tools.ToolRet(False, "权限拒绝(%s): 本次 %s 调用未被允许. "
+                                  "不要原样重试, 换只读途径或向用户说明." % (by, name))
 
     def _fixup_after_interrupt(self):
         """中断后修消息列: 未配对的 tool_call 补 aborted, 收尾一条 assistant 说明."""

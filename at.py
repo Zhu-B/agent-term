@@ -32,6 +32,7 @@ except Exception:
 
 import agent
 import instr
+import perms as perms_mod
 import provider as provider_mod
 import session as session_mod
 import tui
@@ -40,12 +41,13 @@ from tools import build_registry
 
 HISTORY_PATH = os.path.join(instr.RUN_DIR, "history.txt")
 
-# M1 的极简系统提示词(prompts.py 完整版是 M5 的活: 环境块 + AGENT.md 注入)
+# M2 的极简系统提示词(prompts.py 完整版是 M5 的活: 环境块 + AGENT.md 注入)
 SYSPROMPT = (
     "你是 agent-term, 一个运行在 Windows 终端里的 agent. 可用工具: "
-    "bash(执行命令, cmd.exe 语法) 和 read(读文件, 带行号). "
-    "做事优先用工具核实事实, 不要凭记忆猜; 工具报错就换姿势重试. "
-    "最终回答用中文, 简洁直接."
+    "bash(执行命令, POSIX 语法) / read(读文件带行号) / write(写文件, 整文件覆盖) / "
+    "edit(精确唯一替换) / grep(正则搜文本) / glob(通配符找文件). "
+    "做事优先用工具核实事实, 不要凭记忆猜; 工具报错就按报错说明换姿势重试; "
+    "权限被拒就不要原样重试, 换只读途径或向用户说明. 最终回答用中文, 简洁直接."
 )
 
 
@@ -77,7 +79,7 @@ def pick_provider(providers, want):
 
 
 # ------ Assembly ------
-def make_session_and_loop(p, args, mode, preload=None):
+def make_session_and_loop(p, args, mode, preload=None, perms=None):
     """会话 + 总线 + 循环的一次性装配(REPL 的 /resume /clear 也走这里重建)."""
     cwd = args.cwd or os.getcwd()
     if getattr(args, "resume", None) and session_mod.Session.latest():
@@ -91,7 +93,7 @@ def make_session_and_loop(p, args, mode, preload=None):
                           instr.jsonl_sink(trace_path),
                           instr.plain_sink() if args.plain else tui.render_sink()])
     loop = agent.AgentLoop(p, build_registry(), bus, sysprompt=SYSPROMPT,
-                           cwd=cwd, session=sess, preload=preload)
+                           cwd=cwd, session=sess, preload=preload, perms=perms)
     return sess, trace_path, bus, loop
 
 
@@ -150,7 +152,8 @@ def _slash(cmd, st) -> str:
                                     instr.jsonl_sink(st["trace_path"]),
                                     instr.plain_sink() if args.plain else tui.render_sink()])
         st["loop"] = agent.AgentLoop(p, build_registry(), st["bus"], sysprompt=SYSPROMPT,
-                                     cwd=st["cwd"], session=st["session"], preload=msgs)
+                                     cwd=st["cwd"], session=st["session"], preload=msgs,
+                                     perms=st.get("perms"))
         print("已续上 %s(%d 条消息) · trace %s"
               % (cands[-1], len(msgs), st["trace_path"]))
     elif cmd == "clear":
@@ -163,7 +166,8 @@ def _slash(cmd, st) -> str:
                                     instr.jsonl_sink(st["trace_path"]),
                                     instr.plain_sink() if args.plain else tui.render_sink()])
         st["loop"] = agent.AgentLoop(p, build_registry(), st["bus"], sysprompt=SYSPROMPT,
-                                     cwd=st["cwd"], session=sess_new)
+                                     cwd=st["cwd"], session=sess_new,
+                                     perms=st.get("perms"))
         print("新会话 %s" % sess_new.sid)
     else:
         print("未知命令 %s, /help 看清单" % cmd)
@@ -173,9 +177,10 @@ def _slash(cmd, st) -> str:
 # ------ REPL ------
 def repl(p, args, editor_factory=None):
     """交互主循环. editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty 全链路测."""
-    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="repl")
+    perms = perms_mod.Perms(ask_fn=tui.confirm)   # 交互模式: 写/执行类弹确认框
+    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="repl", perms=perms)
     st = {"provider": p, "args": args, "session": sess, "trace_path": trace_path,
-          "bus": bus, "loop": loop, "cwd": args.cwd or os.getcwd()}
+          "bus": bus, "loop": loop, "perms": perms, "cwd": args.cwd or os.getcwd()}
 
     hist = [] if editor_factory else tui.load_history(HISTORY_PATH)
     editor = (editor_factory() if editor_factory
@@ -228,7 +233,9 @@ def run_oneshot(providers, args):
     p = pick_provider(providers, args.provider)
     if args.model:
         p.model = args.model
-    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="oneshot")
+    # one-shot 无 stdin 可问人: 默认全拒写/执行(安全), --yes 才放行
+    perms = perms_mod.Perms(auto="allow" if args.yes else "deny")
+    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="oneshot", perms=perms)
     t0 = time.time()
     summary = loop.run_turn(args.prompt)
     wall = time.time() - t0
@@ -257,6 +264,8 @@ def main(argv=None):
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
     ap.add_argument("--plain", action="store_true", help="无色降级渲染(调试/管道)")
+    ap.add_argument("--yes", action="store_true",
+                    help="one-shot 模式自动放行写/执行类工具(默认全拒, 拒绝消息会回喂模型)")
     args = ap.parse_args(argv)
 
     providers = provider_mod.load_providers()

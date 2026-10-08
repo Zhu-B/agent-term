@@ -26,6 +26,20 @@ python at.py --list         # 看各 provider 死活
 
 可用 provider(见 `providers.example.json`): DeepSeek / Qwen(百炼兼容) / GLM(智谱) / SiliconFlow / OpenRouter, 全走 OpenAI 兼容协议. 选家顺序: `--provider` 参数 > `AT_PROVIDER` env > 配置文件顺序里第一个有 key 的.
 
+## 换模型 / 换 key
+
+```bash
+# 临时换(只影响这一次运行): --model 换档位, --provider 换家
+python at.py --model glm-4.6 "任务"
+python at.py --provider deepseek --model deepseek-chat
+
+# 换默认档位: 编辑你本地的 providers.json, 改对应家的 "model" 字段
+#   (本地没有就 copy providers.example.json providers.json 后改, 本地文件被 gitignore)
+
+# 换 key: setx ZHIPU_API_KEY <新key>   (新开终端生效; 每家的环境变量名见 example 配置的 key_env 字段)
+#   key 只存环境变量 —— 代码 / trace / 会话文件 / 仓库 全都不落盘
+```
+
 ## 架构
 
 ```
@@ -64,7 +78,7 @@ at.py(装配/入口)
 |---|---|---|
 | M0 | agent 骨干: 事件总线 + provider 层 + 主循环 + bash/read | ✅ |
 | M1 | 交互 REPL + 会话持久化 + token 记账 + Ctrl+C 三态 | ✅ |
-| M2 | 权限门 + write/edit/grep/glob | 开发中 |
+| M2 | 权限门 + write/edit/grep/glob | ✅ |
 | M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) | |
 | M4 | MCP client(可挂任意 stdio MCP server) | |
 | M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | |

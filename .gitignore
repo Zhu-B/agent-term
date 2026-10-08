@@ -1,0 +1,13 @@
+# 运行时数据: 会话记录/trace/缓存/历史 —— 含本机路径与对话内容, 绝不入库
+run/
+
+# 本地真实 provider 配置(示例见 providers.example.json, 真配置各人自备)
+providers.json
+
+# Python
+__pycache__/
+*.pyc
+
+# 日志与临时
+*.log
+*.tmp

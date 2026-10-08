@@ -1,0 +1,79 @@
+# agent-term
+
+类 Claude Code 的终端 agent 平台 —— **纯 Python 标准库, 零第三方依赖**, 一个目录读完全部源码.
+
+三个定位:
+
+- **学习复刻** —— 每个模块对应 Claude Code 的一个真实子系统(agent loop / 工具系统 / MCP client / 权限门 / 会话持久化 / 系统提示词组装)
+- **日常主力** —— 交互 REPL, 真 tool call, 会话可续
+- **研究仪器** —— agent loop 全程插桩: 每次 LLM 请求的完整 payload / 响应 / usage / 工具轨迹都落结构化 JSONL, 实验采集器只是"再挂一个 sink"
+
+## 快速开始
+
+```bash
+# 1. 配 provider(复制示例为本地配置; 或用 AT_PROVIDERS env 指向你已有的配置文件)
+copy providers.example.json providers.json     # Linux/WSL: cp
+
+# 2. 给任一家设置 key(只读环境变量, 绝不落盘)
+setx ZHIPU_API_KEY <你的key>                    # Windows; Linux: export 后同终端运行
+
+# 3. 跑
+python at.py                # 交互 REPL(主用法)
+python at.py "任务指令"      # 一次性执行
+python at.py --probe glm    # 连通探针
+python at.py --list         # 看各 provider 死活
+```
+
+可用 provider(见 `providers.example.json`): DeepSeek / Qwen(百炼兼容) / GLM(智谱) / SiliconFlow / OpenRouter, 全走 OpenAI 兼容协议. 选家顺序: `--provider` 参数 > `AT_PROVIDER` env > 配置文件顺序里第一个有 key 的.
+
+## 架构
+
+```
+at.py(装配/入口)
+  └─ agent.py(AgentLoop) ──→ provider.py(urllib 调 OpenAI 兼容端点)
+        │      ↑              tools.py(内置工具) ──→ mcpclient.py(MCP, M4)
+        │      ↑                ↑ perms.py(权限门, M2)
+        │      └── messages ── session.py(transcript)
+        ↓ emit(event)
+     instr.py(事件总线) ──→ tui.py(渲染 sink)、run/trace/*.jsonl(插桩 sink)、usage.py(记账)
+```
+
+**事件总线是脊柱**: agent loop 不直接 print, 每个关键点 emit 结构化事件, TUI / trace 落盘 / token 记账都是可拆装的 sink —— 这是对齐 Claude Code "core 与 UI 解耦"的关键一步.
+
+| 文件 | 职责 |
+|---|---|
+| `agent.py` | 主循环: LLM → tool_calls → 执行回填 → 再循环; 25 轮熔断, Ctrl+C 中断后补齐 tool_call_id 配对 |
+| `provider.py` | urllib 非流式调用; `_normalize` 抹平各家 function calling 差异(arguments 宽容解析 / reasoning_content 剥离 / 无 id 自造) |
+| `tools.py` | 工具注册表 + bash(走 Git Bash, GBK 解码回退) / read; 工具错误一律回喂模型自纠 |
+| `tui.py` | 纯 ANSI 输入行编辑器(中文/emoji 安全, 历史上下翻) + 彩色渲染; InputBackend 隔离缝可无痛换 prompt_toolkit |
+| `session.py` | append-only JSONL transcript, 断电半行跳过, `/resume` 续会话 |
+| `instr.py` | 事件总线 + trace 落盘; `_` 前缀私有字段不落盘; raw 响应按 sha1 去重另存 |
+| `usage.py` | token 记账: trace 即账本, 缓存命中单列 |
+
+## 设计红线
+
+1. **key 只读环境变量**, 代码与 trace 里永远只有 env 名 —— 没设置就降级提示, 不崩
+2. **trace 是 append-only JSONL**, 每行独立完整 JSON 且即时 flush —— 断电没有半行损坏
+3. **sink 异常不上抛** —— 插桩/渲染坏掉不能伤 agent 主流程
+4. **每个 tool_call_id 必配对 tool 消息**(OpenAI 协议硬约束), 中断/失败路径也补齐
+5. **工具错误回喂模型自纠**, 绝不向上抛异常炸掉整轮
+
+## 路线图
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M0 | agent 骨干: 事件总线 + provider 层 + 主循环 + bash/read | ✅ |
+| M1 | 交互 REPL + 会话持久化 + token 记账 + Ctrl+C 三态 | ✅ |
+| M2 | 权限门 + write/edit/grep/glob | 开发中 |
+| M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) | |
+| M4 | MCP client(可挂任意 stdio MCP server) | |
+| M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | |
+| M6 | SSE 流式 + Anthropic 协议适配器 + 实验旋钮注入缝 | |
+
+## 环境备注
+
+- Windows 11 + Python 3.13 首要测试环境; 代码保持 POSIX 可移植(tui 有 termios 后备)
+- bash 工具优先走 Git Bash(`bash -c`), 无 bash 的机器退回 cmd.exe
+- 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030
+
+Python ≥ 3.8(用了 walrus 之外的现代特性按 3.8 收敛; 3.13 实测).

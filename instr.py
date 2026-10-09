@@ -153,6 +153,11 @@ def plain_sink():
         d = ev["data"]
         if t == "turn_start":
             print("\n> %s" % d.get("user_text", ""))
+        elif t == "todo_update":
+            print("[todo] " + " | ".join(
+                "%s%s" % ({"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}.get(
+                    it.get("status"), "[?]"), it.get("content", ""))
+                for it in d.get("items") or []))
         elif t == "llm_request":
             n = len((d.get("payload") or {}).get("messages") or [])
             print("  · %s/%s 请求中 (messages=%d)…" % (d.get("provider"), d.get("model"), n))

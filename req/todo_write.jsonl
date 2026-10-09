@@ -1,0 +1,4 @@
+{"type":"prompt","text":"列个两步计划并开始执行"}
+{"type":"step","message":{"role":"assistant","content":"","tool_calls":[{"id":"t1","type":"function","function":{"name":"todo","arguments":"{\"items\":[{\"content\":\"第一步 摸底\",\"status\":\"done\"},{\"content\":\"第二步 执行\",\"status\":\"in_progress\"}]}"}}]}}
+{"type":"step","message":{"role":"assistant","content":"计划已列: 第一步完成, 第二步进行中."}}
+{"type":"expect","iterations":2,"tool_calls":1,"tool_oks":[true],"final_contains":"第二步"}

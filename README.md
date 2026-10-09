@@ -120,8 +120,44 @@ Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
 | M2 | 权限门 + write/edit/grep/glob | ✅ |
 | M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) + AT_CACHE 回放缓存 | ✅ |
 | M4 | MCP client(可挂任意 stdio MCP server) | ✅ |
-| M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | |
-| M6 | SSE 流式 + Anthropic 协议适配器 + 实验旋钮注入缝 | |
+| M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | ✅ |
+| M6 | 实验旋钮注入缝 ✅ · SSE 流式(待前端再做) · Anthropic 适配器(待做) | |
+
+## M6a: 实验旋钮层(knobs.py, 研究仪器首秀)
+
+旋钮是**实验自变量**, 设计三原则: 映射表数据驱动(家差异一行改) /
+不猜不拦(未映射组合不注入, record 记 unmapped; 上游报错原样带回) /
+发了什么记什么(payload 带旋钮落 trace, 事件另带 knobs record 免重解)。
+
+```bash
+# 便捷 flag + 任意注入(可重复) + env
+python at.py --effort low --temperature 0.3
+python at.py --knob 'seed=42' --knob 'thinking={"type":"disabled"}'
+AT_KNOBS="effort=low,temperature=0.3" python at.py
+
+# REPL 会话内 A/B(改的是同一 dict, 下一轮立即生效)
+/knobs              # 查看当前旋钮与落点
+/knob effort=low    # 设置
+/knob effort=       # 清除
+```
+
+- `temperature`/`top_p`/`max_tokens` = 直通顶层; `effort` 按家映射
+  (deepseek→`reasoning_effort`, 其他家诚实记 unmapped); 其余名字 generic 直通。
+- 真机实测(glm-5.2, OpenAI 兼容通道): `--knob 'thinking={"type":"disabled"}'`
+  被上游接受且**真生效** —— 同题 out 7→1 tokens、延迟 5.6s→1.0s;
+  该通道与课题在其它通道测到的"5 系 thinking 不可关(400)"行为不同, 差异已进 trace。
+
+## M5: AGENT.md 项目约定 + 任务清单 + /compact
+
+- **AGENT.md 三级注入**(对齐 CLAUDE.md 语义): 用户级 `~/.agent-term/AGENT.md` →
+  从盘根到 cwd 沿途的项目级(越近越靠后=优先级越高), 并入系统提示词;
+  单文件 16k / 合计 32k 截断留标记. 会话开始时 banner 显示 `AGENT.md ×N`.
+- **todo 工具**(全量写式, 对齐 TodoWrite): `items:[{content,status}]`,
+  状态 pending/in_progress/done; TUI 彩色渲染任务清单事件.
+- **/compact 上下文压缩**: 无工具摘要调用把旧消息换成 `[新系统提示词, 前情摘要]`,
+  旧 transcript 原样轮转保留为 `<sid>.jsonl.pre-compact`(append-only 不改写);
+  摘要调用走同一 trace 记账. 真机实测: 19 条/4318 字 → 2 条/2224 字,
+  下一轮 prompt tokens 2784 → 1723, 且摘要保记忆(能答出压缩前的文件清单).
 
 ## 环境备注
 

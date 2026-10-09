@@ -38,6 +38,7 @@ class ToolCtx:
         self.abort = abort
         self.session = session
         self.perms = perms
+        self.todos = []   # M5: todo 工具的会话内任务清单状态
 
 
 class ToolRegistry:
@@ -499,8 +500,72 @@ GLOB = {
 }
 
 
+# ------ Tool: todo ------
+TODO_STATUS = ("pending", "in_progress", "done")
+TODO_MARK = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
+
+
+def render_todos(items):
+    """任务清单的可读形态(工具回喂与 TUI 渲染共用同一份, 口径永不漂移)."""
+    return "\n".join("%d. %s %s" % (i + 1, TODO_MARK.get(x["status"], "[?]"), x["content"])
+                     for i, x in enumerate(items))
+
+
+def run_todo(args, ctx):
+    """全量写式任务清单(对齐 Claude Code 的 TodoWrite): 每次提交完整列表, 不做增量."""
+    items = args.get("items")
+    if not isinstance(items, list) or not items:
+        return ToolRet(False, "missing 'items' (非空数组, 每项 {content, status})")
+    if len(items) > 50:
+        return ToolRet(False, "items 最多 50 条, 拆分任务或合并条目")
+    clean = []
+    for i, it in enumerate(items):
+        if not isinstance(it, dict):
+            return ToolRet(False, "items[%d] 不是对象" % i)
+        content = it.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return ToolRet(False, "items[%d].content 缺失或为空" % i)
+        status = it.get("status", "pending")
+        if status not in TODO_STATUS:
+            return ToolRet(False, "items[%d].status=%r 非法, 只许 %s"
+                           % (i, status, "/".join(TODO_STATUS)))
+        clean.append({"content": content.strip()[:200], "status": status})
+    ctx.todos = clean
+    if ctx.bus is not None:
+        ctx.bus.emit("todo_update", items=clean)   # TUI/实验采集器可订阅
+    return ToolRet(True, "任务清单已更新(%d 条):\n%s" % (len(clean), render_todos(clean)))
+
+
+TODO = {
+    "name": "todo",
+    "description": ("维护本次会话的任务清单: 每次提交完整列表(全量覆盖, 非增量). "
+                    "多步任务开工前先列清单, 每完成一步把对应条目 status 改 done 并回传全表, "
+                    "让用户随时可见进度. 状态只许 pending/in_progress/done."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "description": "完整任务列表, 每项 {content: 任务描述, status: pending|in_progress|done}",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "status": {"type": "string", "enum": ["pending", "in_progress", "done"]},
+                    },
+                    "required": ["content"],
+                },
+            },
+        },
+        "required": ["items"],
+    },
+    "risk": "read",   # 纯会话内状态, 不碰文件系统, 无需确认
+    "run": run_todo,
+}
+
+
 # ------ Register ------
-BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB]
+BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO]
 
 
 def build_registry(tools=None):

@@ -265,6 +265,169 @@ def bash_pick_selfcheck() -> list:
     return checks
 
 
+# ------ Prompts / AGENT.md self-check (M5) ------
+def prompts_selfcheck() -> list:
+    """AGENT.md 三级发现顺序 + 截断 + sysprompt 装配(环境块/工具清单自动生成)."""
+    import prompts as prompts_mod
+    checks = []
+    root = tempfile.mkdtemp(prefix="at_v_p_")
+    try:
+        sub = os.path.join(root, "proj", "sub")
+        os.makedirs(sub)
+        with open(os.path.join(root, "AGENT.md"), "w", encoding="utf-8") as f:
+            f.write("根级约定 ROOT-MARK")
+        with open(os.path.join(sub, "AGENT.md"), "w", encoding="utf-8") as f:
+            f.write("子级约定 SUB-MARK")
+        user_md = os.path.join(root, "user-agent.md")
+        with open(user_md, "w", encoding="utf-8") as f:
+            f.write("用户级约定 USER-MARK")
+
+        found = prompts_mod.discover_agent_md(sub, user_path=user_md)
+        marks = [t.split()[-1] for _, t in found]
+        checks.append(("agent-md:三级发现且顺序=用户→根→子",
+                       marks == ["USER-MARK", "ROOT-MARK", "SUB-MARK"], str(marks)))
+
+        sp = prompts_mod.build_sysprompt(sub, registry=build_registry(),
+                                         provider="fake", model="m1", agent_md=found,
+                                         today="2026-10-09")
+        checks.append(("sysprompt:环境块含cwd(正斜杠)与日期",
+                       sub.replace("\\", "/") in sp and "2026-10-09" in sp, ""))
+        checks.append(("sysprompt:三级指引全注入",
+                       all(m in sp for m in ("ROOT-MARK", "SUB-MARK", "USER-MARK")), ""))
+
+        reg = build_registry()
+        sp_tools = prompts_mod.build_sysprompt(sub, registry=reg)
+        names = sorted(reg.tools)
+        checks.append(("sysprompt:工具清单随注册表自动生成",
+                       all(("- %s (" % n) in sp_tools for n in names),
+                       "缺: %s" % [n for n in names if ("- %s (" % n) not in sp_tools]))
+
+        big = os.path.join(root, "big.md")
+        with open(big, "w", encoding="utf-8") as f:
+            f.write("X" * (prompts_mod.PER_FILE_CAP + 500))
+        capped = prompts_mod._read_capped(big)
+        checks.append(("agent-md:超长单文件截断留标记",
+                       "已截断" in capped
+                       and len(capped) <= prompts_mod.PER_FILE_CAP + 60,
+                       "len=%d" % len(capped)))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return checks
+
+
+# ------ Compact self-check (M5) ------
+def compact_selfcheck() -> list:
+    """/compact: 摘要换旧消息 + transcript 轮转保留 + resume 读到压缩后上下文."""
+    import at as at_mod
+    checks = []
+    sb = tempfile.mkdtemp(prefix="at_v_c_")
+    trace_path = os.path.join(sb, "trace.jsonl")
+    with open(os.path.join(sb, "a.txt"), "w", encoding="utf-8") as f:
+        f.write("hello")
+    steps = [
+        {"content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]},
+        {"content": "结论甲: " + "甲" * 1200},
+        {"content": "结论乙: " + "乙" * 1200},
+        {"content": "摘要: 目标是整理文件; read 已核实 a.txt; 待办是收尾."},
+    ]
+    bus = instr.EventBus("v_compact", [instr.jsonl_sink(trace_path)])
+    sess = session_mod.Session("v_compact", os.path.join(sb, "s.jsonl"))
+    fp = FakeProvider(steps)
+    try:
+        loop = agent.AgentLoop(fp, build_registry(), bus, sysprompt="verify",
+                               cwd=sb, session=sess)
+        loop.run_turn("第一问")
+        loop.run_turn("第二问")
+        n_before = len(loop.messages)
+        c_before = sum(len(json.dumps(m, ensure_ascii=False)) for m in loop.messages)
+        checks.append(("compact:前置历史够大", n_before >= 5 and c_before >= 2000,
+                       "%d条/%d字" % (n_before, c_before)))
+
+        stats, err = at_mod.do_compact(fp, loop, sess, bus, sb, build_registry(), None)
+        if stats is None:
+            checks.append(("compact:执行", False, err))
+            return checks
+        bn, bc = stats["before"]
+        an, ac = stats["after"]
+        checks.append(("compact:消息与字符大降",
+                       an <= 2 and ac < bc * 0.5,
+                       "%d/%d → %d/%d" % (bn, bc, an, ac)))
+        checks.append(("compact:旧档轮转保留",
+                       os.path.isfile(stats["rotated"]), stats["rotated"]))
+        resumed = session_mod.Session.resume(sess.path).messages()
+        checks.append(("compact:resume读到压缩后上下文",
+                       len(resumed) == 2 and resumed == stats["loop"].messages
+                       and any("[前情摘要]" in (m.get("content") or "") for m in resumed),
+                       "resume=%d条" % len(resumed)))
+        with open(trace_path, encoding="utf-8") as f:
+            evs = [json.loads(ln) for ln in f if ln.strip()]
+        # 轮1两迭代(调用+回填后再请求) + 轮2一次 + 摘要一次 = 4
+        checks.append(("compact:摘要调用进trace记账",
+                       sum(1 for e in evs if e["type"] == "llm_request") == 4,
+                       "llm_request=%d" % sum(1 for e in evs if e["type"] == "llm_request")))
+    finally:
+        shutil.rmtree(sb, ignore_errors=True)
+    return checks
+
+
+# ------ Knobs self-check (M6) ------
+def knobs_selfcheck() -> list:
+    """旋钮层: 值解析(JSON→类型) / 家映射 / unmapped 不猜 / generic 直通 /
+    agent 缝注入后 trace 事件带 record."""
+    import knobs as knobs_mod
+    checks = []
+
+    kv = knobs_mod.parse_pairs(["effort=low", "temperature=0.3", "seed=42",
+                                'thinking={"type":"enabled"}', "坏形状"])
+    checks.append(("knobs:值解析(JSON→bool/num/obj, 坏形状跳过)",
+                   kv.get("effort") == "low" and kv.get("temperature") == 0.3
+                   and kv.get("seed") == 42
+                   and kv.get("thinking") == {"type": "enabled"}
+                   and len(kv) == 4, str(kv)))
+
+    p1, r1 = knobs_mod.apply({"model": "m", "messages": []}, kv, "deepseek")
+    checks.append(("knobs:effort按家映射+直通顶层",
+                   p1.get("reasoning_effort") == "low" and p1.get("temperature") == 0.3
+                   and p1.get("seed") == 42
+                   and p1.get("thinking") == {"type": "enabled"},
+                   str({k: p1.get(k) for k in ("reasoning_effort", "temperature")}),))
+
+    p2, r2 = knobs_mod.apply({"model": "m"}, {"effort": "low"}, "glm")
+    checks.append(("knobs:未映射家不注入不猜",
+                   "reasoning_effort" not in p2
+                   and r2["effort"]["applied"] is False
+                   and "unmapped" in r2["effort"]["note"], str(r2)))
+
+    p0, r0 = knobs_mod.apply({"model": "m"}, None, "glm")
+    checks.append(("knobs:无旋钮零改动", p0 == {"model": "m"} and r0 == {}, ""))
+
+    # agent 缝: 带 knobs 的 loop, llm_request 事件应带 record 且 payload 已注入
+    sb = tempfile.mkdtemp(prefix="at_v_k_")
+    trace_path = os.path.join(sb, "trace.jsonl")
+    steps = [{"content": "ok"}]
+    try:
+        bus = instr.EventBus("v_knobs", [instr.jsonl_sink(trace_path)])
+        loop = agent.AgentLoop(FakeProvider(steps), build_registry(), bus,
+                               sysprompt="verify", cwd=sb,
+                               knobs={"effort": "low", "temperature": 0.1})
+        loop.run_turn("问题")
+        with open(trace_path, encoding="utf-8") as f:
+            evs = [json.loads(ln) for ln in f if ln.strip()]
+        req = next(e for e in evs if e["type"] == "llm_request")
+        rec = req["data"].get("knobs") or {}
+        payload = req["data"]["payload"]
+        checks.append(("knobs:缝注入进payload+trace带record",
+                       payload.get("temperature") == 0.1
+                       and rec.get("temperature", {}).get("applied") is True
+                       and rec.get("effort", {}).get("applied") is False,
+                       str(rec)))
+    finally:
+        shutil.rmtree(sb, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -323,6 +486,24 @@ def main(argv):
 
     print("== bash 选型自检(WSL 启动器免疫) ==")
     for name, ok, detail in bash_pick_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== prompts/AGENT.md 自检 (M5) ==")
+    for name, ok, detail in prompts_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== /compact 自检 (M5) ==")
+    for name, ok, detail in compact_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 旋钮层自检 (M6) ==")
+    for name, ok, detail in knobs_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

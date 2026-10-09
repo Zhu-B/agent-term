@@ -325,6 +325,16 @@ def render_sink():
         elif t == "perm_decision":
             print(YELLOW + "⚠ 权限: %s → %s" % (d.get("name"), d.get("decision"))
                   + RST, flush=True)
+        elif t == "todo_update":
+            # 任务清单: 与工具回喂共用 render_todos, 配色区分三态
+            mark_color = {"pending": DIM, "in_progress": YELLOW, "done": GREEN}
+            print(YELLOW + "☑ 任务清单" + RST, flush=True)
+            for i, it in enumerate(d.get("items") or []):
+                c = mark_color.get(it.get("status"), DIM)
+                mark = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}.get(
+                    it.get("status"), "[?]")
+                print(c + "  %d. %s %s" % (i + 1, mark, it.get("content", "")) + RST,
+                      flush=True)
         elif t == "error":
             print(RED + "✗ %s: %s (attempt %s)"
                   % (d.get("where"), d.get("repr_"), d.get("attempt")) + RST, flush=True)

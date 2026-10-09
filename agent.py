@@ -18,6 +18,7 @@ import os
 import time
 
 import instr
+import knobs as knobs_mod
 import tools
 from instr import payload_sha1, sha1_text
 
@@ -47,14 +48,16 @@ class TurnSummary:
 
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
-                 cwd=None, session=None, preload=None, perms=None):
+                 cwd=None, session=None, preload=None, perms=None, knobs=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
         self.max_iters = max_iters
+        self.knobs = knobs if knobs is not None else {}   # 同一 dict 引用: REPL /knob 原地改
         self.abort = AbortFlag()
         self.perms = perms
-        self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms)
+        self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms,
+                                 bus=bus)
         self.session = session
         self.use_cache = os.environ.get("AT_CACHE") == "1"   # 显式回放模式, 默认关
         self.messages = []
@@ -129,9 +132,14 @@ class AgentLoop:
         AT_CACHE=1 时先查回放缓存(同 payload 命中历史响应, 不发网络, usage 记账单列)."""
         payload = self.provider.build_payload(
             self.messages, tools=self.registry.schemas() or None)
+        # M6 旋钮缝: build 与 send 之间注入 —— payload 带旋钮落 trace,
+        # record 并进事件, 研究扫描不用重解 payload。
+        payload, knob_record = knobs_mod.apply(payload, self.knobs,
+                                               getattr(self.provider, "family", ""))
         sha = payload_sha1(payload)
         self.bus.emit("llm_request", provider=self.provider.name,
-                      model=self.provider.model, payload=payload, payload_sha1=sha)
+                      model=self.provider.model, payload=payload,
+                      payload_sha1=sha, knobs=knob_record)
         if self.use_cache:
             hit = instr.cache_get(sha)
             if hit is not None:

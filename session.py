@@ -37,6 +37,15 @@ class Session:
                                  ensure_ascii=False, default=str) + "\n")
         self._f.flush()
 
+    def close(self):
+        """显式关句柄. M5 /compact 的 transcript 轮转需要先关再改名(Windows 上
+        打开中的文件不能 rename)."""
+        try:
+            self._f.flush()
+            self._f.close()
+        except Exception:
+            pass
+
     def meta(self, **kv):
         self.append("meta", kv)
 

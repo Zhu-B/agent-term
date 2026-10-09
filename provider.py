@@ -56,6 +56,34 @@ class ChatResult:
         self.cached = cached            # AT_CACHE 回放命中(usage 记账单列, 不混算)
 
 
+# 连接路线: host → "direct" | "proxy". 实测坑(2026-10-09 面板首用翻车):
+# Windows 的 urllib 默认读注册表系统代理, 本地代理客户端挂着时会把
+# open.bigmodel.cn 这类国内端点也打进代理 → SSL UNEXPECTED_EOF.
+# 策略: 直连优先, 网络层失败(SSL/URLError/超时)才回退系统代理, 按 host 记忆
+# —— 国内端点直连秒过, openrouter 等外国端点直连必败自然落代理.
+_ROUTE: dict = {}
+
+
+def _open(req, timeout):
+    proxies = urllib.request.getproxies()
+    host = req.host
+    route = _ROUTE.get(host)
+    plans = [True, False] if route == "proxy" else [False, True]   # 记忆只定顺序不锁死
+    last = None
+    for use_proxy in plans:
+        handler = urllib.request.ProxyHandler(proxies if use_proxy else {})
+        opener = urllib.request.build_opener(handler)
+        try:
+            r = opener.open(req, timeout=timeout)
+            _ROUTE[host] = "proxy" if use_proxy else "direct"
+            return r
+        except urllib.error.HTTPError:
+            raise                            # HTTP 层错误=网络已通, 语义交给上层
+        except Exception as ex:              # 网络层失败 → 换路线
+            last = ex
+    raise last
+
+
 class Provider:
     def __init__(self, name, item):
         self.name = name
@@ -88,7 +116,7 @@ class Provider:
         req = urllib.request.Request(url, data=body, method="POST", headers=headers)
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with _open(req, TIMEOUT) as r:
                 data = json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as ex:
             try:

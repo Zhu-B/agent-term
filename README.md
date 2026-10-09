@@ -123,6 +123,27 @@ Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
 | M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | ✅ |
 | M6 | 实验旋钮注入缝 ✅ · SSE 流式(待前端再做) · Anthropic 适配器(待做) | |
 | M7 | 实验批跑器 + auto-compact + todo 续传 + AgentApp 无头驱动接口(前端就绪) | ✅ |
+| M8 | tkinter 会话面板(前端雏形, 会话流+发送+中断+权限开关+手动压缩) | ✅ |
+
+## M8: tkinter 会话面板(前端雏形)
+
+```bash
+python frontend.py                       # 默认家/档位开面板
+python frontend.py --provider glm --model glm-5.2
+python frontend.py --resume              # 续最近会话
+```
+
+- 纯标准库 tkinter(跨平台 Win/Mac; Mac 用 python.org 的 Python3 自带 Tk),
+  深色配色显式指定(不赌系统主题; Windows ttk vista 主题忽略配色, 故全用原生 tk 控件)
+- 线程铁律: worker 线程只往 `queue.Queue` 入队, UI 线程 `root.after` 出队渲染
+  —— tkinter 非线程安全, 事件投影(白名单裁剪)在入队前完成
+- 会话流 = tk.Text + tag 样式: 用户行(蓝粗)/助手正文/工具行(● 蓝)/结果(⎿ 前8行,
+  错误红)/权限拦截(黄)/任务清单(三态色)/轮末用量线/错误红
+- 头栏: provider/model/会话号 + 允许写/执行开关(默认拦截回喂) + 压缩 + 中断 +
+  busy 呼吸点; 输入区 Ctrl+Enter(或 Cmd+Enter)发送
+- 后续要加的东西直接挂在 `frontend.Panel._render` 的事件分派和头栏按钮上;
+  桌面双击打包(软件样式)是后续独立一步, 现在先 `python frontend.py`
+- 无头冒烟: `python run/panel_smoke.py`(FakeProvider 全链路, 需显示环境)
 
 ## M7: 批跑器 + 水位管理 + 无头驱动(前端就绪)
 

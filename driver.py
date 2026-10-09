@@ -36,10 +36,11 @@ class AgentApp:
     """一次装配 = 会话 + 总线 + agent 循环; /resume /clear = 原地重建."""
 
     def __init__(self, provider, cwd=None, plain=False, perms=None,
-                 registry=None, knobs=None, resume=False, mode="app"):
+                 registry=None, knobs=None, resume=False, mode="app", quiet=False):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
+        self.quiet = quiet    # 前端模式: 不挂终端渲染 sink(UI 从事件总线订阅)
         self.perms = perms
         self.registry = registry or build_registry()
         self.knobs = knobs if knobs is not None else {}   # 同一 dict: /knob 原地改
@@ -69,9 +70,10 @@ class AgentApp:
                                     knobs=self.knobs, todos=todos)
 
     def _base_sinks(self):
-        return [instr.raw_store_sink(),
-                instr.jsonl_sink(self.trace_path),
-                instr.plain_sink() if self.plain else tui.render_sink()]
+        sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]
+        if not self.quiet:
+            sinks.append(instr.plain_sink() if self.plain else tui.render_sink())
+        return sinks
 
     # ---- 对外动作 ----
     def send(self, text):

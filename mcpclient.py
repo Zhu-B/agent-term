@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 
@@ -32,7 +33,7 @@ LOG_DIR = os.path.join(BASE, "run")
 
 class McpClient:
     def __init__(self, name, cmd, cwd=None, env=None, timeout=60.0,
-                 defaults=None, force=None, risk="read", hint=None):
+                 defaults=None, force=None, risk="read", hint=None, platform=None):
         self.name = name
         self.cmd = [str(c).replace("__BASE__", BASE) for c in cmd]
         self.cwd = (cwd or "").replace("__BASE__", BASE) or None
@@ -42,6 +43,7 @@ class McpClient:
         self.force = force or {}          # 强制参数层(永远赢, 如 attach_image=false)
         self.risk = risk                  # 该 server 全部工具的权限风险级
         self.hint = hint or ""            # 追加到每个工具描述的使用提示(跟清单走)
+        self.platform = platform or ""    # 平台声明(windows/macos/linux), 不符则不挂载
         self.proc = None
         self.alive = False
         self.last_error = ""
@@ -202,6 +204,12 @@ class McpClient:
 
 
 # ------ Manifest ------
+def _cur_platform() -> str:
+    """本机平台的人话名, 与清单 platform 字段同词表(windows/macos/linux/...)."""
+    return {"win32": "windows", "darwin": "macos", "cygwin": "windows"}.get(
+        sys.platform, sys.platform)
+
+
 def _manifest_path(path=None):
     """选清单: 显式 path > AT_MCP env > mcp.json > mcp.example.json.
     最后一级兜底 = 开箱即用: 同事 clone 完不用配任何东西, 示例默认(如 wechat-eye)直接挂."""
@@ -227,7 +235,8 @@ def load_mcp(path=None):
         out.append(McpClient(s["name"], s["cmd"], cwd=s.get("cwd"), env=s.get("env"),
                              timeout=s.get("timeout", 60),
                              defaults=s.get("defaults"), force=s.get("force"),
-                             risk=s.get("risk", "read"), hint=s.get("hint")))
+                             risk=s.get("risk", "read"), hint=s.get("hint"),
+                             platform=s.get("platform")))
     return out
 
 
@@ -242,6 +251,12 @@ def boot_mcp(registry, path=None):
               flush=True)
     started = []
     for c in load_mcp(mp):
+        if c.platform and c.platform != _cur_platform():
+            # 平台不符(如 wechat-eye 的 Win32/WinRT 依赖)在挂载前就拦下:
+            # 模型看不见这些工具, 也就不会调出满屏 powershell 报错
+            print("[mcp] %s 声明仅支持 %s, 本机是 %s —— 跳过(要强行挂就删清单里的 platform 字段)"
+                  % (c.name, c.platform, _cur_platform()), flush=True)
+            continue
         missing = next((a for a in c.cmd[1:]
                         if a.startswith(BASE) and not os.path.exists(a)), None)
         if missing:

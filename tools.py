@@ -127,11 +127,16 @@ def _decode_console(b: bytes) -> str:
 # WSL 启动器所在的目录名: 那个 bash.exe 是 WSL 的入口, 活在另一个文件系统世界,
 # 且启动时往 stderr 吐 UTF-16 的 WSL 警告(如 localhost 代理提示), 会污染每次工具
 # 输出(同事机器实测: echo 9B 变 145B, 回归网 DIFF 抓获) —— 选 bash 时跳过
-WSL_LAUNCHER_DIRS = {"windowsapps", "system32", "syswow64"}
+WSL_LAUNCHER_DIRS = {"windowsapps", "system32", "syswow64", "wsl"}
 
 
 def _find_bash():
-    """PATH 顺序找真 bash(优先 Git Bash), 跳过 WSL 启动器; 找不到返回 None."""
+    """PATH 顺序找真 bash(优先 Git Bash), 跳过 WSL 启动器; 找不到返回 None.
+
+    WSL 启动器两条判据: ①目录名在名单里(WindowsApps/System32/SysWOW64/WSL);
+    ②同目录躺着 wsl.exe(Store 版 WSL 装在 Program Files\\WSL, 目录名不一定在
+    名单里). 同事机实测漏网后果: bash 工具整个跑进 /mnt 世界, 与 Windows 侧的
+    cwd/路径互相不可达, powershell 也不在 WSL PATH —— 宁可退 cmd.exe 也不用它."""
     for dir_ in os.environ.get("PATH", "").split(os.pathsep):
         if not dir_:
             continue
@@ -140,6 +145,8 @@ def _find_bash():
             continue
         if os.path.basename(os.path.normpath(dir_)).lower() in WSL_LAUNCHER_DIRS:
             continue
+        if os.path.isfile(os.path.join(dir_, "wsl.exe")):
+            continue  # bash 与 wsl 同目录 = WSL 入口, 不是真 bash
         return cand
     return None
 

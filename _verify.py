@@ -231,6 +231,40 @@ def cache_selfcheck() -> list:
     return checks
 
 
+# ------ Bash pick self-check ------
+def bash_pick_selfcheck() -> list:
+    """_find_bash 必须跳过 WSL 启动器(两条判据: 目录名 + 同目录 wsl.exe).
+    同事机 Store 版 WSL(C:\\Program Files\\WSL\\bash.exe)漏网实测: bash 工具整个
+    跑进 /mnt 世界, 路径两世界互不可达 —— 本机绿≠跨机绿, 这类环境坑进回归网."""
+    import tools as tools_mod
+    checks = []
+    root = tempfile.mkdtemp(prefix="at_v_bash_")
+    old_path = os.environ.get("PATH")
+    try:
+        def mk(name, with_wsl=False):
+            d = os.path.join(root, name)
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, "bash.exe"), "wb").close()
+            if with_wsl:
+                open(os.path.join(d, "wsl.exe"), "wb").close()
+            return d
+        git_dir = mk("gitbin")                    # 真 bash(Git Bash 目录无 wsl.exe)
+        store_wsl = mk("wslstore", with_wsl=True)  # Store 版 WSL: 同目录 wsl.exe
+        app_dir = mk("WindowsApps")               # 老位置: 目录名名单拦
+        os.environ["PATH"] = os.pathsep.join([app_dir, store_wsl])
+        got = tools_mod._find_bash()
+        checks.append(("bash:纯WSL启动器宁缺毋滥", got is None, str(got)))
+        os.environ["PATH"] = os.pathsep.join([app_dir, store_wsl, git_dir])
+        got = tools_mod._find_bash()
+        checks.append(("bash:真bash在场必选它",
+                       got == os.path.join(git_dir, "bash.exe"), str(got)))
+    finally:
+        if old_path is not None:
+            os.environ["PATH"] = old_path
+        shutil.rmtree(root, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -283,6 +317,12 @@ def main(argv):
 
     print("== AT_CACHE 回放缓存自检 ==")
     for name, ok, detail in cache_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== bash 选型自检(WSL 启动器免疫) ==")
+    for name, ok, detail in bash_pick_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

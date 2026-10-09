@@ -97,9 +97,9 @@ jsonl, 首跑自动铸 golden.
 
 启动时自动 spawn + 握手 + 拉工具清单, 工具以 `mcp__<名>__<工具>` 并进注册表,
 权限门照常把关(`risk: read` 免确认 / `write` 弹框), 退出自动树杀无孤儿进程.
-清单字段: `cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `defaults` 是模型可覆盖的
-基础参数层, `force` 是永远赢的强制层(例如截图工具强制关内嵌图片 —— 文本模型看不见图
-还占上下文); `hint` 追加到该 server 每个工具的描述里, 是喂给模型的使用规则
+清单字段: `cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `platform` 声明
+windows/macos/linux, 本机不符则该 server 启动时整组跳过(wechat-eye 依赖 Win32/WinRT,
+Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
 (wechat-eye 示例里的 hint 就是完整任务确认流: crop=chat 只读右侧聊天区 → 提炼候选 →
 问"是这条吗" → 确认后动手).
 
@@ -127,7 +127,8 @@ jsonl, 首跑自动铸 golden.
 
 - Windows 11 + Python 3.13 首要测试环境; 代码保持 POSIX 可移植(tui 有 termios 后备)
 - bash 工具选 bash 的顺序: PATH 里的**真 bash**(Git Bash 优先) → cmd.exe; **跳过 WSL 启动器**
-  (WindowsApps/System32 下的 bash.exe —— 它往 stderr 吐 UTF-16 的 WSL 警告会污染工具输出)
+  (两条判据: WindowsApps/System32/WSL 目录名, 或同目录有 wsl.exe —— Store 版 WSL 的
+  bash.exe 漏网实测会让 bash 工具整个跑进 /mnt 世界, 与 Windows 路径互不可达)
 - 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030, 行尾统一 LF
 - 本仓库与 wechat-eye 均为私有库; 国内直连 github.com 间歇性 connection reset,
   clone/push 失败重试几次即可(实测 2-3 次内必过), 顽固时 `git config http.version HTTP/1.1`

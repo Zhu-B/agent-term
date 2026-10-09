@@ -104,7 +104,7 @@ def make_session_and_loop(p, args, mode, preload=None, perms=None, registry=None
 
 def banner(p, sess, trace_path):
     cwd = os.getcwd()
-    print("%sagent-term M1%s · %s/%s" % (tui.BOLD, tui.RST, p.name, p.model))
+    print("%sagent-term M4%s · %s/%s" % (tui.BOLD, tui.RST, p.name, p.model))
     print("%s工作目录 %s · 会话 %s%s" % (tui.DIM, cwd, sess.sid, tui.RST))
     print("%s/help 看命令 · Ctrl+C 中断当前轮 · 双击 Ctrl+C 退出 · trace %s%s"
           % (tui.DIM, trace_path, tui.RST))

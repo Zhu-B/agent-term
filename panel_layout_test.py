@@ -26,6 +26,7 @@ import provider as pm  # noqa: E402
 from driver import AgentApp  # noqa: E402
 
 mcpclient.boot_mcp = lambda reg=None, *a, **k: []   # 打桩: 切换场景不挂真 MCP 子进程
+pm.fetch_models = lambda p, timeout=30: ["m1", "m2"]   # 打桩: 模型页不联网
 
 
 def build_panel(root):
@@ -46,6 +47,7 @@ def pump(root, n=30):
 
 def check(root, panel, H, label):
     root.geometry("900x%d" % H)
+    panel.meta.configure(text="deepseek/deepseek-flash · …174639_00bc")  # 模拟长 meta
     pump(root)
     inp = panel.input
     foot = panel.foot
@@ -58,6 +60,9 @@ def check(root, panel, H, label):
         bad.append("输入区未映射")
     if fy + fh > holder_h + 2:
         bad.append("输入区底边越界(y=%d h=%d 容器=%d)" % (fy, fh, holder_h))
+    b = panel.btn_allow
+    if b.winfo_width() < b.winfo_reqwidth():
+        bad.append("头栏按钮被挤压(%d<%d)" % (b.winfo_width(), b.winfo_reqwidth()))
     print("[%s] 窗口高=%d: 输入框h=%d 输入区(y=%d,h=%d) 容器h=%d -> %s"
           % (label, H, ih, fy, fh, holder_h, "OK" if not bad else "FAIL: " + "; ".join(bad)))
     return not bad

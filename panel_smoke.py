@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """run/panel_smoke.py — tkinter 面板无头冒烟(需显示环境, 不进 _verify 回归网).
 
-FakeProvider 驱动三段:
+FakeProvider(/models 打桩) 驱动五段:
   1. 手动事件渲染 + 真发送(worker线程全链路) + busy 复位
   2. 权限询问: 打桩弹框返 always → 会话 always 表记入, 二次同工具不再问
   3. 本会话全放行勾选 → bash 直接放行真执行(echo)
+  4. 本地 key 库: 存取往返 + env 优先 + load_providers 合并
+  5. 模型发现闭环: chips→加入→「可调用 agent」热刷→多聊天开页→
+     备注/专用 key(同模型多 api)→设默认(全程备份/恢复 models.json 与 settings.json)
 """
 from __future__ import annotations
 
@@ -21,8 +24,11 @@ os.chdir(BASE)
 import tkinter as tk  # noqa: E402
 import _verify  # noqa: E402
 import frontend as fe  # noqa: E402
+import mcpclient  # noqa: E402
 import perms as perms_mod  # noqa: E402
 from driver import AgentApp  # noqa: E402
+
+mcpclient.boot_mcp = lambda reg=None, *a, **k: []   # 打桩: 冒烟不挂真 MCP 子进程
 
 
 def pump(root, seconds):
@@ -137,7 +143,137 @@ def main():
             pm.delete_key("deepseek")
         assert "deepseek" not in pm.load_key_store(), "清理失败"
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库)")
+    # ---- 5) 模型发现闭环: chips→热刷→多聊天→备注/专用key→设默认 ----
+    import argparse as ap_mod
+    import provider as pm
+    pm.fetch_models = lambda p, timeout=30: ["m1", "m2"]   # 打桩: 不联网
+    prov = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
+            "model": "m0", "key_env": "FAKE_API_KEY"})}
+    prov["fake"].key = "sk-test"
+    prov["fake"].available = True
+    args = ap_mod.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                            effort=None, temperature=None, top_p=None,
+                            max_tokens=None, knob=None, resume=False, page=None)
+    models_before = pm.load_models()
+    s_path = pm.SETTINGS_STORE
+    s_existed = os.path.exists(s_path)
+    s_before = open(s_path, encoding="utf-8").read() if s_existed else None
+    root5 = tk.Tk()
+    try:
+        shell = fe.AppShell(root5, prov, args)
+
+        def pump5(n=30):
+            for _ in range(n):
+                root5.update_idletasks()
+                root5.update()
+                time.sleep(0.03)
+
+        pump5()
+        assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
+        assert shell._bar_btns, "初始「可调用 agent」条未渲染"
+        shell._bar_btns["fake/m0"].invoke()    # 点 ＋ 开窗(完整链路)
+        pump5(10)
+        assert "fake/m0" in shell.chats, "点＋未开窗: %r" % list(shell.chats)
+        ows = [b.cget("text") for b in shell.open_row.winfo_children()
+               if isinstance(b, tk.Button)]
+        assert "fake/m0" in ows, "已开窗口列表未追踪: %r" % ows
+        shell.show("models")
+        pump5()
+        chips = []
+
+        def walk(w):
+            for ch in w.winfo_children():
+                try:
+                    if ch.cget("text") in ("m1", "m2"):
+                        chips.append(ch)
+                except Exception:
+                    pass
+                walk(ch)
+
+        walk(shell.frames["models"])
+        if len(chips) != 2:
+            print("PANEL SMOKE FAIL(5) chips=%r" % chips)
+            return 1
+        chips[0].invoke()
+        pump5()
+        if {"provider": "fake", "model": "m1"} not in pm.load_models():
+            print("PANEL SMOKE FAIL(5) chip 加入异常: %r" % pm.load_models())
+            return 1
+        shell.show("chat")
+        pump5(10)
+        if "fake/m1" not in shell._bar_btns:
+            print("PANEL SMOKE FAIL(5) 「可调用 agent」未热刷: %r"
+                  % list(shell._bar_btns))
+            return 1
+        shell.open_chat("fake/m1")
+        pump5(10)
+        pan = shell.chats.get("fake/m1")
+        if pan is None or not isinstance(pan.root, tk.Toplevel):
+            print("PANEL SMOKE FAIL(5) 未开独立聊天窗口")
+            return 1
+        shell._close_chat("fake/m1")          # 关窗 = 结束对话
+        pump5(5)
+        if "fake/m1" in shell.chats:
+            print("PANEL SMOKE FAIL(5) 关窗未从名册移除")
+            return 1
+        ows = [b.cget("text") for b in shell.open_row.winfo_children()
+               if isinstance(b, tk.Button)]
+        if "fake/m1" in ows:
+            print("PANEL SMOKE FAIL(5) 关窗后列表未移除: %r" % ows)
+            return 1
+        shell.open_chat("fake/m1")            # 关后可重开
+        pump5(10)
+        if "fake/m1" not in shell.chats:
+            print("PANEL SMOKE FAIL(5) 关窗后重开失败")
+            return 1
+        # 同模型多 api: 带备注+专用 key 的条目
+        pm.add_model("fake", "m1", label="公司号", key="sk-com")
+        shell.on_models_changed()
+        if "fake/m1（公司号）" not in shell._bar_btns:
+            print("PANEL SMOKE FAIL(5) 备注未同步: %r" % list(shell._bar_btns))
+            return 1
+        shell.open_chat("fake/m1（公司号）")
+        pump5(10)
+        pan = shell.chats.get("fake/m1（公司号）")
+        if pan is None or pan.app.provider.key != "sk-com":
+            print("PANEL SMOKE FAIL(5) 专用 key 未生效")
+            return 1
+        # 设默认
+        shell.show("models")
+        pump5()
+        defm = []
+
+        def walk2(w):
+            for ch in w.winfo_children():
+                try:
+                    if ch.cget("text") == "设为默认":
+                        defm.append(ch)
+                except Exception:
+                    pass
+                walk2(ch)
+
+        walk2(shell.frames["models"])
+        if not defm:
+            print("PANEL SMOKE FAIL(5) 无「设为默认」按钮")
+            return 1
+        defm[0].invoke()
+        pump5(5)
+        st = pm.load_settings()
+        if st.get("preferred_provider") != "fake" or not (st.get("defaults") or {}).get("fake"):
+            print("PANEL SMOKE FAIL(5) settings 未写: %r" % st)
+            return 1
+    finally:
+        pm.save_models(models_before)
+        if s_existed:
+            open(s_path, "w", encoding="utf-8").write(s_before)
+        else:
+            try:
+                os.remove(s_path)
+            except OSError:
+                pass
+        root5.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环)")
     return 0
 
 

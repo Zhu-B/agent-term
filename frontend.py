@@ -147,11 +147,9 @@ def project(ev):
 
 
 class SessionPanel:
-    """会话模块(M8.2: 支持同时调用多个模型 —— 同模型多路或不同模型并行).
+    """一个聊天页面(单模型单路) —— 多聊天编排在 AppShell(点"可调用 agent"开新页).
 
-    挂进 AppShell 内容区; 头栏(状态/动作) + 并行模型 pills + 会话流 + 输入区.
-    并行实现: 每个选中模型一个独立 AgentApp(独立会话/trace), 同一提示各自整轮,
-    事件经 wrapper sink 打 who 标签进同一条渲染队列; 用户气泡本地渲染一次."""
+    只管自己这一页: 头栏(状态/动作) + 会话流 + 输入区; 用户气泡本地渲染一次."""
 
     def __init__(self, parent, app: AgentApp, shell=None):
         self.root = parent          # 容器 Frame; after/Toplevel 都能以它为锚
@@ -160,13 +158,9 @@ class SessionPanel:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self.primary_label = "%s/%s" % (app.provider.name, app.provider.model)
-        self.agents = {self.primary_label: app}   # label → AgentApp(懒建)
-        self._selected = [self.primary_label]     # pills 选中(并行目标)
-        self._turn_who = set()                    # 本轮已打头的模型(分块头去重)
-        self._workers = 0
         self._build_widgets()
         self.refresh_header()
-        self.root.after(120, self._drain)
+        self._after = self.root.after(120, self._drain)
 
     def _on_cb_exc(self, exc, val, tb):
         try:
@@ -196,7 +190,6 @@ class SessionPanel:
         self._allow_all = False
         self.btn_allow = mk_btn(head, "本会话全放行", self._toggle_allow)
         self.btn_allow.pack(side="right", padx=5)
-        self._build_pills()          # 并行模型多选行(单模型模式无此行)
 
         body = tk.Frame(self.root, bg=C["bg"])
         # body 的 pack 延后到输入区之后(见本方法底部): pack 按调用序分配空间,
@@ -249,8 +242,6 @@ class SessionPanel:
                          "lmargin1": 10, "spacing3": 6},
             "foot": {"foreground": C["dim"], "font": F(9),
                      "justify": "center", "spacing1": 2, "spacing3": 10},
-            "who": {"foreground": C["accent"], "font": F(10, "bold"),
-                    "lmargin1": 10, "spacing1": 6},
         }
         for name, cfg in tags.items():
             self.chat.tag_configure(name, **cfg)
@@ -321,49 +312,11 @@ class SessionPanel:
                                 lambda e: self.btn_allow.configure(bg=C["toggle_off"]))
 
     # ---- 事件入口(worker 线程调用: 只入队, 不碰控件) ----
-    def sink(self, ev, who=None):
-        """事件入口(worker 线程调用: 只入队, 不碰控件). who=并行路次的模型标签."""
+    def sink(self, ev):
+        """事件入口(worker 线程调用: 只入队, 不碰控件)."""
         p = project(ev)
         if p is not None:
-            p["who"] = who or self.primary_label
             self.q.put(p)
-
-    # ---- 并行模型 pills ----
-    def _build_pills(self):
-        if self.shell is None:
-            return
-        models = self.shell.available_models()
-        if not models:               # 空安全: 无可用家时无行可画(正常流程进不到这)
-            return
-        row = tk.Frame(self.root, bg=C["bg"])
-        row.pack(fill="x", padx=22, pady=(0, 2))
-        tk.Label(row, text="并行", bg=C["bg"], fg=C["dim"], font=F(9)).pack(side="left")
-        self._model_btns = {}
-        for m in models[:8]:
-            label = m["label"]
-            b = tk.Button(row, text=label, relief="flat", borderwidth=0,
-                          highlightthickness=0, font=F(9), padx=10, pady=3,
-                          cursor="hand2",
-                          command=lambda l=label: self._toggle_model(l))
-            b.pack(side="left", padx=(6, 0))
-            self._model_btns[label] = b
-        self._style_pills()
-
-    def _toggle_model(self, label):
-        if label in self._selected:
-            if len(self._selected) > 1:          # 至少留一路
-                self._selected.remove(label)
-        elif label not in self._selected:
-            self._selected.append(label)
-        self._style_pills()
-
-    def _style_pills(self):
-        for label, b in getattr(self, "_model_btns", {}).items():
-            on = label in self._selected
-            b.configure(bg=C["accent"] if on else C["panel2"],
-                        fg="#ffffff" if on else C["dim"],
-                        activebackground=C["accent2"] if on else "#e4e7ec",
-                        activeforeground="#ffffff" if on else C["text"])
 
     # ---- UI 线程: 出队渲染(busy 时顺带刷计时) ----
     def _drain(self):
@@ -375,7 +328,14 @@ class SessionPanel:
             pass
         if self.busy:
             self._tick_status()
-        self.root.after(120, self._drain)
+        self._after = self.root.after(120, self._drain)
+
+    def stop(self):
+        """关窗前停掉 UI 轮询(取消 after; 其余收敛由 AppShell._close_chat 负责)."""
+        try:
+            self.root.after_cancel(getattr(self, "_after", None))
+        except Exception:
+            pass
 
     def _insert(self, text, tag="assistant"):
         if getattr(self, "welcome", None) is not None:
@@ -398,18 +358,11 @@ class SessionPanel:
                 ev["done"].set()
             return
         t = ev["type"]
-        who = ev.get("who") or self.primary_label
-        multi = len(self._selected) > 1
-        if multi and who != self.primary_label and who not in self._turn_who:
-            self._turn_who.add(who)         # 并行路次的分块头(每轮每模型一次)
-            self._insert("▍ %s\n" % who, "who")
         if t == "llm_request":              # 等待期反馈: glm 单轮 2~96s, 没这行像死机
-            self._insert("◷ %s 请求中…\n" % (who if multi else ev.get("model") or "?"),
-                         "sys")
+            self._insert("◷ %s 请求中…\n" % (ev.get("model") or "?"), "sys")
             return
         if t == "_worker_error":
-            self._insert("✗ 面板后台异常[%s]: %s\n" % (who, ev.get("repr") or ""),
-                         "err")
+            self._insert("✗ 面板后台异常: %s\n" % (ev.get("repr") or ""), "err")
             return
         if t == "turn_start":
             return                          # 用户气泡在 on_send 里本地渲染(只一次)
@@ -459,8 +412,8 @@ class SessionPanel:
     # ---- 头栏/动作 ----
     def refresh_header(self):
         p = self.app.provider
-        self.meta.configure(text="%s/%s · 会话 %s" % (p.name, p.model,
-                                                      self.app.session.sid))
+        self.meta.configure(text="%s · …%s"      # 短格式: 长文本会把头栏按钮挤出窗
+                            % (p.model, self.app.session.sid[-8:]))
         self._tick_status()
 
     def _tick_status(self):
@@ -483,43 +436,23 @@ class SessionPanel:
         if not text or self.busy:
             return
         self.input.delete("1.0", "end")
-        self._insert("> %s\n\n" % text, "user")   # 用户气泡本地渲染一次
-        self._turn_who = set()
-        targets = []
-        for label in self._selected:
-            app = self.agents.get(label)
-            if app is None and self.shell is not None:
-                app = self.shell.make_agent(label)   # 并行路次懒建(独立会话/trace)
-                if app is not None:
-                    self.agents[label] = app
-                    app.subscribe(lambda ev, w=label: self.sink(ev, w))
-                    if app.perms is not None:
-                        app.perms.ask_fn = self.ask_perm
-            if app is not None:
-                targets.append(app)
-        if not targets:
-            return
-        self._workers = len(targets)
+        self._insert("> %s\n\n" % text, "user")   # 用户气泡本地渲染
         self._set_busy(True)
-        for app in targets:
-            threading.Thread(target=self._run_one, args=(app, text),
-                             daemon=True).start()
+        threading.Thread(target=self._run_one, args=(text,), daemon=True).start()
 
-    def _run_one(self, app, text):
+    def _run_one(self, text):
         try:
-            app.send(text)
+            self.app.send(text)
         except Exception as ex:         # worker 崩了不能静默(pythonw 无 console)
             import traceback
             self.q.put({"type": "_worker_error",
-                        "who": "%s/%s" % (app.provider.name, app.provider.model),
                         "repr": "%s: %s" % (type(ex).__name__, ex)
                                 + " | " + traceback.format_exc(limit=1)})
         finally:
             self.q.put({"type": "_busy_off"})
 
     def on_interrupt(self):
-        for app in self.agents.values():   # 中断所有并行路次
-            app.interrupt()
+        self.app.interrupt()
 
     def on_compact(self):
         if self.busy:
@@ -596,26 +529,27 @@ class SessionPanel:
 
     # _busy_off 是内部信号: 一路 worker 收工(经队列=不跨线程碰控件), 全收完才解除 busy
     def _render_busy_off(self):
-        self._workers = max(0, self._workers - 1)
-        if self._workers == 0:
-            self._set_busy(False)
+        self._set_busy(False)
 
 
 class ModelPanel:
-    """模型模块(M8.2): 模型库管理 + key 导入 + 中转站接入.
+    """模型模块(M8.4): 模型库管理 + key 导入 + 中转站接入 + 真实模型清单.
 
-    三节: 我的模型(家默认档/自增档/中转站, 自增与中转可删) /
+    三节: 我的模型(家默认档/自增档/中转站, 可删除·可设默认) /
     新增模型(官方家 pills + 中转站 pill: base_url+名称+key) /
-    API Key(每家导入·删除·测试). key 与模型条目都存 ~/.agent-term/ 下(仓库外);
-    官方家连接配置仍以 providers.json 为准."""
+    API Key(每家导入·删除·测试; 有 key 自动拉 /models 清单 → chips 点选加入).
+    key 与模型条目都存 ~/.agent-term/ 下(仓库外); 官方家连接配置仍以 providers.json
+    为准; "设默认"存 settings.json(不动共享的 providers.json)."""
 
-    def __init__(self, parent, providers, on_change):
+    def __init__(self, parent, providers, on_change, cache=None):
         self.parent = parent
         self.providers = providers
         self.on_change = on_change
-        self.q: queue.Queue = queue.Queue()      # 测试线程 → UI(同一条线程铁律)
+        self.cache = cache if cache is not None else {}   # 家名→{ids|err}; AppShell 持有
+        self.q: queue.Queue = queue.Queue()      # 后台线程 → UI(同一条线程铁律)
         self.entries = {}
         self.tests = {}
+        self._chip_holders = {}
         self._pick = next((n for n, p in providers.items() if p.key_env), "")
         self._build()
         parent.after(200, self._drain)
@@ -630,6 +564,9 @@ class ModelPanel:
                  text="key 与自增模型都保存在本机 ~/.agent-term/(仓库外, 不进 trace); "
                       "官方家 key 环境变量优先; 中转站自带 base_url 与 key."
                  ).pack(anchor="w", pady=(4, 8))
+        self._default_msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
+                                     font=F(9), justify="left")
+        self._default_msg.pack(anchor="w", padx=30)
         self._sec("我的模型")
         entries = self._entries()
         if not entries:
@@ -641,9 +578,12 @@ class ModelPanel:
         self._sec("新增模型")
         self._add_form()
         self._sec("API Key(官方家)")
+        self._chip_holders = {}
         for name, p in self.providers.items():
             if p.key_env:                      # 官方家才有 key_env; 中转站的 key 在条目里
                 self._key_row(name, p)
+                if p.available:                # 有 key: 拉真实可调模型清单(chips)
+                    self._start_fetch(name, p)
 
     def _sec(self, text):
         bar = tk.Frame(self.parent, bg=C["bg"])
@@ -671,7 +611,8 @@ class ModelPanel:
                             "name": m.get("label") or ("中转-" + m["model"])})
             elif m["provider"] in self.providers:
                 out.append({"provider": m["provider"], "model": m["model"],
-                            "kind": "user", "name": m["provider"]})
+                            "kind": "user", "name": m["provider"],
+                            "label": m.get("label") or ""})
         return out
 
     def _model_card(self, e):
@@ -682,7 +623,9 @@ class ModelPanel:
         card.pack(fill="x", padx=30, pady=4)
         row = tk.Frame(card, bg=C["asstbg"])
         row.pack(fill="x", padx=14, pady=8)
-        tk.Label(row, text=e["model"], bg=C["asstbg"], fg=C["text"],
+        lab = e.get("label") or ""
+        tk.Label(row, text=(e["model"] + ("（%s）" % lab if lab else "")),
+                 bg=C["asstbg"], fg=C["text"],
                  font=F(11, "bold")).pack(side="left")
         kind_txt = {"default": "默认档", "user": "自增", "custom": "中转站"}[e["kind"]]
         tk.Label(row, text="%s · %s" % (e["name"], family), bg=C["asstbg"],
@@ -693,12 +636,25 @@ class ModelPanel:
         else:
             mk_btn(row, "删除", lambda e=e: self._del_model(e), "danger"
                    ).pack(side="right")
+        if e["kind"] != "custom":              # 官方家档可设默认(中转站条目自带配置)
+            mk_btn(row, "设为默认", lambda e=e: self._set_default(e)
+                   ).pack(side="right", padx=(0, 6))
         src = provider_mod.key_source(p) if p is not None else (
             "store" if e["kind"] == "custom" else "")
         badge = {"env": ("● 环境变量", C["green"]), "store": ("● 可用", C["accent"]),
                  "": ("● 缺 key", C["dim"])}[src]
         tk.Label(row, text=badge[0], bg=C["asstbg"], fg=badge[1],
                  font=F(9)).pack(side="right", padx=(0, 12))
+
+    def _set_default(self, e):
+        """设为默认: 家成为优先选家, 该型号为该家默认档, 立即热生效(免重启).
+
+        写 ~/.agent-term/settings.json —— 不动共享的 providers.json(课题实验也消费它)."""
+        provider_mod.set_default_model(e["provider"], e["model"])
+        self.on_change()
+        self._default_msg.configure(
+            text="✓ 已设为默认: %s/%s —— 新开的聊天/新实例默认用它"
+                 % (e["provider"], e["model"]))
 
     # ---- 新增模型 ----
     def _add_form(self):
@@ -733,7 +689,7 @@ class ModelPanel:
                                   highlightbackground=C["border"],
                                   highlightcolor=C["accent"])
         self.ent_label.pack(side="left", padx=(8, 0), ipady=4, ipadx=6)
-        self._hint(self.ent_label, "名称(中转站, 可空)")
+        self._hint(self.ent_label, "备注/名称(可空, 如 \"公司号\" —— 同模型多 key 时区分)")
         r2 = tk.Frame(card, bg=C["asstbg"])
         r2.pack(fill="x", padx=14, pady=(4, 10))
         self.ent_model = tk.Entry(r2, bg=C["input"], fg=C["text"],
@@ -749,7 +705,7 @@ class ModelPanel:
                                 highlightbackground=C["border"],
                                 highlightcolor=C["accent"])
         self.ent_key.pack(side="left", padx=(8, 0), ipady=5, ipadx=6)
-        self._hint(self.ent_key, "API key(中转站必填; 官方家已有可留空)")
+        self._hint(self.ent_key, "API key(中转站必填; 官方家留空=用家的 key, 填=此条专用)")
         mk_btn(r2, "保存", self._do_add, "accent").pack(side="left", padx=(8, 0))
         self.add_msg = tk.Label(r2, text="", bg=C["asstbg"], fg=C["dim"], font=F(9))
         self.add_msg.pack(side="left", padx=(10, 0))
@@ -806,12 +762,9 @@ class ModelPanel:
             if not name or name not in self.providers:
                 self.add_msg.configure(text="先选家", fg=C["yellow"])
                 return
-            if key:
-                provider_mod.save_key(name, key)
-                p = self.providers[name]
-                if provider_mod.key_source(p) != "env":
-                    p.key, p.available, p.key_from_store = key, True, True
-            provider_mod.add_model(name, model)
+            label = self._val(self.ent_label)   # 备注(可空): 同模型多 key 时区分
+            provider_mod.add_model(name, model, label=label, key=key)
+            # 家级 key 导入走本页"API Key"节; 这里填的 key 只给这一条用(同模型多 api)
         self.on_change()
         self._rebuild()
 
@@ -820,7 +773,8 @@ class ModelPanel:
             provider_mod.delete_model("custom", e["model"], label=e["name"])
             self.providers.pop(e["name"], None)
         else:
-            provider_mod.delete_model(e["provider"], e["model"])
+            provider_mod.delete_model(e["provider"], e["model"],
+                                      label=e.get("label") or "")
         self.on_change()
         self._rebuild()
 
@@ -853,6 +807,9 @@ class ModelPanel:
         lab = tk.Label(row, text="", bg=C["asstbg"], fg=C["dim"], font=F(9))
         lab.pack(side="left", padx=(8, 0))
         self.tests[name] = lab
+        holder = tk.Frame(card, bg=C["bg"])    # 该家的"真实可调模型"chips 容器
+        holder.pack(fill="x", padx=14, pady=(0, 6))
+        self._chip_holders[name] = holder
 
     def _save_key(self, name, ent):
         key = self._val(ent)
@@ -886,17 +843,111 @@ class ModelPanel:
                 out = provider_mod.probe({name: self.providers[name]}, name)
             except Exception as ex:
                 out = "%s: %s" % (type(ex).__name__, ex)
-            self.q.put((name, out))
+            self.q.put({"kind": "test", "name": name, "out": out})
 
         threading.Thread(target=run, daemon=True).start()
+
+    # ---- 真实可调模型清单(chips): 有 key 的家自动拉 /models, 点选加入「我的模型」----
+    def _start_fetch(self, name, p):
+        holder = self._chip_holders.get(name)
+        if holder is None:
+            return
+        if name in self.cache:                 # 有缓存(含失败): 直接渲染, 免重复拉
+            self._fill_chips(name)
+            return
+        if not holder.winfo_children():
+            tk.Label(holder, text="拉取模型清单…", bg=C["bg"], fg=C["dim"],
+                     font=F(9)).pack(anchor="w")
+        prov = p
+
+        def run():
+            try:
+                ids = provider_mod.fetch_models(prov)
+                self.q.put({"kind": "models", "name": name, "ids": ids, "err": ""})
+            except Exception as ex:
+                self.q.put({"kind": "models", "name": name, "ids": None,
+                            "err": "%s: %s" % (type(ex).__name__, str(ex)[:90])})
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _fill_chips(self, name):
+        """渲染某家的模型 chips: 点亮 = 已加入(会出现在会话页「可调用 agent」)."""
+        holder = self._chip_holders.get(name)
+        if holder is None:
+            return
+        for w in holder.winfo_children():
+            w.destroy()
+        got = self.cache.get(name)
+        if got is None:
+            tk.Label(holder, text="拉取模型清单…", bg=C["bg"], fg=C["dim"],
+                     font=F(9)).pack(anchor="w")
+            return
+        if got.get("err"):
+            row = tk.Frame(holder, bg=C["bg"])
+            row.pack(anchor="w")
+            tk.Label(row, text="清单拉取失败: %s" % got["err"], bg=C["bg"],
+                     fg=C["red"], font=F(9)).pack(side="left")
+            mk_btn(row, "重试", lambda n=name: self._retry_fetch(n)).pack(
+                side="left", padx=(8, 0))
+            return
+        ids = got.get("ids") or []
+        listed = {(m["provider"], m["model"]) for m in provider_mod.load_models()
+                  if not m.get("label") and not m.get("key")}   # 点亮只看裸条目
+        row = None
+        for i, mid in enumerate(ids):
+            if i % 6 == 0:
+                row = tk.Frame(holder, bg=C["bg"])
+                row.pack(anchor="w", pady=(1, 0))
+            on = (name, mid) in listed
+            b = tk.Button(row, text=mid, relief="flat", borderwidth=0,
+                          highlightthickness=0, font=F(9), padx=9, pady=2,
+                          cursor="hand2",
+                          command=lambda n=name, m=mid: self._toggle_model_pick(n, m))
+            b.configure(bg=C["accent"] if on else C["panel2"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
+            b.pack(side="left", padx=(0, 4))
+        tk.Label(holder, text="点亮 = 加入「我的模型」(会话页「可调用 agent」出现, 即点即用)",
+                 bg=C["bg"], fg=C["dim"], font=F(8)).pack(anchor="w", pady=(2, 0))
+
+    def _retry_fetch(self, name):
+        self.cache.pop(name, None)
+        self._start_fetch(name, self.providers[name])
+
+    def _toggle_model_pick(self, name, model):
+        """点 chip: 增删"裸条目"(无备注/无专用 key); 当场热生效(免重启).
+
+        带备注的条目(同模型多 api)请在上方卡片上管理, 不在此处误伤."""
+        listed = provider_mod.load_models()
+        bare = any(m["provider"] == name and m["model"] == model
+                   and not m.get("label") and not m.get("key") for m in listed)
+        if bare:
+            provider_mod.save_models(
+                [m for m in listed
+                 if not (m["provider"] == name and m["model"] == model
+                         and not m.get("label") and not m.get("key"))])
+        else:
+            provider_mod.add_model(name, model)
+        self.on_change()                       # 热刷: 导航 + 「可调用 agent」条
+        self._rebuild()                        # 重绘本页(缓存已在, 不重拉)
 
     def _drain(self):
         try:
             while True:
-                name, out = self.q.get_nowait()
-                ok = "ok" in out[:40]
-                self.tests[name].configure(text=out[:60],
-                                           fg=C["green"] if ok else C["red"])
+                msg = self.q.get_nowait()
+                if msg.get("kind") == "test":
+                    lab = self.tests.get(msg["name"])
+                    if lab is not None:
+                        out = msg.get("out") or ""
+                        ok = "ok" in out[:40]
+                        lab.configure(text=out[:60],
+                                      fg=C["green"] if ok else C["red"])
+                elif msg.get("kind") == "models":
+                    self.cache[msg["name"]] = (
+                        {"ids": msg["ids"]} if msg.get("ids") is not None
+                        else {"err": msg.get("err") or "拉取失败"})
+                    self._fill_chips(msg["name"])
         except queue.Empty:
             pass
         self.parent.after(200, self._drain)
@@ -910,10 +961,10 @@ class ModelPanel:
 
 
 class AppShell:
-    """容器页(M8.1): 左侧模块导航 + 右侧内容区.
+    """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
 
-    新用户无任何 key 时默认落在"模型"页先配 key; 有可用家则直接进"会话".
-    会话模块(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
+    新用户无任何 key 时默认落在"模型"页先配 key; 有可用家则自动开一个默认聊天窗口.
+    聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
     MODULES = (("chat", "会  话"), ("models", "模  型"))
 
@@ -921,8 +972,9 @@ class AppShell:
         self.root = root
         self.providers = providers
         self.args = args
-        self.agent_app = None
-        self.panel = None
+        self.settings = provider_mod.load_settings()   # 默认家/档(M8.4)
+        self.chats = {}          # label → SessionPanel: 每个聊天=一个独立窗口(Toplevel)
+        self.models_cache = {}   # 家名 → /models 拉取结果(模型页免重复拉)
         self.frames = {}
         self.current = None
         self._build()
@@ -952,6 +1004,24 @@ class AppShell:
         self.nav_foot.pack(side="bottom", anchor="w", padx=16, pady=(0, 16))
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="left", fill="both", expand=True)
+        # chat 页(M8.5): 「可调用 agent」条(每项 = 模型名 + ＋按钮) + 引导.
+        # 聊天本身 = 独立窗口(Toplevel); frames["chat"] 必须是 content 的独立子
+        # Frame —— 若直接拿 content 当页, show("models") 的 pack_forget 会连窝端
+        # (2026-10-09 修的坑).
+        chat_frame = tk.Frame(self.content, bg=C["bg"])
+        self.frames["chat"] = chat_frame
+        self.bar_row = tk.Frame(chat_frame, bg=C["bg"])
+        self.bar_row.pack(fill="x", padx=22, pady=(10, 2))
+        self._refresh_bar()                    # 初始就渲染(修: 首屏曾空, 切页才被触发)
+        self.open_row = tk.Frame(chat_frame, bg=C["bg"])     # 已开窗口列表(点击=置顶)
+        self.open_row.pack(fill="x", padx=22, pady=(12, 0))
+        self._refresh_open_windows()
+        self.chat_hint = tk.Label(
+            chat_frame, bg=C["bg"], fg=C["dim"], font=F(12), justify="center",
+            text="点上方「＋」开一个聊天窗口\n\n"
+                 "每个窗口 = 一个模型的独立对话（可同时开多个）\n"
+                 "下方列表 = 已打开的窗口（点一下让它置顶；关窗即结束该对话）")
+        self.chat_hint.place(relx=0.5, rely=0.42, anchor="center")
         self._refresh_nav()
 
     def _refresh_nav(self):
@@ -964,8 +1034,35 @@ class AppShell:
                 activeforeground="#ffffff" if on else C["text"])
         p = self._pick()
         self.nav_foot.configure(
-            text=("未配置模型\n去\"模型\"导入 key" if p is None
-                  else "%s/%s" % (p.name, p.model)))
+            text=("未配置模型\n去\"模型\"导入 key" if p is None else ""))
+
+    # ---- 「可调用 agent」条: 模型名(text) + ＋按钮(点击=开一个聊天窗口) ----
+    def _refresh_bar(self):
+        for w in self.bar_row.winfo_children():
+            w.destroy()
+        self._bar_btns = {}
+        row = tk.Frame(self.bar_row, bg=C["bg"])
+        row.pack(anchor="w", pady=(2, 0))
+        tk.Label(row, text="可调用 agent", bg=C["bg"], fg=C["dim"],
+                 font=F(9)).pack(side="left", padx=(0, 10))
+        n = 0
+        for m in self.available_models():
+            if n and n % 4 == 0:               # 每行 4 个(模型多时自动折行)
+                row = tk.Frame(self.bar_row, bg=C["bg"])
+                row.pack(anchor="w", pady=(2, 0))
+            n += 1
+            cell = tk.Frame(row, bg=C["bg"])
+            cell.pack(side="left", padx=(0, 14))
+            tk.Label(cell, text=m["label"], bg=C["bg"], fg=C["text"],
+                     font=F(10)).pack(side="left")
+            b = tk.Button(cell, text="＋", relief="flat", borderwidth=0,
+                          highlightthickness=0, font=F(10, "bold"),
+                          padx=7, pady=0, cursor="hand2",
+                          bg=C["accent"], fg="#ffffff",
+                          activebackground=C["accent2"], activeforeground="#ffffff",
+                          command=lambda l=m["label"]: self.open_chat(l))
+            b.pack(side="left", padx=(5, 0))
+            self._bar_btns[m["label"]] = b
 
     # ---- 模块切换 ----
     def show(self, mod):
@@ -981,92 +1078,182 @@ class AppShell:
             if old is not None:
                 old.destroy()
             fr = ScrollFrame(self.content)      # 长页面: 内容超高时滚动条可拖
-            ModelPanel(fr.inner, self.providers, self.on_models_changed)
+            ModelPanel(fr.inner, self.providers, self.on_models_changed,
+                       cache=self.models_cache)
             self.frames["models"] = fr
         fr = self.frames[mod]
         fr.pack(fill="both", expand=True)
         self._refresh_nav()
 
     def ensure_agent(self):
-        if self.panel is not None:
-            return True
+        """chat 页入口: 只要求有可用家 —— 不自动弹窗(用户点 ＋ 自开);
+
+        显式 --resume 才自动开一个窗口续最近会话."""
         p = self._pick()
         if p is None:
             return False
-        import perms as perms_mod
-        self.perms = perms_mod.Perms(auto="allow" if self.args.yes else "deny")
-        self.agent_app = AgentApp(
-            p, cwd=self.args.cwd or os.getcwd(), quiet=True,
-            perms=self.perms,
-            knobs=at_mod._collect_knobs(self.args),
-            resume=getattr(self.args, "resume", False), mode="frontend")
-        self.agent_app.attach_mcp()
-        # 会话面板必须包一层 Frame 再进 content: frames["chat"] 若直接拿 content,
-        # show("models") 的 pack_forget 会把整个右侧内容区摘掉, 模型页(建在
-        # content 里)随之"什么都没有" —— 2026-10-09 用户实测 + 无头复现, 此坑修.
-        chat_frame = tk.Frame(self.content, bg=C["bg"])
-        self.panel = SessionPanel(chat_frame, self.agent_app, shell=self)
-        self.frames["chat"] = chat_frame
-        self.agent_app.subscribe(self.panel.sink)
-        if self.agent_app.perms is not None:
-            self.agent_app.perms.ask_fn = self.panel.ask_perm
+        if getattr(self.args, "resume", False) and not self.chats:
+            self.open_chat("%s/%s" % (p.name, p.model), resume=True)
         return True
 
-    # ---- 多模型并行(M8.2): 可用模型清单 + 按标签造独立 AgentApp ----
+    # ---- 已开窗口列表: 点一项 = 把该窗口置顶 ----
+    def _refresh_open_windows(self):
+        for w in self.open_row.winfo_children():
+            w.destroy()
+        tk.Label(self.open_row, text="已打开的窗口", bg=C["bg"], fg=C["dim"],
+                 font=F(9)).pack(side="left", padx=(0, 10))
+        if not self.chats:
+            tk.Label(self.open_row, text="（暂无 —— 点上方「＋」开一个）",
+                     bg=C["bg"], fg=C["dim"], font=F(9)).pack(side="left")
+            return
+        row = self.open_row
+        n = 0
+        for label in self.chats:               # dict 保持插入序
+            if n and n % 4 == 0:
+                row = tk.Frame(self.open_row, bg=C["bg"])
+                row.pack(anchor="w", pady=(2, 0))
+            n += 1
+            b = tk.Button(row, text=label, relief="flat", borderwidth=0,
+                          highlightthickness=0, font=F(10), padx=10, pady=3,
+                          cursor="hand2", bg=C["panel2"], fg=C["text"],
+                          activebackground="#e4e7ec", activeforeground=C["text"],
+                          command=lambda l=label: self._focus_chat(l))
+            b.pack(side="left", padx=(0, 6))
+
+    # ---- 聊天窗口(点「可调用 agent」的 ＋ = 新开一个独立窗口) ----
+    def open_chat(self, label, resume=False):
+        """已有该模型的窗口则提起它; 没有则新开一个 Toplevel(独立会话/trace/权限门)."""
+        if label in self.chats:
+            self._focus_chat(label)
+            return self.chats[label]
+        m = next((x for x in self.available_models() if x["label"] == label), None)
+        if m is None:
+            return None
+        p = self.providers.get(m["name"])
+        if p is None or not p.available:
+            return None
+        import perms as perms_mod
+        pc = copy.copy(p)
+        pc.model = m["model"]
+        entry = m.get("entry") or {}
+        if entry.get("key"):                   # 条目专用 key(同模型多 api 时用)
+            pc.key, pc.available, pc.key_from_store = entry["key"], True, True
+        app = AgentApp(pc, cwd=self.args.cwd or os.getcwd(), quiet=True,
+                       perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
+                       knobs=at_mod._collect_knobs(self.args),
+                       resume=resume, mode="frontend")
+        app.attach_mcp()
+        top = tk.Toplevel(self.root)
+        top.title(label)
+        top.geometry("980x720")
+        top.minsize(720, 480)
+        top.configure(bg=C["bg"])
+        top.report_callback_exception = self._on_toplevel_exc
+        panel = SessionPanel(top, app, shell=self)
+        app.subscribe(panel.sink)
+        if app.perms is not None:
+            app.perms.ask_fn = panel.ask_perm   # 每窗独立权限门, 确认框归属清晰
+        top.protocol("WM_DELETE_WINDOW", lambda l=label: self._close_chat(l))
+        self.chats[label] = panel
+        self._focus_chat(label)
+        self._refresh_bar()
+        self._refresh_open_windows()
+        self._refresh_nav()
+        return panel
+
+    def _focus_chat(self, label):
+        top = self.chats[label].root
+        try:
+            top.deiconify()
+            top.lift()
+            top.focus_force()
+        except tk.TclError:
+            pass
+
+    def _close_chat(self, label):
+        """关窗 = 结束该对话: 停 UI 定时器 + 收敛 AgentApp(杀 MCP/落会话), 移出名册."""
+        pan = self.chats.pop(label, None)
+        if pan is None:
+            return
+        try:
+            pan.stop()
+        except Exception:
+            pass
+        try:
+            pan.app.shutdown()
+        except Exception:
+            pass
+        try:
+            pan.root.destroy()
+        except tk.TclError:
+            pass
+        self._refresh_bar()
+        self._refresh_open_windows()
+        self._refresh_nav()
+
+    def _on_toplevel_exc(self, exc, val, tb):
+        try:
+            messagebox.showerror("agent-term 内部错误", "%s: %s" % (exc.__name__, val))
+        except Exception:
+            pass
+
+    # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):
-        """可选模型 = 官方家(有 key: 默认档+自增档) + 中转站条目. label = 家/型号."""
+        """可调用 agent = 官方家(有 key: 默认档+自增档) + 中转站条目. label = 家/型号.
+
+        官方家的"默认档"看 settings 里的用户默认(设过默认立即反映), 否则用配置档.
+        自增档带备注/专用 key: label 附「（备注）」(同模型多 api 区分), entry 透传给
+        open_chat 使用."""
         out = []
         models = provider_mod.load_models()
         for name, p in self.providers.items():
             if not p.available:
                 continue
-            out.append({"label": "%s/%s" % (name, p.model),
-                        "name": name, "model": p.model})
+            dm = (self.settings.get("defaults") or {}).get(name) or p.model
+            out.append({"label": "%s/%s" % (name, dm), "name": name, "model": dm})
             if p.key_env:                       # 官方家: 家内自增档也算可选
                 for m in models:
-                    if m["provider"] == name and m["model"] != p.model:
-                        out.append({"label": "%s/%s" % (name, m["model"]),
-                                    "name": name, "model": m["model"]})
+                    if m["provider"] == name and m["model"] != dm:
+                        lab = m.get("label") or ""
+                        out.append({"label": "%s/%s%s" % (
+                                        name, m["model"],
+                                        ("（%s）" % lab) if lab else ""),
+                                    "name": name, "model": m["model"], "entry": m})
         return out
 
-    def make_agent(self, label):
-        """按 label 造一路并行 AgentApp(独立会话/trace, 共享权限门与旋钮)."""
-        for m in self.available_models():
-            if m["label"] != label:
-                continue
-            p = copy.copy(self.providers[m["name"]])
-            p.model = m["model"]
-            app = AgentApp(p, cwd=self.args.cwd or os.getcwd(), quiet=True,
-                           perms=self.perms,
-                           knobs=at_mod._collect_knobs(self.args),
-                           mode="frontend-parallel")
-            app.attach_mcp()
-            return app
-        return None
-
     def on_models_changed(self):
-        self._refresh_nav()     # key 库变动: 刷导航底部; 会话已建不换家(重启生效)
+        """模型库/默认档变更(模型页任何操作): 热刷导航与「可调用 agent」条, 免重启."""
+        self.settings = provider_mod.load_settings()
+        self._refresh_nav()
+        self._refresh_bar()
 
-    # ---- 选家(与 at.pick_provider 同链, 但没 key 返 None 不 die) ----
+    # ---- 选家(与 at.pick_provider 同链, 但没 key 返 None 不 die;
+    #      优先 --provider > AT_PROVIDER > settings 里的默认家) ----
     def _pick(self):
         want = self.args.provider
         if want and want in self.providers:
             cand = self.providers[want]
         else:
-            env_pick = os.environ.get("AT_PROVIDER")
-            cand = (self.providers[env_pick]
-                    if env_pick in self.providers else None)
+            pref = os.environ.get("AT_PROVIDER") or (
+                self.settings.get("preferred_provider") or "")
+            cand = self.providers.get(pref) if pref else None
             if cand is None or not cand.available:
                 cand = next((p for p in self.providers.values() if p.available), None)
         if cand is not None and cand.available:
-            if self.args.model:
-                cand.model = self.args.model
+            dm = (self.settings.get("defaults") or {}).get(cand.name, "")
+            model = self.args.model or dm or cand.model
+            if model != cand.model:
+                cand = copy.copy(cand)        # 别把覆盖档写回共享 provider 对象
+                cand.model = model
             return cand
         return None
 
     def shutdown(self):
-        if self.agent_app is not None:
-            self.agent_app.shutdown()
+        for pan in self.chats.values():
+            try:
+                pan.app.shutdown()
+            except Exception:
+                pass
 
 
 def main(argv=None):

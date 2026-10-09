@@ -80,6 +80,29 @@ def key_source(p) -> str:
 #      —— 自带连接配置与 key(OpenAI 兼容协议的中转都走这个).
 MODELS_STORE = os.path.join(os.path.expanduser("~"), ".agent-term", "models.json")
 
+# ------ 用户偏好(M8.4: 默认家/档) ------
+# "设为默认"写这里 —— providers.json 是共享配置(课题实验也在消费), 本程序不自动改写它.
+SETTINGS_STORE = os.path.join(os.path.expanduser("~"), ".agent-term", "settings.json")
+
+
+def load_settings() -> dict:
+    try:
+        with open(SETTINGS_STORE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def set_default_model(provider: str, model: str) -> None:
+    """把 (家, 型号) 设为用户默认: 家成为优先选家, 型号为该家默认档."""
+    os.makedirs(os.path.dirname(SETTINGS_STORE), exist_ok=True)
+    s = load_settings()
+    s["preferred_provider"] = provider
+    s.setdefault("defaults", {})[provider] = model
+    with open(SETTINGS_STORE, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False, indent=2)
+
 
 def load_models() -> list:
     try:
@@ -305,3 +328,23 @@ def probe(providers, name) -> str:
         name, p.model, r.latency_ms / 1000.0,
         r.usage.get("prompt_tokens", "?"), r.usage.get("completion_tokens", "?"),
         (r.message.get("content") or "").strip()[:60])
+
+
+def fetch_models(p, timeout: int = 30) -> list:
+    """该家真实可调型号清单: GET {base_url}/models (OpenAI 兼容; deepseek/glm 实测可用).
+
+    返回去重保序的 id 列表; 网络/形状异常原样上抛, 由 UI 层显示原因 + 重试."""
+    req = urllib.request.Request(p.base_url + "/models")
+    if p.key:
+        req.add_header("Authorization", "Bearer " + p.key)
+    with _open(req, timeout) as r:
+        data = json.loads(r.read().decode("utf-8", "replace"))
+    out, seen = [], set()
+    for m in (data.get("data") or []):
+        mid = m.get("id") if isinstance(m, dict) else None
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    if not out:
+        raise ValueError("响应里没有 data[].id 模型清单")
+    return out

@@ -80,19 +80,26 @@ jsonl, 首跑自动铸 golden.
 
 ## 挂 MCP server(外挂工具)
 
-复制 `mcp.example.json` 为 `mcp.json`, 声明任意 stdio MCP server:
+复制 `mcp.example.json` 为 `mcp.json`(本地清单被 gitignore), 声明任意 stdio MCP server.
+`mcp.example.json` 自带的就是实战配置 wechat-eye(微信截图+OCR), 三步上线:
 
-```json
-{"servers": [{"name": "wechat_eye",
-              "cmd": ["python", "C:/path/to/wechat-eye/server.py"],
-              "risk": "read",
-              "force": {"screenshot": {"attach_image": false}}}]}
+```bash
+git clone https://github.com/Zhu-B/wechat-eye wechat-eye   # 私有库需先有权限; clone 进 agent-term 目录下
+copy mcp.example.json mcp.json                              # 示例已用 __BASE__ 占位符, 免改路径
+python at.py                                                # 启动时 [mcp] 行确认挂载, 失败则跳过不拖垮平台
 ```
+
+wechat-eye 的环境要求: Windows 自带 PowerShell(零安装); OCR 走系统内置引擎,
+**需中文语言包**(英文裸装系统先装中文语言包, 否则建不出 OCR 引擎); 微信 4.x
+(默认 process 参数已对准主窗, 不要让模型改传 WeChat —— 会误匹配到内置浏览器).
 
 启动时自动 spawn + 握手 + 拉工具清单, 工具以 `mcp__<名>__<工具>` 并进注册表,
 权限门照常把关(`risk: read` 免确认 / `write` 弹框), 退出自动树杀无孤儿进程.
-`cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `force` 是永远赢的强制参数层
-(例如截图工具强制关内嵌图片 —— 文本模型看不见图还占上下文).
+清单字段: `cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `defaults` 是模型可覆盖的
+基础参数层, `force` 是永远赢的强制层(例如截图工具强制关内嵌图片 —— 文本模型看不见图
+还占上下文); `hint` 追加到该 server 每个工具的描述里, 是喂给模型的使用规则
+(wechat-eye 示例里的 hint 就是完整任务确认流: crop=chat 只读右侧聊天区 → 提炼候选 →
+问"是这条吗" → 确认后动手).
 
 ## 设计红线
 
@@ -120,5 +127,7 @@ jsonl, 首跑自动铸 golden.
 - bash 工具选 bash 的顺序: PATH 里的**真 bash**(Git Bash 优先) → cmd.exe; **跳过 WSL 启动器**
   (WindowsApps/System32 下的 bash.exe —— 它往 stderr 吐 UTF-16 的 WSL 警告会污染工具输出)
 - 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030, 行尾统一 LF
+- 本仓库与 wechat-eye 均为私有库; 国内直连 github.com 间歇性 connection reset,
+  clone/push 失败重试几次即可(实测 2-3 次内必过), 顽固时 `git config http.version HTTP/1.1`
 
 Python ≥ 3.8(用了 walrus 之外的现代特性按 3.8 收敛; 3.13 实测).

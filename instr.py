@@ -85,6 +85,11 @@ class EventBus:
         self._seq = 0
         self._lock = threading.Lock()
 
+    def add_sink(self, sink) -> None:
+        """运行中加 sink(M7: 前端/采集器 subscribe 用; 挂上即开始收后续事件)."""
+        with self._lock:
+            self.sinks.append(sink)
+
     def emit(self, type_: str, **data) -> None:
         with self._lock:
             self._seq += 1

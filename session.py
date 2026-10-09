@@ -61,6 +61,14 @@ class Session:
     def metas(self):
         return [line["obj"] for line in self._read_lines() if line.get("kind") == "meta"]
 
+    def todos(self):
+        """任务清单(M7): 取最后一条 kind=todo 行(全量写式, 后写覆盖前写)."""
+        out = []
+        for line in self._read_lines():
+            if line.get("kind") == "todo":
+                out = line["obj"]
+        return out if isinstance(out, list) else []
+
     def _read_lines(self):
         try:
             with open(self.path, encoding="utf-8") as f:

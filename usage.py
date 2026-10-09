@@ -76,6 +76,29 @@ def fmt_report(rep, prices=None) -> str:
     return "\n".join(lines)
 
 
+def context_level(trace_path):
+    """当前上下文水位 = 最近一次请求的 prompt_tokens(None=没有请求).
+    auto-compact 的水位线判断同源(不另立账)."""
+    last = None
+    try:
+        with open(trace_path, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    ev = json.loads(ln)
+                except Exception:
+                    continue
+                if ev.get("type") == "llm_response":
+                    pt = (ev.get("data") or {}).get("usage", {}).get("prompt_tokens")
+                    if pt:
+                        last = pt
+    except OSError:
+        return None
+    return last
+
+
 def report_for_session(trace_path) -> str:
     """REPL /usage 用: 单会话 trace → 人话表(带 providers.json 价格)."""
     rep = report([trace_path])

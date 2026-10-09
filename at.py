@@ -38,13 +38,12 @@ except Exception:
 import agent
 import instr
 import knobs as knobs_mod
-import mcpclient
 import perms as perms_mod
-import prompts as prompts_mod
 import provider as provider_mod
-import session as session_mod
 import tui
 import usage as usage_mod
+import tools
+from driver import AgentApp, build_sysprompt
 from tools import build_registry
 
 HISTORY_PATH = os.path.join(instr.RUN_DIR, "history.txt")
@@ -67,105 +66,18 @@ def _collect_knobs(args):
 
 
 def _sysprompt(p, cwd, registry):
-    """装配系统提示词, 顺带返回 AGENT.md 发现结果(banner 展示用)."""
-    md = prompts_mod.discover_agent_md(cwd)
-    sp = prompts_mod.build_sysprompt(cwd, registry=registry,
-                                     provider=p.name, model=p.model, agent_md=md)
-    return sp, md
+    """装配系统提示词(driver.build_sysprompt 的兼容别名, e2e 脚本在用)."""
+    return build_sysprompt(p, cwd, registry)
 
 
 # ------ /compact ------
-COMPACT_MIN_CHARS = 2000        # 会话小于此规模不压(摘要本身也花钱, 不做亏本买卖)
-
-SUMMARIZER_PROMPT = (
-    "你是会话压缩器. 把给定的 agent 对话历史压缩成一份'接续摘要', 供同一个 agent "
-    "无损接续工作. 必须保留: 用户的目标与偏好指示 / 已做的关键决定及其理由 / "
-    "涉及到的文件路径与命令 / 工具核实过的事实与数字 / 未完成事项与下一步. "
-    "丢弃: 寒暄 / 失败尝试的细节(只留'试过X不行'一句) / 工具原始输出的原文. "
-    "用中文条目式输出, 不超过 1200 字, 不要调用任何工具."
-)
-
-
-def _render_for_summary(messages):
-    """把消息列渲染成给摘要器的纯文本(tool_calls/长内容都裁剪)."""
-    lines = []
-    for m in messages:
-        role = m.get("role", "?")
-        if role == "tool":
-            content = (m.get("content") or "")[:300]
-            lines.append("tool[%s]: %s" % (m.get("tool_call_id", ""), content))
-            continue
-        text = (m.get("content") or "")[:2000]
-        calls = m.get("tool_calls") or []
-        if calls:
-            rendered = "; ".join("%s(%s)" % (
-                (c.get("function") or {}).get("name", ""),
-                ((c.get("function") or {}).get("arguments") or "")[:200])
-                for c in calls)
-            text = (text + " " if text else "") + "[调用 " + rendered + "]"
-        lines.append("%s: %s" % (role, text))
-    return "\n".join(lines)
-
-
+# M7: 压缩核心已下沉为 AgentLoop.compact()(手动/自动共用), 这里只留兼容薄包装
 def do_compact(p, loop, sess, bus, cwd, registry, perms, knobs=None):
-    """/compact 的核心(纯参数, 供 REPL 与回归网共用).
-
-    流程: 会话太小 → 不压; 否则摘要调用(无工具, 事件照发走记账) →
-    消息替换为 [新系统提示词, 前情摘要] → transcript 轮转(旧文件改名
-    .pre-compact 保留, 同 sid 新文件记 compact meta + 压缩后消息) → 新 loop.
-    返回 (stats dict, ""); 失败返回 (None, 原因)."""
-    msgs = loop.messages
-    chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs)
-    if len(msgs) < 4 or chars < COMPACT_MIN_CHARS:
-        return None, "会话还小(%d 条 / %d 字符 < %d), 不值得压缩" % (
-            len(msgs), chars, COMPACT_MIN_CHARS)
-
-    sum_msgs = [{"role": "system", "content": SUMMARIZER_PROMPT},
-                {"role": "user",
-                 "content": "把以下 agent 对话历史压缩成接续摘要:\n\n"
-                            + _render_for_summary(msgs)}]
-    payload = p.build_payload(sum_msgs, tools=None)
-    sha = instr.payload_sha1(payload)
-    bus.emit("llm_request", provider=p.name, model=p.model,
-             payload=payload, payload_sha1=sha)
-    result = p.send(payload)
-    if result is None:
-        return None, "摘要调用失败: %s (会话未动)" % p.last_error
-    bus.emit("llm_response", provider=p.name, model=p.model,
-             message=result.message, usage=result.usage,
-             finish_reason=result.finish_reason, latency_ms=result.latency_ms,
-             cached=result.cached, _raw=result.raw)
-    summary = (result.message.get("content") or "").strip()
-    if not summary:
-        return None, "摘要为空, 放弃压缩 (会话未动)"
-
-    sp, _ = _sysprompt(p, cwd, registry)
-    new_msgs = [{"role": "system", "content": sp},
-                {"role": "user",
-                 "content": "[前情摘要] 以下是此前会话的机器压缩, 事实以此为准, "
-                            "从这里继续协助用户:\n\n" + summary}]
-    new_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in new_msgs)
-
-    # transcript 轮转: 先关句柄(Windows 打开中的文件不能 rename), 旧档保留
-    sess.close()
-    rot = sess.path + ".pre-compact"
-    n = 1
-    while os.path.exists(rot):
-        n += 1
-        rot = "%s.pre-compact-%d" % (sess.path, n)
-    os.rename(sess.path, rot)
-    new_sess = session_mod.Session(sess.sid, sess.path)
-    new_sess.meta(event="compact", before_messages=len(msgs), before_chars=chars,
-                  after_messages=len(new_msgs), after_chars=new_chars,
-                  rotated_from=os.path.basename(rot))
-    for m in new_msgs:
-        new_sess.append("message", m)
-    new_loop = agent.AgentLoop(p, registry, bus, preload=new_msgs,
-                               cwd=cwd, session=new_sess, perms=perms,
-                               knobs=knobs if knobs is not None else loop.knobs)
-    return {"loop": new_loop, "session": new_sess, "rotated": rot,
-            "before": (len(msgs), chars), "after": (len(new_msgs), new_chars),
-            "usage": result.usage or {}}, ""
+    """兼容包装(旧签名): 委托 loop.compact(). 返回 stats 带 "loop" 键(同一对象)."""
+    stats, err = loop.compact()
+    if stats is None:
+        return None, err
+    return {**stats, "loop": loop, "session": loop.session}, ""
 
 
 def die(msg, code=2):
@@ -196,32 +108,13 @@ def pick_provider(providers, want):
 
 
 # ------ Assembly ------
-def make_session_and_loop(p, args, mode, preload=None, perms=None, registry=None,
-                          knobs=None):
-    """会话 + 总线 + 循环的一次性装配(REPL 的 /resume /clear 也走这里重建)."""
-    cwd = args.cwd or os.getcwd()
-    registry = registry or build_registry()
-    knobs = knobs if knobs is not None else _collect_knobs(args)
-    if getattr(args, "resume", None) and session_mod.Session.latest():
-        sess = session_mod.Session.resume(args.resume)
-    else:
-        sess = session_mod.Session.new(cwd=cwd)
-    sess.meta(provider=p.name, model=p.model, cwd=cwd, mode=mode)
-    trace_path = os.path.join(instr.TRACE_DIR, sess.sid + ".jsonl")
-    bus = instr.EventBus(sess.sid,
-                         [instr.raw_store_sink(),
-                          instr.jsonl_sink(trace_path),
-                          instr.plain_sink() if args.plain else tui.render_sink()])
-    sp, _ = _sysprompt(p, cwd, registry)
-    loop = agent.AgentLoop(p, registry, bus, sysprompt=sp,
-                           cwd=cwd, session=sess, preload=preload, perms=perms,
-                           knobs=knobs)
-    return sess, trace_path, bus, loop
+# M7: 装配已下沉 driver.AgentApp(会话+总线+循环+resume/clear/compact/sessions);
+# at.py 只剩 CLI 与终端呈现. make_session_and_loop 被 AgentApp 取代.
 
 
 def banner(p, sess, trace_path, agent_md=None, knobs=None):
     cwd = os.getcwd().replace("\\", "/")
-    print("%sagent-term M6%s · %s/%s" % (tui.BOLD, tui.RST, p.name, p.model))
+    print("%sagent-term M7%s · %s/%s" % (tui.BOLD, tui.RST, p.name, p.model))
     md_note = " · AGENT.md ×%d" % len(agent_md) if agent_md else ""
     print("%s工作目录 %s · 会话 %s%s%s" % (tui.DIM, cwd, sess.sid, md_note, tui.RST))
     if knobs:
@@ -243,19 +136,20 @@ def after_turn(summary):
 BARE_COMMANDS = {"exit": "exit", "quit": "exit", "q": "exit",
                  "help": "help", "usage": "usage", "resume": "resume",
                  "clear": "clear", "compact": "compact",
-                 "knobs": "knobs", "knob": "knob"}
+                 "knobs": "knobs", "knob": "knob", "todos": "todos",
+                 "sessions": "sessions"}
 
 
 def _slash(cmd, st, rest="") -> str:
-    """处理命令(已归一化的命令词 + 命令后的尾巴参数). st 是 REPL 状态袋
-    (loop/session/trace_path 可被 /resume /clear 重建). 返回 "exit" 表示退出."""
-    p, args = st["provider"], st["args"]
+    """处理命令(纯终端呈现层): 业务动作全部委托 st["app"](driver.AgentApp).
+    返回 "exit" 表示退出 REPL."""
+    app, p = st["app"], st["provider"]
     if cmd in ("exit", "quit", "q"):
         return "exit"
     if cmd == "help":
-        print("命令: usage 本会话token账 · resume 续上一会话 · clear 新会话 · "
-              "compact 压缩会话(摘要替换旧消息, 省token) · "
-              "knobs 看当前旋钮 · knob k=v 设/改(k= 清除) · "
+        print("命令: usage 本会话token账 · sessions 会话列表 · resume [sid前缀] 续会话 · "
+              "clear 新会话 · compact 压缩会话(摘要替换旧消息, 省token) · "
+              "knobs 看当前旋钮 · knob k=v 设/改(k= 清除) · todos 任务清单 · "
               "exit 退出(或双击 Ctrl+C). 斜杠 /usage 和裸写 usage 都行")
     elif cmd == "knob":
         kv = knobs_mod.parse_pairs([rest])
@@ -264,17 +158,17 @@ def _slash(cmd, st, rest="") -> str:
             return None
         for k, v in kv.items():
             if v == "":
-                st["loop"].knobs.pop(k, None)
+                app.knob_clear(k)
                 print("已清除旋钮 %s" % k)
             else:
-                st["loop"].knobs[k] = v
+                app.knob_set(k, v)
                 applied = knobs_mod.apply({}, {k: v},
                                           getattr(p, "family", ""))[1].get(k, {})
                 note = applied.get("note", "")
                 print("已设 %s=%r (%s)" % (k, v, note if applied.get("applied")
                                            else "⚠ " + note))
     elif cmd == "knobs":
-        ks = st["loop"].knobs
+        ks = app.loop.knobs
         if not ks:
             print("当前无旋钮 (来源: 启动 flag/--knob/AT_KNOBS env/会话内 /knob)")
             return None
@@ -285,56 +179,41 @@ def _slash(cmd, st, rest="") -> str:
                                             r.get("field") if r.get("applied")
                                             else "不注入(" + r.get("note", "?") + ")"))
     elif cmd == "usage":
-        print(usage_mod.report_for_session(st["trace_path"]))
-    elif cmd == "resume":
-        try:
-            files = sorted(f for f in os.listdir(session_mod.SESSIONS_DIR)
-                           if f.endswith(".jsonl"))
-        except OSError:
-            files = []
-        cur = os.path.basename(st["session"].path)
-        cands = [f for f in files if f != cur] or files
-        if not cands:
-            print("没有别的可续会话")
+        print(usage_mod.report_for_session(app.trace_path))
+        lvl = usage_mod.context_level(app.trace_path)
+        print("上下文水位: 最近请求 %s tokens · 自动压缩阈值 %s (AT_AUTOCOMPACT_TOK, 0=关)"
+              % ("?" if lvl is None else lvl, app.loop.autocompact_tokens))
+    elif cmd == "todos":
+        items = app.todos()
+        print("当前任务清单(%d 条):" % len(items))
+        print(tools.render_todos(items) or "(空)")
+    elif cmd == "sessions":
+        rows = app.sessions()
+        if not rows:
+            print("没有历史会话")
             return None
-        path = os.path.join(session_mod.SESSIONS_DIR, cands[-1])
-        msgs = session_mod.Session.resume(path).messages()
-        st["session"] = session_mod.Session.resume(path)
-        st["session"].meta(provider=p.name, model=p.model, event="resume_in_repl")
-        st["trace_path"] = os.path.join(instr.TRACE_DIR, st["session"].sid + ".jsonl")
-        st["bus"] = instr.EventBus(st["session"].sid,
-                                   [instr.raw_store_sink(),
-                                    instr.jsonl_sink(st["trace_path"]),
-                                    instr.plain_sink() if args.plain else tui.render_sink()])
-        st["loop"] = agent.AgentLoop(p, st.get("registry") or build_registry(), st["bus"],
-                                     sysprompt=_sysprompt(p, st["cwd"], st.get("registry") or build_registry())[0],
-                                     cwd=st["cwd"], session=st["session"], preload=msgs,
-                                     perms=st.get("perms"), knobs=st.get("knobs"))
+        print("%-24s %-10s %-12s %6s  %s"
+              % ("sid", "provider", "model", "msgs", "时间"))
+        for r in rows:
+            when = time.strftime("%m-%d %H:%M", time.localtime(r["mtime"]))
+            print("%-24s %-10s %-12s %6d  %s%s"
+                  % (r["sid"], r["provider"] or "-", r["model"] or "-",
+                     r["messages"], when, "  ← 当前" if r["current"] else ""))
+    elif cmd == "resume":
+        sess, err = app.resume(rest or None)
+        if sess is None:
+            print("%s%s%s" % (tui.YELLOW, err, tui.RST))
+            return None
         print("已续上 %s(%d 条消息) · trace %s"
-              % (cands[-1], len(msgs), st["trace_path"]))
+              % (sess.sid, len(app.loop.messages), app.trace_path))
     elif cmd == "clear":
-        sess_new = session_mod.Session.new(cwd=st["cwd"])
-        sess_new.meta(provider=p.name, model=p.model, event="clear_in_repl")
-        st["session"] = sess_new
-        st["trace_path"] = os.path.join(instr.TRACE_DIR, sess_new.sid + ".jsonl")
-        st["bus"] = instr.EventBus(sess_new.sid,
-                                   [instr.raw_store_sink(),
-                                    instr.jsonl_sink(st["trace_path"]),
-                                    instr.plain_sink() if args.plain else tui.render_sink()])
-        st["loop"] = agent.AgentLoop(p, st.get("registry") or build_registry(), st["bus"],
-                                     sysprompt=_sysprompt(p, st["cwd"], st.get("registry") or build_registry())[0],
-                                     cwd=st["cwd"], session=sess_new,
-                                     perms=st.get("perms"), knobs=st.get("knobs"))
-        print("新会话 %s" % sess_new.sid)
+        sess = app.clear()
+        print("新会话 %s" % sess.sid)
     elif cmd == "compact":
-        stats, err = do_compact(p, st["loop"], st["session"], st["bus"], st["cwd"],
-                                st.get("registry") or build_registry(),
-                                st.get("perms"))
+        stats, err = app.compact()
         if stats is None:
             print("%s%s%s" % (tui.YELLOW, err, tui.RST))
             return None
-        st["loop"] = stats["loop"]
-        st["session"] = stats["session"]
         bn, bc = stats["before"]
         an, ac = stats["after"]
         u = stats["usage"]
@@ -350,25 +229,23 @@ def _slash(cmd, st, rest="") -> str:
 
 # ------ REPL ------
 def repl(p, args, editor_factory=None):
-    """交互主循环. editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty 全链路测
-    (测试模式不自动挂真 MCP, 免得单测去 spawn wechat-eye)."""
+    """交互主循环(终端壳). editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty
+    全链路测(测试模式不自动挂真 MCP, 免得单测去 spawn wechat-eye)."""
     perms = perms_mod.Perms(ask_fn=tui.confirm)   # 交互模式: 写/执行类弹确认框
-    registry = build_registry()
-    mcp = [] if editor_factory else mcpclient.boot_mcp(registry)
-    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="repl",
-                                                        perms=perms, registry=registry)
-    st = {"provider": p, "args": args, "session": sess, "trace_path": trace_path,
-          "bus": bus, "loop": loop, "perms": perms, "registry": registry,
-          "cwd": args.cwd or os.getcwd(), "knobs": loop.knobs}
+    app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
+                   registry=build_registry(), knobs=_collect_knobs(args),
+                   resume=getattr(args, "resume", False), mode="repl")
+    if not editor_factory:
+        app.attach_mcp()
+    st = {"app": app, "provider": p, "args": args}
 
     hist = [] if editor_factory else tui.load_history(HISTORY_PATH)
     editor = (editor_factory() if editor_factory
               else tui.LineEditor(prompt="at> ", history=hist))
     restore = None if editor_factory else tui.enable_vt()
 
-    banner(p, sess, trace_path,
-           agent_md=prompts_mod.discover_agent_md(args.cwd or os.getcwd()),
-           knobs=loop.knobs)
+    _, md = build_sysprompt(p, app.cwd, app.registry)
+    banner(p, app.session, app.trace_path, agent_md=md, knobs=app.loop.knobs)
     last_ctrl_c = 0.0
     try:
         while True:
@@ -395,7 +272,7 @@ def repl(p, args, editor_factory=None):
                     break
                 continue
             try:
-                summary = st["loop"].run_turn(text)
+                summary = app.send(text)
             except KeyboardInterrupt:  # 兜底: 正常应由 run_turn 内部接住并收好尾
                 print("%s[已中断]%s" % (tui.RED, tui.RST))
                 continue
@@ -405,8 +282,7 @@ def repl(p, args, editor_factory=None):
             tui.save_history(HISTORY_PATH, getattr(editor, "history", []))
             if restore:
                 restore()
-        for c in mcp:
-            c.shutdown()
+        app.shutdown()
     print("%s再见.%s" % (tui.DIM, tui.RST))
     return 0
 
@@ -418,28 +294,27 @@ def run_oneshot(providers, args):
         p.model = args.model
     # one-shot 无 stdin 可问人: 默认全拒写/执行(安全), --yes 才放行
     perms = perms_mod.Perms(auto="allow" if args.yes else "deny")
-    registry = build_registry()
-    mcp = mcpclient.boot_mcp(registry)
+    app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
+                   registry=build_registry(), knobs=_collect_knobs(args),
+                   resume=getattr(args, "resume", False), mode="oneshot")
+    app.attach_mcp()
     try:
-        sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="oneshot",
-                                                            perms=perms, registry=registry)
         t0 = time.time()
-        summary = loop.run_turn(args.prompt)
+        summary = app.send(args.prompt)
         wall = time.time() - t0
         print()
         print("[turn] %d 轮 · prompt %d / completion %d tokens · 墙钟 %.1fs%s"
               % (summary.iterations, summary.usage_total["prompt_tokens"],
                  summary.usage_total["completion_tokens"], wall,
                  " · 被中断" if summary.aborted else ""))
-        print("[session] %s" % sess.path)
-        print("[trace] %s" % trace_path)
+        print("[session] %s" % app.session.path)
+        print("[trace] %s" % app.trace_path)
         if summary.error:
             print("[error] %s" % summary.error)
             return 1
         return 0
     finally:
-        for c in mcp:
-            c.shutdown()
+        app.shutdown()
 
 
 # ------ Main ------

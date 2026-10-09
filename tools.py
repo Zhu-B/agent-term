@@ -533,6 +533,11 @@ def run_todo(args, ctx):
     ctx.todos = clean
     if ctx.bus is not None:
         ctx.bus.emit("todo_update", items=clean)   # TUI/实验采集器可订阅
+    if ctx.session is not None:
+        try:
+            ctx.session.append("todo", clean)      # M7 断电续传: 全量写式落 transcript
+        except Exception:
+            pass
     return ToolRet(True, "任务清单已更新(%d 条):\n%s" % (len(clean), render_todos(clean)))
 
 

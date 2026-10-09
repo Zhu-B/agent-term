@@ -428,6 +428,101 @@ def knobs_selfcheck() -> list:
     return checks
 
 
+# ------ Runlab self-check (M7) ------
+def runlab_selfcheck() -> list:
+    """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
+    import runlab as runlab_mod
+    checks = []
+    out = tempfile.mkdtemp(prefix="at_v_lab_")
+    jobs = [
+        {"id": "a", "prompt": "问一", "reps": 2, "sysprompt": "v", "tools": False,
+         "knobs": {"temperature": 0.1}},
+        {"id": "b", "prompt": "问二", "reps": 1, "sysprompt": "v", "tools": False},
+    ]
+
+    def provider_get(name):
+        # 一问一答: FakeProvider 剧本按格重建
+        return FakeProvider([{"content": "答"}])
+
+    rows = runlab_mod.run_batch(jobs, provider_get, out, os.path.join(out, "sb"),
+                                log=lambda *a: None)
+    checks.append(("runlab:格数=任务×reps", len(rows) == 3,
+                   "rows=%d" % len(rows)))
+    checks.append(("runlab:summary逐行落盘",
+                   os.path.isfile(os.path.join(out, "summary.jsonl"))
+                   and sum(1 for _ in open(os.path.join(out, "summary.jsonl"),
+                                           encoding="utf-8")) == 3, ""))
+    r0 = rows[0]
+    checks.append(("runlab:因变量字段齐",
+                   all(k in r0 for k in ("iterations", "prompt_tokens",
+                                         "completion_tokens", "wall_s", "final_head",
+                                         "knob_record")), str(sorted(r0))))
+    checks.append(("runlab:旋钮record从trace摘出",
+                   r0["knob_record"].get("temperature", {}).get("applied") is True,
+                   str(r0["knob_record"])))
+    traces = sorted(f for f in os.listdir(out) if f.endswith(".trace.jsonl"))
+    checks.append(("runlab:每格独立trace", len(traces) == 3, str(traces)))
+
+    def boom_get(name):
+        raise RuntimeError("provider 没了")
+    rows2 = runlab_mod.run_batch([{"id": "x", "prompt": "p", "reps": 1,
+                                   "sysprompt": "v", "tools": False}],
+                                 boom_get, out, os.path.join(out, "sb2"),
+                                 log=lambda *a: None)
+    checks.append(("runlab:单格崩不烧批(记error)",
+                   len(rows2) == 1 and rows2[0]["error"], str(rows2[0].get("error"))))
+    shutil.rmtree(out, ignore_errors=True)
+    return checks
+
+
+# ------ M7 self-check (todo 续传 / auto-compact) ------
+def m7_selfcheck() -> list:
+    import json as _json
+    checks = []
+    sb = tempfile.mkdtemp(prefix="at_v_m7_")
+    trace_path = os.path.join(sb, "trace.jsonl")
+    todo_items = [{"content": "第一步", "status": "done"},
+                  {"content": "第二步", "status": "in_progress"}]
+    todo_call = {"content": "", "tool_calls": [
+        {"id": "t1", "type": "function",
+         "function": {"name": "todo",
+                      "arguments": _json.dumps({"items": todo_items},
+                                                ensure_ascii=False)}}]}
+    steps = [todo_call, {"content": "清单已列: " + "甲" * 1200},
+             {"content": "结论乙: " + "乙" * 1200},
+             {"content": "摘要: 目标X; 待办Y."},
+             {"content": "续答完成"}]
+    bus = instr.EventBus("v_m7", [instr.jsonl_sink(trace_path)])
+    sess = session_mod.Session("v_m7", os.path.join(sb, "s.jsonl"))
+    fp = FakeProvider(steps)
+    try:
+        loop = agent.AgentLoop(fp, build_registry(), bus, sysprompt="verify",
+                               cwd=sb, session=sess)
+        loop.run_turn("列清单")            # 消耗 todo_call + final
+        checks.append(("todo:落transcript", sess.todos() == todo_items,
+                       str(sess.todos())))
+        loop2 = agent.AgentLoop(fp, build_registry(), bus, sysprompt="verify",
+                                cwd=sb, session=None, todos=todo_items)
+        checks.append(("todo:构造参数恢复", loop2.ctx.todos == todo_items, ""))
+
+        # auto-compact: 阈值只在第三轮前设 1 → 第三轮 run_turn 开工前自动压缩一次
+        loop.run_turn("第二问")            # 消耗 结论乙
+        loop.autocompact_tokens = 1
+        loop.run_turn("第三问")            # 触发 auto_compact + 摘要 + 续答
+        with open(trace_path, encoding="utf-8") as f:
+            evs = [json.loads(ln) for ln in f if ln.strip()]
+        autos = [e for e in evs if e["type"] == "auto_compact"]
+        checks.append(("autocompact:超线自动压缩触发",
+                       len(autos) == 1 and (autos[0]["data"].get("stats") or {}).get("after"),
+                       str(len(autos))))
+        checks.append(("autocompact:压缩后水位重置",
+                       loop._last_prompt_tokens > 0 and loop.messages[0].get("role") == "system",
+                       "last=%s msgs=%d" % (loop._last_prompt_tokens, len(loop.messages))))
+    finally:
+        shutil.rmtree(sb, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -504,6 +599,18 @@ def main(argv):
 
     print("== 旋钮层自检 (M6) ==")
     for name, ok, detail in knobs_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 批跑器自检 (M7) ==")
+    for name, ok, detail in runlab_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== M7 杂项自检(todo 续传/auto-compact) ==")
+    for name, ok, detail in m7_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

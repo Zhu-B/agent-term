@@ -122,6 +122,31 @@ Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
 | M4 | MCP client(可挂任意 stdio MCP server) | ✅ |
 | M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | ✅ |
 | M6 | 实验旋钮注入缝 ✅ · SSE 流式(待前端再做) · Anthropic 适配器(待做) | |
+| M7 | 实验批跑器 + auto-compact + todo 续传 + AgentApp 无头驱动接口(前端就绪) | ✅ |
+
+## M7: 批跑器 + 水位管理 + 无头驱动(前端就绪)
+
+- **`runlab.py` 实验批跑器**: 任务 × 模型 × 旋钮 × 重复数矩阵扫描, 每格独立
+  沙箱/会话/trace, `summary.jsonl` 一行一格(自变量+因变量+旋钮 record),
+  单格崩不烧批, Ctrl+C 保存已完成. 任务文件见 `run/lab.example.jsonl`:
+  `python runlab.py run/lab.example.jsonl [--limit 4]`
+- **auto-compact 水位管理**: 每轮开工前检查最近请求 prompt_tokens, 超过
+  `AT_AUTOCOMPACT_TOK`(默认 80000, 0=关)自动压缩; `/usage` 显示当前水位.
+  压缩核心在 `AgentLoop.compact()`(手动/自动/`/compact` 一条路, 原地替换).
+- **todo 断电续传**: 任务清单全量落 transcript(kind=todo), `/resume` 与
+  compact 后自动恢复; `/todos` 随时查看.
+- **`driver.py AgentApp` 无头驱动接口 —— 写前端的入口**:
+  ```python
+  from driver import AgentApp
+  app = AgentApp(provider, cwd=..., perms=...)
+  app.subscribe(gui_sink)          # 事件总线挂前端渲染器/采集器
+  summary = app.send("任务...")    # 同步一轮, 过程事件全走总线
+  # 另有: compact() / knob_set/clear / resume(sid) / clear() /
+  #       sessions() 会话栏数据 / todos() / interrupt() / shutdown()
+  ```
+  终端 REPL(at.py)现在只是 AgentApp 的第一个壳; 未来 GUI/服务化 = 第二个壳
+  (在 AgentApp 外包 HTTP/WS, 不动内核). `/sessions` 列历史会话,
+  `/resume <sid前缀>` 选择性续.
 
 ## M6a: 实验旋钮层(knobs.py, 研究仪器首秀)
 

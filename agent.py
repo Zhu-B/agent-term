@@ -14,17 +14,53 @@ preload 参数支持 resume 时把旧会话消息整体搬进来(不再注系统
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 
 import instr
 import knobs as knobs_mod
+import prompts as prompts_mod
+import session as session_mod
 import tools
 from instr import payload_sha1, sha1_text
 
 MAX_ITERS = 25      # 熔断: 防模型无限调工具烧钱
 RETRIES = 2         # provider.send 失败重试次数(共 1+RETRIES 次尝试)
 BACKOFF = 2.0       # 退避基数: 2s, 4s
+
+COMPACT_MIN_CHARS = 2000            # 会话小于此规模不压(摘要也花钱, 不做亏本买卖)
+AUTOCOMPACT_ENV = "AT_AUTOCOMPACT_TOK"
+AUTOCOMPACT_DEFAULT = 80000         # 默认水位线(prompt tokens); 0=关闭
+
+SUMMARIZER_PROMPT = (
+    "你是会话压缩器. 把给定的 agent 对话历史压缩成一份'接续摘要', 供同一个 agent "
+    "无损接续工作. 必须保留: 用户的目标与偏好指示 / 已做的关键决定及其理由 / "
+    "涉及到的文件路径与命令 / 工具核实过的事实与数字 / 未完成事项与下一步. "
+    "丢弃: 寒暄 / 失败尝试的细节(只留'试过X不行'一句) / 工具原始输出的原文. "
+    "用中文条目式输出, 不超过 1200 字, 不要调用任何工具."
+)
+
+
+def _render_for_summary(messages):
+    """把消息列渲染成给摘要器的纯文本(tool_calls/长内容都裁剪)."""
+    lines = []
+    for m in messages:
+        role = m.get("role", "?")
+        if role == "tool":
+            content = (m.get("content") or "")[:300]
+            lines.append("tool[%s]: %s" % (m.get("tool_call_id", ""), content))
+            continue
+        text = (m.get("content") or "")[:2000]
+        calls = m.get("tool_calls") or []
+        if calls:
+            rendered = "; ".join("%s(%s)" % (
+                (c.get("function") or {}).get("name", ""),
+                ((c.get("function") or {}).get("arguments") or "")[:200])
+                for c in calls)
+            text = (text + " " if text else "") + "[调用 " + rendered + "]"
+        lines.append("%s: %s" % (role, text))
+    return "\n".join(lines)
 
 
 class AbortFlag:
@@ -48,7 +84,8 @@ class TurnSummary:
 
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
-                 cwd=None, session=None, preload=None, perms=None, knobs=None):
+                 cwd=None, session=None, preload=None, perms=None, knobs=None,
+                 todos=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
@@ -57,9 +94,17 @@ class AgentLoop:
         self.abort = AbortFlag()
         self.perms = perms
         self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms,
-                                 bus=bus)
+                                 bus=bus, session=session)
+        if todos:
+            self.ctx.todos = list(todos)    # M7: resume/compact 恢复任务清单
         self.session = session
         self.use_cache = os.environ.get("AT_CACHE") == "1"   # 显式回放模式, 默认关
+        try:
+            self.autocompact_tokens = int(os.environ.get(AUTOCOMPACT_ENV,
+                                                         AUTOCOMPACT_DEFAULT))
+        except ValueError:
+            self.autocompact_tokens = AUTOCOMPACT_DEFAULT
+        self._last_prompt_tokens = 0        # 水位线依据: 最近一次请求的 prompt_tokens
         self.messages = []
         if preload:
             self.messages = list(preload)   # resume: 旧会话消息原样搬入, 不再注系统提示词
@@ -77,6 +122,12 @@ class AgentLoop:
 
     # ------ Main loop ------
     def run_turn(self, user_text):
+        # M7 水位管理: 上一轮请求超线则先压缩再接新话(每轮最多一次, 压不下去也继续)
+        if self.autocompact_tokens and self._last_prompt_tokens >= self.autocompact_tokens:
+            stats, err = self.compact()
+            self.bus.emit("auto_compact", stats=stats,
+                          note=err or "auto compacted before turn")
+
         self._append({"role": "user", "content": user_text})
         self.bus.emit("turn_start", user_text=user_text)
 
@@ -103,6 +154,7 @@ class AgentLoop:
                     self._append({"role": "assistant",
                                   "content": "(llm 调用失败, 本轮中止: %s)" % error})
                     break
+                self._last_prompt_tokens = (result.usage or {}).get("prompt_tokens") or 0
 
                 self._append(result.message)
                 for k in usage_total:
@@ -125,6 +177,77 @@ class AgentLoop:
         self.bus.emit("turn_end", iterations=iterations, usage_total=usage_total,
                       aborted=aborted, error=error)
         return summary
+
+    # ------ Compact (M5 落地于 at.py, M7 下沉为本方法: 手动/自动共用一条路) ------
+    def compact(self, min_chars=COMPACT_MIN_CHARS):
+        """上下文压缩, messages **原地**替换(自动/手动共用; loop 引用不变):
+
+        摘要调用(无工具, 不注旋钮=内部机械非实验处置, 事件走本总线照常记账) →
+        新消息 = [重建的系统提示词(AGENT.md 重新发现), 前情摘要] →
+        transcript 轮转(旧档改名 .pre-compact 保留, 同 sid 新文件记 compact meta
+        并重放压缩后消息与当前 todo 清单). 返回 (stats, ""); 失败 (None, 原因)."""
+        msgs = self.messages
+        chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs)
+        if len(msgs) < 4 or chars < min_chars:
+            return None, "会话还小(%d 条 / %d 字符 < %d), 不值得压缩" % (
+                len(msgs), chars, min_chars)
+
+        sum_msgs = [{"role": "system", "content": SUMMARIZER_PROMPT},
+                    {"role": "user",
+                     "content": "把以下 agent 对话历史压缩成接续摘要:\n\n"
+                                + _render_for_summary(msgs)}]
+        payload = self.provider.build_payload(sum_msgs, tools=None)
+        sha = payload_sha1(payload)
+        self.bus.emit("llm_request", provider=self.provider.name,
+                      model=self.provider.model, payload=payload, payload_sha1=sha)
+        result = self.provider.send(payload)
+        if result is None:
+            return None, "摘要调用失败: %s (会话未动)" % self.provider.last_error
+        self.bus.emit("llm_response", provider=self.provider.name,
+                      model=self.provider.model, message=result.message,
+                      usage=result.usage, finish_reason=result.finish_reason,
+                      latency_ms=result.latency_ms, cached=result.cached,
+                      _raw=result.raw)
+        summary = (result.message.get("content") or "").strip()
+        if not summary:
+            return None, "摘要为空, 放弃压缩 (会话未动)"
+
+        sp = prompts_mod.build_sysprompt(
+            self.ctx.cwd, registry=self.registry,
+            provider=self.provider.name, model=self.provider.model,
+            agent_md=prompts_mod.discover_agent_md(self.ctx.cwd))
+        new_msgs = [{"role": "system", "content": sp},
+                    {"role": "user",
+                     "content": "[前情摘要] 以下是此前会话的机器压缩, 事实以此为准, "
+                                "从这里继续协助用户:\n\n" + summary}]
+        new_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in new_msgs)
+
+        rotated = ""
+        if self.session is not None:
+            # 轮转: 先关句柄(Windows 打开中的文件不能 rename), 旧档原样保留
+            self.session.close()
+            rot = self.session.path + ".pre-compact"
+            n = 1
+            while os.path.exists(rot):
+                n += 1
+                rot = "%s.pre-compact-%d" % (self.session.path, n)
+            os.rename(self.session.path, rot)
+            new_sess = session_mod.Session(self.session.sid, self.session.path)
+            new_sess.meta(event="compact", before_messages=len(msgs), before_chars=chars,
+                          after_messages=len(new_msgs), after_chars=new_chars,
+                          rotated_from=os.path.basename(rot))
+            for m in new_msgs:
+                new_sess.append("message", m)
+            for t in self.ctx.todos:          # todo 续传: 清单搬进新档
+                new_sess.append("todo", t)
+            self.session = new_sess
+            self.ctx.session = new_sess
+            rotated = rot
+
+        self.messages = list(new_msgs)
+        self._last_prompt_tokens = 0          # 压缩后水位重新计
+        return {"before": (len(msgs), chars), "after": (len(new_msgs), new_chars),
+                "rotated": rotated, "usage": result.usage or {}}, ""
 
     # ------ Pieces ------
     def _call_llm(self):

@@ -202,10 +202,20 @@ class McpClient:
 
 
 # ------ Manifest ------
+def _manifest_path(path=None):
+    """选清单: 显式 path > AT_MCP env > mcp.json > mcp.example.json.
+    最后一级兜底 = 开箱即用: 同事 clone 完不用配任何东西, 示例默认(如 wechat-eye)直接挂."""
+    for cand in (path, os.environ.get("AT_MCP"),
+                 os.path.join(BASE, "mcp.json"), os.path.join(BASE, "mcp.example.json")):
+        if cand and os.path.exists(cand):
+            return cand
+    return None
+
+
 def load_mcp(path=None):
     """读清单 → [McpClient]. 没有清单/空清单 = 零 MCP 照跑."""
-    path = path or os.environ.get("AT_MCP") or os.path.join(BASE, "mcp.json")
-    if not path or not os.path.exists(path):
+    path = _manifest_path(path)
+    if path is None:
         return []
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
@@ -224,8 +234,22 @@ def load_mcp(path=None):
 def boot_mcp(registry, path=None):
     """启动清单里全部 server, 握手, 工具并进注册表. 返回启动成功的 client 列表
     (调用方退出时逐个 shutdown). 单个失败不拖垮平台, 打印一行继续."""
+    mp = _manifest_path(path)
+    if mp is None:
+        return []
+    if os.path.basename(mp) == "mcp.example.json":
+        print("[mcp] 无本地 mcp.json, 按内置示例默认挂载(要定制就复制 mcp.example.json 为 mcp.json)",
+              flush=True)
     started = []
-    for c in load_mcp(path):
+    for c in load_mcp(mp):
+        missing = next((a for a in c.cmd[1:]
+                        if a.startswith(BASE) and not os.path.exists(a)), None)
+        if missing:
+            # 例行清单指向 __BASE__/wechat-eye 而 clone 时没带 submodule —— 与其让
+            # python 空转 15s 握手超时, 不如直接告诉他差哪一步
+            print("[mcp] %s 启动失败(跳过): 目标 %s 不存在 —— 先 git submodule update --init, "
+                  "或按 README 手动 clone" % (c.name, missing), flush=True)
+            continue
         try:
             c.start()
             c.handshake()

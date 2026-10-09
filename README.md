@@ -11,6 +11,10 @@
 ## 快速开始
 
 ```bash
+# 0. clone(wechat-eye 是内置 submodule, 一条命令全下来; 忘了 --recurse 就补一句
+#    git submodule update --init)
+git clone --recurse-submodules https://github.com/Zhu-B/agent-term && cd agent-term
+
 # 1. 配 provider(复制示例为本地配置; 或用 AT_PROVIDERS env 指向你已有的配置文件)
 copy providers.example.json providers.json     # Linux/WSL: cp
 
@@ -80,16 +84,14 @@ jsonl, 首跑自动铸 golden.
 
 ## 挂 MCP server(外挂工具)
 
-复制 `mcp.example.json` 为 `mcp.json`(本地清单被 gitignore), 声明任意 stdio MCP server.
-`mcp.example.json` 自带的就是实战配置 wechat-eye(微信截图+OCR), 三步上线:
+**零配置**: wechat-eye(微信截图+OCR)已作为 submodule 内置, 且没有本地 `mcp.json` 时
+自动按 `mcp.example.json` 默认挂载 —— `--recurse-submodules` clone 完直接 `python at.py`,
+启动时 `[mcp] wechat_eye 已挂载 …` 即已关联上. 要定制(改参数/挂别的 server)才需要
+复制 `mcp.example.json` 为 `mcp.json`(本地清单被 gitignore, 各机自备); 以后 `git pull`
+要顺带更新 submodule 的话 `git config --global submodule.recurse true` 设一次.
 
-```bash
-git clone https://github.com/Zhu-B/wechat-eye wechat-eye   # 私有库需先有权限; clone 进 agent-term 目录下
-copy mcp.example.json mcp.json                              # 示例已用 __BASE__ 占位符, 免改路径
-python at.py                                                # 启动时 [mcp] 行确认挂载, 失败则跳过不拖垮平台
-```
-
-wechat-eye 的环境要求: Windows 自带 PowerShell(零安装); OCR 走系统内置引擎,
+例行清单指向的 `__BASE__` 路径不存在时, 启动会直接提示差哪一步(如 submodule 没初始化),
+不空转等待. wechat-eye 的环境要求: Windows 自带 PowerShell(零安装); OCR 走系统内置引擎,
 **需中文语言包**(英文裸装系统先装中文语言包, 否则建不出 OCR 引擎); 微信 4.x
 (默认 process 参数已对准主窗, 不要让模型改传 WeChat —— 会误匹配到内置浏览器).
 

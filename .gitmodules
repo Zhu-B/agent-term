@@ -1,0 +1,3 @@
+[submodule "wechat-eye"]
+	path = wechat-eye
+	url = https://github.com/Zhu-B/wechat-eye.git

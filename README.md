@@ -73,6 +73,8 @@ at.py(装配/入口)
 ```bash
 python _verify.py                  # 全场景回归, 零联网零花费
 python _verify.py --update-golden  # 刻意改了行为之后重铸 golden
+python panel_layout_test.py        # 面板布局回归(缩窗输入行 + 页面切换 + 模型页滚动, 需显示环境)
+python panel_smoke.py              # 面板行为冒烟(渲染/权限询问流/全放行执行/key 库)
 ```
 
 `req/*.jsonl` 是剧本(FakeProvider 照着吐预设模型响应), 驱动**真** agent loop + **真**工具
@@ -125,25 +127,35 @@ Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
 | M7 | 实验批跑器 + auto-compact + todo 续传 + AgentApp 无头驱动接口(前端就绪) | ✅ |
 | M8 | tkinter 会话面板(前端雏形, 会话流+发送+中断+权限开关+手动压缩) | ✅ |
 
-## M8: tkinter 会话面板(前端雏形)
+## M8: tkinter 前端(容器页 + 会话/模型模块)
 
 ```bash
-python frontend.py                       # 默认家/档位开面板
+python frontend.py                       # 有可用家→直接进会话; 无 key→先到模型页
 python frontend.py --provider glm --model glm-5.2
 python frontend.py --resume              # 续最近会话
+python frontend.py --page models         # 直开模型页(管理模型/key)
 ```
 
-- 纯标准库 tkinter(跨平台 Win/Mac; Mac 用 python.org 的 Python3 自带 Tk),
-  深色配色显式指定(不赌系统主题; Windows ttk vista 主题忽略配色, 故全用原生 tk 控件)
-- 线程铁律: worker 线程只往 `queue.Queue` 入队, UI 线程 `root.after` 出队渲染
-  —— tkinter 非线程安全, 事件投影(白名单裁剪)在入队前完成
-- 会话流 = tk.Text + tag 样式: 用户行(蓝粗)/助手正文/工具行(● 蓝)/结果(⎿ 前8行,
-  错误红)/权限拦截(黄)/任务清单(三态色)/轮末用量线/错误红
-- 头栏: provider/model/会话号 + 允许写/执行开关(默认拦截回喂) + 压缩 + 中断 +
-  busy 呼吸点; 输入区 Ctrl+Enter(或 Cmd+Enter)发送
-- 后续要加的东西直接挂在 `frontend.Panel._render` 的事件分派和头栏按钮上;
-  桌面双击打包(软件样式)是后续独立一步, 现在先 `python frontend.py`
-- 无头冒烟: `python run/panel_smoke.py`(FakeProvider 全链路, 需显示环境)
+- **容器页(AppShell)**: 左侧模块导航(会话/模型) + 右侧内容区; 新用户没配任何
+  key 时默认落在"模型"页; 会话模块懒装配(没 key 不建会话不落空档)
+- **模型模块(ModelPanel)**: 三节 —— 我的模型(官方默认档+自增档+中转站,
+  自增/中转可删) / 新增模型(官方家 pills + **中转站**: base_url+名称+key) /
+  API Key(每家导入·删除·测试). 中转站条目存 models.json(provider="custom",
+  OpenAI 兼容协议), 经 `custom_providers()` 物化并入 load_providers,
+  CLI/runlab 同步可选. key 红线修订: 本地库 `~/.agent-term/keys.json`(仓库外,
+  不进 trace), 环境变量优先; 已在跑的会话不换家, 重启生效
+- **会话多模型并行(M8.2)**: 头栏下方并行 pills 多选(至少一路), 同题同时发给
+  多个模型(同模型多路/不同模型混选皆可); 每路独立 AgentApp(独立会话/trace,
+  共享权限门), 二线模型输出带「▍ 家/型号」分块头; 中断=全部路次
+- **会话模块(SessionPanel)**: 白蓝黑浅色, 头栏融入整体, 用户=蓝底白字气泡
+  靠右 / 助手=浅灰卡片靠左; "本会话全放行"=点击变色胶囊; 写/执行弹三键确认框;
+  Enter=发送, Shift/Ctrl+Enter=换行(IME 下 Ctrl 位比 Shift 位稳, 微信默认模式)
+- 线程铁律: worker 只入队(白名单投影), UI 线程出队渲染; 权限弹框与测试结果
+  全走 queue(worker 绝不直接碰 tkinter)
+- 纯标准库 tkinter 跨平台(Win/Mac); 全原生 tk 控件(vista 主题忽略 ttk 配色)
+- 加功能挂点: 新模块 = AppShell.MODULES 加一行 + 一个 Panel 类;
+  桌面双击打包=后续独立一步
+- 行为冒烟: `python panel_smoke.py`(渲染+询问流+全放行执行+key 库)
 
 ## M7: 批跑器 + 水位管理 + 无头驱动(前端就绪)
 

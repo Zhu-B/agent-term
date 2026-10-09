@@ -31,14 +31,124 @@ PROVIDERS_CHAIN = [
 ]
 TIMEOUT = 120
 
+# ------ 本地 key 库(M8 前端导入功能引入; 家法修订并收窄) ------
+# 原文"key 只读环境变量绝不落盘"收窄为: key 绝不进 仓库/trace/事件流/网络上传.
+# GUI 导入的 key 存用户主目录 ~/.agent-term/keys.json(仓库外);
+# 优先级 = 环境变量 > 本地库(环境变量在场时本地库同名 key 不生效).
+KEY_STORE = os.path.join(os.path.expanduser("~"), ".agent-term", "keys.json")
+
+
+def load_key_store() -> dict:
+    try:
+        with open(KEY_STORE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_key(name: str, key: str) -> str:
+    """把 key 写进本地库(仓库外), 返回库路径. 空 key = 删除该家条目."""
+    os.makedirs(os.path.dirname(KEY_STORE), exist_ok=True)
+    store = load_key_store()
+    if key and key.strip():
+        store[name] = key.strip()
+    else:
+        store.pop(name, None)
+    with open(KEY_STORE, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+    return KEY_STORE
+
+
+def delete_key(name: str) -> None:
+    save_key(name, "")
+
+
+def key_source(p) -> str:
+    """该 provider 当前 key 来源: "env" | "store" | ""(未配置)."""
+    if p.key_env and os.environ.get(p.key_env):
+        return "env"
+    return "store" if getattr(p, "key_from_store", False) else ""
+
+
+# ------ 本地模型库(M8.1 模型页: 用户自增的模型档位) ------
+# 两类条目(都在 ~/.agent-term/models.json, 仓库外):
+#   ① 家内档位: {"provider": 家名(providers.json 里的), "model": 型号}
+#      —— 连接配置(endpoint/key_env)仍以 providers.json 为准, 不复制.
+#   ② 中转站:   {"provider": "custom", "label": 名称, "base_url": "https://…/v1",
+#                "key": "sk-…", "model": 型号, "family": "OpenAI-compat"(可选)}
+#      —— 自带连接配置与 key(OpenAI 兼容协议的中转都走这个).
+MODELS_STORE = os.path.join(os.path.expanduser("~"), ".agent-term", "models.json")
+
+
+def load_models() -> list:
+    try:
+        with open(MODELS_STORE, encoding="utf-8") as f:
+            data = json.load(f)
+        return [m for m in data.get("models", [])
+                if isinstance(m, dict) and m.get("provider") and m.get("model")]
+    except Exception:
+        return []
+
+
+def save_models(models: list) -> None:
+    os.makedirs(os.path.dirname(MODELS_STORE), exist_ok=True)
+    with open(MODELS_STORE, "w", encoding="utf-8") as f:
+        json.dump({"models": models}, f, ensure_ascii=False, indent=2)
+
+
+def add_model(provider: str, model: str, **extra) -> None:
+    model = model.strip()
+    entry = {"provider": provider, "model": model}
+    entry.update({k: v for k, v in extra.items() if v})
+    models = load_models()
+    if model and entry not in models:
+        models.append(entry)
+        save_models(models)
+
+
+def delete_model(provider: str, model: str, label: str = "") -> None:
+    def keep(m):
+        if m["provider"] != provider or m["model"] != model:
+            return True
+        if label and m.get("label") != label:
+            return True     # 同 (custom, model) 多条时只删指定 label 的
+        return False
+    save_models([m for m in load_models() if keep(m)])
+
+
+def custom_providers() -> dict:
+    """把模型库里的中转站条目物化成 Provider(label 为家名), 与官方家同构."""
+    out = {}
+    for m in load_models():
+        if m.get("provider") == "custom" and m.get("base_url"):
+            name = m.get("label") or ("中转-" + m["model"])
+            p = Provider(name, {"base_url": m["base_url"], "model": m["model"],
+                                "family": m.get("family") or "OpenAI-compat",
+                                "key_env": ""})
+            if m.get("key"):
+                p.key, p.available = m["key"], True
+                p.key_from_store = True   # 口径: 非环境变量来源都算"本地"
+            out[name] = p
+    return out
+
 
 def load_providers() -> dict:
-    """按候选链找 providers.json(家法: 链式取值), 读成 {name: Provider}."""
+    """按候选链找 providers.json(家法: 链式取值), 读成 {name: Provider};
+    env key 之外, 再用本地 key 库补齐缺 key 的家(GUI 导入的 key 生效处)."""
     for path in PROVIDERS_CHAIN:
         if path and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
                 cfg = json.load(f)
-            return {name: Provider(name, item) for name, item in cfg.items()}
+            providers = {name: Provider(name, item) for name, item in cfg.items()}
+            store = load_key_store()
+            for p in providers.values():
+                if p.key is None and store.get(p.name):
+                    p.key = store[p.name]
+                    p.available = True
+                    p.key_from_store = True
+            providers.update(custom_providers())   # 中转站条目一并成为可选家
+            return providers
     return {}
 
 
@@ -95,6 +205,7 @@ class Provider:
         self.key_env = item.get("key_env") or ""
         self.key = os.environ.get(self.key_env) or None if self.key_env else None
         self.available = self.key is not None
+        self.key_from_store = False   # key 来自本地 key 库(GUI 导入)时为 True
         self.last_error = ""
 
     # ------ Payload seam ------

@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import agent
 import instr
+import mcpclient
 import perms as perms_mod
 import provider as provider_mod
 import session as session_mod
@@ -85,7 +86,7 @@ class FakeProvider(provider_mod.Provider):
 
 # ------ Scenario ------
 def load_scenario(path):
-    prompt, setup, asks, steps, expect = "", {}, [], [], {}
+    prompt, setup, asks, steps, expect, mcp = "", {}, [], [], {}, ""
     with open(path, encoding="utf-8") as f:
         for ln in f:
             ln = ln.strip()
@@ -101,10 +102,13 @@ def load_scenario(path):
                 asks.extend(d.get("answers") or [])
             elif t == "step":
                 steps.append(d["message"])
+            elif t == "mcp":
+                mcp = d.get("manifest") or ""
             elif t == "expect":
                 expect.update(d)
     return {"name": os.path.splitext(os.path.basename(path))[0], "prompt": prompt,
-            "setup": setup, "asks": asks, "steps": steps, "expect": expect}
+            "setup": setup, "asks": asks, "steps": steps, "expect": expect,
+            "mcp": mcp}
 
 
 def run_scenario(sc):
@@ -125,10 +129,19 @@ def run_scenario(sc):
     def ask_fn(tool, args):
         return queue.pop(0) if queue else "deny"
 
-    loop = agent.AgentLoop(FakeProvider(sc["steps"]), build_registry(), bus,
-                           sysprompt="verify", cwd=sb, session=sess,
-                           perms=perms_mod.Perms(ask_fn=ask_fn))
-    summary = loop.run_turn(sc["prompt"])
+    registry = build_registry()
+    mcp = []
+    if sc.get("mcp"):
+        # 剧本声明的假 MCP 清单(req/ 下, 确定性 echo server)
+        mcp = mcpclient.boot_mcp(registry, os.path.join(REQ, sc["mcp"]))
+    try:
+        loop = agent.AgentLoop(FakeProvider(sc["steps"]), registry, bus,
+                               sysprompt="verify", cwd=sb, session=sess,
+                               perms=perms_mod.Perms(ask_fn=ask_fn))
+        summary = loop.run_turn(sc["prompt"])
+    finally:
+        for c in mcp:
+            c.shutdown()
 
     with open(trace_path, encoding="utf-8") as f:
         events = [json.loads(ln) for ln in f if ln.strip()]
@@ -163,6 +176,10 @@ def run_scenario(sc):
     if "tool_oks" in ex:
         got = [e["data"]["ok"] for e in events if e["type"] == "tool_result"]
         chk("tool_oks", got == ex["tool_oks"], "%s != %s" % (got, ex["tool_oks"]))
+    if sc.get("mcp"):
+        # 孤儿检测: shutdown 后所有 MCP 子进程必须真退了
+        chk("mcp:proc_exit", mcp and all(c.proc is not None and c.proc.poll() is not None
+                                         for c in mcp))
 
     return canon, results, sb
 

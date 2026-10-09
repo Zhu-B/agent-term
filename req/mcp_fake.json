@@ -1,0 +1,10 @@
+{
+  "servers": [
+    {
+      "name": "fake",
+      "cmd": ["python", "__BASE__/req/fake_mcp_server.py"],
+      "risk": "read",
+      "timeout": 20
+    }
+  ]
+}

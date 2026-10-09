@@ -1,0 +1,14 @@
+{
+  "servers": [
+    {
+      "name": "示例服务",
+      "cmd": ["python", "C:/path/to/your/mcp_server.py"],
+      "cwd": "C:/path/to",
+      "risk": "read",
+      "timeout": 60,
+      "defaults": {"某工具": {"某参数": "基础值, 模型可覆盖"}},
+      "force": {"某工具": {"某参数": "强制值, 永远赢"}},
+      "_note": "复制为 mcp.json 后改; cmd/cwd 支持 __BASE__ 占位符=agent-term目录; risk: read=免确认 write=弹确认门; 工具名会变成 mcp__<name>__<tool>"
+    }
+  ]
+}

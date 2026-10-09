@@ -32,6 +32,7 @@ except Exception:
 
 import agent
 import instr
+import mcpclient
 import perms as perms_mod
 import provider as provider_mod
 import session as session_mod
@@ -45,9 +46,13 @@ HISTORY_PATH = os.path.join(instr.RUN_DIR, "history.txt")
 SYSPROMPT = (
     "你是 agent-term, 一个运行在 Windows 终端里的 agent. 可用工具: "
     "bash(执行命令, POSIX 语法) / read(读文件带行号) / write(写文件, 整文件覆盖) / "
-    "edit(精确唯一替换) / grep(正则搜文本) / glob(通配符找文件). "
+    "edit(精确唯一替换) / grep(正则搜文本) / glob(通配符找文件), "
+    "以及 mcp__ 前缀的外挂工具(如截屏/OCR, 用法看各自描述). "
     "做事优先用工具核实事实, 不要凭记忆猜; 工具报错就按报错说明换姿势重试; "
-    "权限被拒就不要原样重试, 换只读途径或向用户说明. 最终回答用中文, 简洁直接."
+    "权限被拒就不要原样重试, 换只读途径或向用户说明. "
+    "工具输出(尤其 OCR)可能带噪声, 提炼成句的关键信息, 乱码行直接忽略. "
+    "信息不足以回答时, 明确说清还缺什么, 不要草率下'没有/不存在'的结论. "
+    "最终回答用中文, 简洁直接."
 )
 
 
@@ -79,7 +84,7 @@ def pick_provider(providers, want):
 
 
 # ------ Assembly ------
-def make_session_and_loop(p, args, mode, preload=None, perms=None):
+def make_session_and_loop(p, args, mode, preload=None, perms=None, registry=None):
     """会话 + 总线 + 循环的一次性装配(REPL 的 /resume /clear 也走这里重建)."""
     cwd = args.cwd or os.getcwd()
     if getattr(args, "resume", None) and session_mod.Session.latest():
@@ -92,7 +97,7 @@ def make_session_and_loop(p, args, mode, preload=None, perms=None):
                          [instr.raw_store_sink(),
                           instr.jsonl_sink(trace_path),
                           instr.plain_sink() if args.plain else tui.render_sink()])
-    loop = agent.AgentLoop(p, build_registry(), bus, sysprompt=SYSPROMPT,
+    loop = agent.AgentLoop(p, registry or build_registry(), bus, sysprompt=SYSPROMPT,
                            cwd=cwd, session=sess, preload=preload, perms=perms)
     return sess, trace_path, bus, loop
 
@@ -151,7 +156,8 @@ def _slash(cmd, st) -> str:
                                    [instr.raw_store_sink(),
                                     instr.jsonl_sink(st["trace_path"]),
                                     instr.plain_sink() if args.plain else tui.render_sink()])
-        st["loop"] = agent.AgentLoop(p, build_registry(), st["bus"], sysprompt=SYSPROMPT,
+        st["loop"] = agent.AgentLoop(p, st.get("registry") or build_registry(), st["bus"],
+                                     sysprompt=SYSPROMPT,
                                      cwd=st["cwd"], session=st["session"], preload=msgs,
                                      perms=st.get("perms"))
         print("已续上 %s(%d 条消息) · trace %s"
@@ -165,7 +171,8 @@ def _slash(cmd, st) -> str:
                                    [instr.raw_store_sink(),
                                     instr.jsonl_sink(st["trace_path"]),
                                     instr.plain_sink() if args.plain else tui.render_sink()])
-        st["loop"] = agent.AgentLoop(p, build_registry(), st["bus"], sysprompt=SYSPROMPT,
+        st["loop"] = agent.AgentLoop(p, st.get("registry") or build_registry(), st["bus"],
+                                     sysprompt=SYSPROMPT,
                                      cwd=st["cwd"], session=sess_new,
                                      perms=st.get("perms"))
         print("新会话 %s" % sess_new.sid)
@@ -176,11 +183,16 @@ def _slash(cmd, st) -> str:
 
 # ------ REPL ------
 def repl(p, args, editor_factory=None):
-    """交互主循环. editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty 全链路测."""
+    """交互主循环. editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty 全链路测
+    (测试模式不自动挂真 MCP, 免得单测去 spawn wechat-eye)."""
     perms = perms_mod.Perms(ask_fn=tui.confirm)   # 交互模式: 写/执行类弹确认框
-    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="repl", perms=perms)
+    registry = build_registry()
+    mcp = [] if editor_factory else mcpclient.boot_mcp(registry)
+    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="repl",
+                                                        perms=perms, registry=registry)
     st = {"provider": p, "args": args, "session": sess, "trace_path": trace_path,
-          "bus": bus, "loop": loop, "perms": perms, "cwd": args.cwd or os.getcwd()}
+          "bus": bus, "loop": loop, "perms": perms, "registry": registry,
+          "cwd": args.cwd or os.getcwd()}
 
     hist = [] if editor_factory else tui.load_history(HISTORY_PATH)
     editor = (editor_factory() if editor_factory
@@ -224,6 +236,8 @@ def repl(p, args, editor_factory=None):
             tui.save_history(HISTORY_PATH, getattr(editor, "history", []))
             if restore:
                 restore()
+        for c in mcp:
+            c.shutdown()
     print("%s再见.%s" % (tui.DIM, tui.RST))
     return 0
 
@@ -235,21 +249,28 @@ def run_oneshot(providers, args):
         p.model = args.model
     # one-shot 无 stdin 可问人: 默认全拒写/执行(安全), --yes 才放行
     perms = perms_mod.Perms(auto="allow" if args.yes else "deny")
-    sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="oneshot", perms=perms)
-    t0 = time.time()
-    summary = loop.run_turn(args.prompt)
-    wall = time.time() - t0
-    print()
-    print("[turn] %d 轮 · prompt %d / completion %d tokens · 墙钟 %.1fs%s"
-          % (summary.iterations, summary.usage_total["prompt_tokens"],
-             summary.usage_total["completion_tokens"], wall,
-             " · 被中断" if summary.aborted else ""))
-    print("[session] %s" % sess.path)
-    print("[trace] %s" % trace_path)
-    if summary.error:
-        print("[error] %s" % summary.error)
-        return 1
-    return 0
+    registry = build_registry()
+    mcp = mcpclient.boot_mcp(registry)
+    try:
+        sess, trace_path, bus, loop = make_session_and_loop(p, args, mode="oneshot",
+                                                            perms=perms, registry=registry)
+        t0 = time.time()
+        summary = loop.run_turn(args.prompt)
+        wall = time.time() - t0
+        print()
+        print("[turn] %d 轮 · prompt %d / completion %d tokens · 墙钟 %.1fs%s"
+              % (summary.iterations, summary.usage_total["prompt_tokens"],
+                 summary.usage_total["completion_tokens"], wall,
+                 " · 被中断" if summary.aborted else ""))
+        print("[session] %s" % sess.path)
+        print("[trace] %s" % trace_path)
+        if summary.error:
+            print("[error] %s" % summary.error)
+            return 1
+        return 0
+    finally:
+        for c in mcp:
+            c.shutdown()
 
 
 # ------ Main ------

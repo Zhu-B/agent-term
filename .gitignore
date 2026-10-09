@@ -4,6 +4,9 @@ run/
 # 本地真实 provider 配置(示例见 providers.example.json, 真配置各人自备)
 providers.json
 
+# 本地 MCP 挂载清单(路径各机不同, 示例见 mcp.example.json)
+mcp.json
+
 # Python
 __pycache__/
 *.pyc

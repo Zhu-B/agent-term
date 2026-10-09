@@ -78,6 +78,22 @@ jsonl, 首跑自动铸 golden.
 
 `AT_CACHE=1` 开回放缓存: 同 payload 命中历史响应不发网络(崩溃重放/实验省钱基线用), 默认关.
 
+## 挂 MCP server(外挂工具)
+
+复制 `mcp.example.json` 为 `mcp.json`, 声明任意 stdio MCP server:
+
+```json
+{"servers": [{"name": "wechat_eye",
+              "cmd": ["python", "C:/path/to/wechat-eye/server.py"],
+              "risk": "read",
+              "force": {"screenshot": {"attach_image": false}}}]}
+```
+
+启动时自动 spawn + 握手 + 拉工具清单, 工具以 `mcp__<名>__<工具>` 并进注册表,
+权限门照常把关(`risk: read` 免确认 / `write` 弹框), 退出自动树杀无孤儿进程.
+`cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `force` 是永远赢的强制参数层
+(例如截图工具强制关内嵌图片 —— 文本模型看不见图还占上下文).
+
 ## 设计红线
 
 1. **key 只读环境变量**, 代码与 trace 里永远只有 env 名 —— 没设置就降级提示, 不崩
@@ -94,7 +110,7 @@ jsonl, 首跑自动铸 golden.
 | M1 | 交互 REPL + 会话持久化 + token 记账 + Ctrl+C 三态 | ✅ |
 | M2 | 权限门 + write/edit/grep/glob | ✅ |
 | M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) + AT_CACHE 回放缓存 | ✅ |
-| M4 | MCP client(可挂任意 stdio MCP server) | |
+| M4 | MCP client(可挂任意 stdio MCP server) | ✅ |
 | M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | |
 | M6 | SSE 流式 + Anthropic 协议适配器 + 实验旋钮注入缝 | |
 

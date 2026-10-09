@@ -1,0 +1,5 @@
+{"type": "mcp", "manifest": "mcp_fake.json"}
+{"type": "prompt", "text": "调一下 mcp 的 echo"}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "m1", "type": "function", "function": {"name": "mcp__fake__echo", "arguments": "{\"text\": \"hi\"}"}}]}}
+{"type": "step", "message": {"content": "mcp 通了"}}
+{"type": "expect", "iterations": 2, "tool_calls": 1, "final_text": "mcp 通了", "perm_decisions": ["allow"], "asks_consumed": 0, "files_exist": [], "files_absent": [], "tool_oks": [true]}

@@ -1,0 +1,243 @@
+# -*- coding: utf-8 -*-
+"""mcpclient.py — MCP client(M4): spawn stdio server, 新行分隔 JSON-RPC, 全生命周期.
+
+对端方言(与 wechat-eye/server.py 实测一致, 也是 MCP stdio 的通行做法):
+每行一个 JSON-RPC 消息; initialize → notifications/initialized → tools/list →
+tools/call; 无 id 的是 notification 不用等回. client 侧: 自增 id + {id: Queue}
+分发, daemon reader 线程逐行读对端 stdout.
+
+子进程纪律(计划风险清单 #6, 两条都有血泪出处):
+  - stdin=PIPE 是我们主动喂的协议通道, 与 bash 工具的 DEVNULL 铁律不矛盾
+    (铁律防意外继承, 这里是故意喂);
+  - stderr 必须重定向到文件 —— 子进程 stderr 写满 pipe 缓冲区 = 整条通道死锁;
+  - 退出 atexit 兜底, Windows 上 taskkill /T /F 树杀防孤儿 python.
+
+清单(mcp.json)支持 "__BASE__" 占位符 = 本平台目录, 便于相对路径跨机器可移植.
+"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+import queue
+import subprocess
+import threading
+import time
+
+import tools
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE, "run")
+
+
+class McpClient:
+    def __init__(self, name, cmd, cwd=None, env=None, timeout=60.0,
+                 defaults=None, force=None, risk="read", hint=None):
+        self.name = name
+        self.cmd = [str(c).replace("__BASE__", BASE) for c in cmd]
+        self.cwd = (cwd or "").replace("__BASE__", BASE) or None
+        self.env = env or None
+        self.timeout = float(timeout)
+        self.defaults = defaults or {}    # 基础参数层(模型可覆盖)
+        self.force = force or {}          # 强制参数层(永远赢, 如 attach_image=false)
+        self.risk = risk                  # 该 server 全部工具的权限风险级
+        self.hint = hint or ""            # 追加到每个工具描述的使用提示(跟清单走)
+        self.proc = None
+        self.alive = False
+        self.last_error = ""
+        self._queues = {}
+        self._next_id = 0
+        self._lock = threading.Lock()
+        self._atexit_done = False
+
+    # ------ Lifecycle ------
+    def start(self):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        log_path = os.path.join(LOG_DIR, "mcp-%s.log" % self.name)
+        # stderr→文件: 防子进程 stderr 写满管道缓冲把通道锁死
+        log_f = open(log_path, "ab")
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        self.proc = subprocess.Popen(self.cmd, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=log_f,
+                                     cwd=self.cwd, env=self.env,
+                                     creationflags=flags)
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        self.alive = True
+        atexit.register(self.shutdown)
+        return self
+
+    def shutdown(self):
+        if not self.alive or self.proc is None:
+            self.alive = False
+            return
+        self.alive = False
+        try:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    # stdin=DEVNULL 纪律同样适用于 taskkill 自己
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
+                                   capture_output=True, timeout=10,
+                                   stdin=subprocess.DEVNULL)
+                else:
+                    self.proc.terminate()
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                for q in self._queues.values():
+                    q.put(None)   # 唤醒所有还在等响应的调用方
+                self._queues.clear()
+
+    # ------ Protocol ------
+    def _read_loop(self):
+        try:
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()   # 对端可能写 \r\n
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                mid = msg.get("id")
+                with self._lock:
+                    q = self._queues.pop(mid, None)
+                if q is not None:
+                    q.put(msg)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                for q in self._queues.values():
+                    q.put(None)
+                self._queues.clear()
+
+    def _rpc(self, method, params=None, notify=False, timeout=None):
+        with self._lock:
+            self._next_id += 1
+            mid = self._next_id
+            q = queue.Queue()
+            if not notify:
+                self._queues[mid] = q
+        payload = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        if not notify:
+            payload["id"] = mid
+        try:
+            self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.proc.stdin.flush()
+        except Exception as ex:
+            self.last_error = "write failed: %s" % ex
+            if not notify:
+                with self._lock:
+                    self._queues.pop(mid, None)
+            return None
+        if notify:
+            return None
+        try:
+            msg = q.get(timeout=timeout or self.timeout)
+        except queue.Empty:
+            with self._lock:
+                self._queues.pop(mid, None)   # 迟到响应来了也没人接, 丢弃
+            self.last_error = "timeout after %ss" % (timeout or self.timeout)
+            return None
+        if msg is None:
+            self.last_error = "server exited"
+            return None
+        if "error" in msg:
+            self.last_error = "rpc error: %s" % msg["error"]
+            return None
+        return msg.get("result")
+
+    def handshake(self):
+        r = self._rpc("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "agent-term", "version": "0.1.0"}}, timeout=15)
+        if r is None:
+            raise RuntimeError("initialize 失败: %s" % self.last_error)
+        self._rpc("notifications/initialized", notify=True)
+        return r
+
+    # ------ Tools ------
+    def list_tools(self):
+        r = self._rpc("tools/list") or {}
+        return [self._to_tooldef(t) for t in (r.get("tools") or [])]
+
+    def _to_tooldef(self, t):
+        raw_name = t.get("name", "")
+        desc = ("[mcp:%s] %s" % (self.name, t.get("description", ""))).strip()
+        if self.hint:
+            desc += " 使用提示: %s" % self.hint
+        return {
+            "name": "mcp__%s__%s" % (self.name, raw_name),
+            "description": desc,
+            "input_schema": t.get("inputSchema") or {"type": "object", "properties": {}},
+            "risk": self.risk,
+            "run": lambda args, ctx, _n=raw_name: self._run_tool(_n, args),
+            "source": "mcp:%s" % self.name,
+        }
+
+    def _run_tool(self, tool, args):
+        merged = dict(self.defaults.get(tool) or {})
+        merged.update(args or {})
+        merged.update(self.force.get(tool) or {})   # 强制层永远赢
+        result = self._rpc("tools/call", {"name": tool, "arguments": merged})
+        if result is None:
+            return tools.ToolRet(False, "MCP %s/%s 调用失败: %s"
+                                 % (self.name, tool, self.last_error))
+        parts = result.get("content") or []
+        texts = [p.get("text", "") for p in parts if p.get("type") == "text"]
+        n_img = sum(1 for p in parts if p.get("type") == "image")
+        text = "\n".join(x for x in texts if x)
+        if result.get("isError"):
+            return tools.ToolRet(False, text or "MCP error (无文本)")
+        if n_img:
+            text += "\n(响应附图 %d 张, 文本通道不可见, 已略过)" % n_img
+        return tools.ToolRet(True, text or "(空响应)")
+
+
+# ------ Manifest ------
+def load_mcp(path=None):
+    """读清单 → [McpClient]. 没有清单/空清单 = 零 MCP 照跑."""
+    path = path or os.environ.get("AT_MCP") or os.path.join(BASE, "mcp.json")
+    if not path or not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    servers = cfg.get("servers") if isinstance(cfg, dict) else cfg
+    out = []
+    for s in servers or []:
+        if not s.get("cmd") or not s.get("name"):
+            continue
+        out.append(McpClient(s["name"], s["cmd"], cwd=s.get("cwd"), env=s.get("env"),
+                             timeout=s.get("timeout", 60),
+                             defaults=s.get("defaults"), force=s.get("force"),
+                             risk=s.get("risk", "read"), hint=s.get("hint")))
+    return out
+
+
+def boot_mcp(registry, path=None):
+    """启动清单里全部 server, 握手, 工具并进注册表. 返回启动成功的 client 列表
+    (调用方退出时逐个 shutdown). 单个失败不拖垮平台, 打印一行继续."""
+    started = []
+    for c in load_mcp(path):
+        try:
+            c.start()
+            c.handshake()
+            tds = c.list_tools()
+            for td in tds:
+                registry.register(td)
+            started.append(c)
+            print("[mcp] %s 已挂载 %d 个工具: %s"
+                  % (c.name, len(tds), ", ".join(sorted(t["name"] for t in tds))),
+                  flush=True)
+        except Exception as ex:
+            print("[mcp] %s 启动失败(跳过): %s: %s" % (c.name, type(ex).__name__, ex),
+                  flush=True)
+            c.shutdown()
+    return started

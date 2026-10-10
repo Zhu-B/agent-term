@@ -36,12 +36,13 @@ import at as at_mod                       # 复用 pick_provider / _collect_knob
 import provider as provider_mod
 from driver import AgentApp
 
-# 配色: 白蓝黑(用户 2026-10-09 拍板) —— 白底为主, 蓝只做点睛(用户气泡/按钮/焦点), 黑字
+# 配色: 白蓝黑(用户 2026-10-09 拍板) —— 白底为主, 蓝只做点睛(按钮/焦点), 黑字.
+# 用户气泡 2026-10-10 改淡蓝(原 #2563eb 实心蓝太重): 淡蓝底 + 深蓝字, 同微信浅色气泡感
 C = {
     "bg": "#ffffff", "panel": "#ffffff", "panel2": "#f0f2f5",
     "border": "#e4e7ec", "text": "#181b20", "dim": "#71767f",
     "accent": "#2563eb", "accent2": "#1d4ed8",
-    "userbg": "#2563eb", "usertext": "#ffffff", "asstbg": "#f2f4f7",
+    "userbg": "#dbeafe", "usertext": "#1e40af", "asstbg": "#f2f4f7",
     "green": "#15803d", "red": "#dc2626", "yellow": "#b45309",
     "tool": "#1d4ed8", "input": "#ffffff",
     "toggle_off": "#f0f2f5", "toggle_off_fg": "#565b64",

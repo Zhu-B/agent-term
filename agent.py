@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
 import instr
@@ -40,6 +41,28 @@ SUMMARIZER_PROMPT = (
     "丢弃: 寒暄 / 失败尝试的细节(只留'试过X不行'一句) / 工具原始输出的原文. "
     "用中文条目式输出, 不超过 1200 字, 不要调用任何工具."
 )
+
+MEMORY_DIGEST_PROMPT = (
+    "你是记忆整理器. 根据本轮对话与现有记忆卡清单, 判断有没有值得跨会话长期保留的"
+    "新事实或对既有卡的更新 —— 用户偏好与长期指示 / 项目背景与关键决定 / 本轮核实过"
+    "的稳定事实. 只在确有价值时输出, 格式严格:\n"
+    "【记忆】标题(与现有卡同名 = 更新那张卡)\n"
+    "内容(可多行, 写给未来会话读)\n"
+    "【/记忆】\n"
+    "可输出多个块; 没有值得存的只回\"无\". 不要存: 临时任务细节 / 一次性上下文 / 寒暄."
+)
+
+_MEM_BLOCK = re.compile(r"【记忆】(.+?)\n(.*?)【/记忆】", re.S)
+
+
+def parse_memory_blocks(text):
+    """整理器输出 → [(标题, 内容)]; 不含块/空块 → []."""
+    out = []
+    for m in _MEM_BLOCK.finditer(text or ""):
+        title, content = m.group(1).strip(), m.group(2).strip()
+        if title and content:
+            out.append((title, content))
+    return out
 
 
 def _render_for_summary(messages):
@@ -85,12 +108,13 @@ class TurnSummary:
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
                  cwd=None, session=None, preload=None, perms=None, knobs=None,
-                 todos=None, stream=False):
+                 todos=None, stream=False, auto_memory=False):
         self.provider = provider
         self.registry = registry
         self.bus = bus
         self.max_iters = max_iters
         self.stream = stream   # M6: SSE 流式(loop 级开关; compact 摘要调用恒非流式)
+        self.auto_memory = auto_memory   # M9.3: 轮末自动记忆(前端默认开; runlab 恒关)
         self.knobs = knobs if knobs is not None else {}   # 同一 dict 引用: REPL /knob 原地改
         self.abort = AbortFlag()
         self.perms = perms
@@ -177,7 +201,61 @@ class AgentLoop:
         summary = TurnSummary(iterations, usage_total, aborted, final_text, error)
         self.bus.emit("turn_end", iterations=iterations, usage_total=usage_total,
                       aborted=aborted, error=error)
+        if self.auto_memory and not aborted and final_text:
+            try:
+                self._memory_digest()
+            except Exception:
+                pass        # 记忆整理崩了不能伤主流程
         return summary
+
+    # ------ 轮末自动记忆(M9.3) ------
+    def _memory_digest(self):
+        """每轮回复完用户后自动整理记忆: 一次小调用(无工具不注旋钮, 同 compact
+        摘要的'内部机械处置'口径)提取本轮值得长期保留的事实 → 写卡(同名覆写=更新).
+        事件全带 internal="memory_digest" 标记: UI 不渲染, trace 可分辨(研究口径);
+        每张卡照发 memory_write 事件 → 聊天流"已存记忆卡"提示与卡列刷新复用同一条路."""
+        import memory as memory_mod
+        try:
+            cards = memory_mod.list_cards()
+        except Exception:
+            cards = []
+        titles = ", ".join(c["title"] for c in cards) or "(空)"
+        user_text = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "user":
+                user_text = (m.get("content") or "")[:1500]
+                break
+        final = ""
+        for m in reversed(self.messages):
+            if m.get("role") == "assistant" and m.get("content"):
+                final = m["content"][:1500]
+                break
+        msgs = [{"role": "system", "content": MEMORY_DIGEST_PROMPT},
+                {"role": "user",
+                 "content": "现有记忆卡: %s\n\n本轮对话:\n用户: %s\n\n助手最终回复: %s"
+                            % (titles, user_text, final)}]
+        payload = self.provider.build_payload(msgs, tools=None)
+        self.bus.emit("llm_request", provider=self.provider.name,
+                      model=self.provider.model, payload=payload,
+                      payload_sha1=payload_sha1(payload),
+                      internal="memory_digest")
+        result = self.provider.send(payload)
+        if result is None:
+            self.bus.emit("memory_digest", cards=[], err=self.provider.last_error)
+            return
+        self.bus.emit("llm_response", provider=self.provider.name,
+                      model=self.provider.model, message=result.message,
+                      usage=result.usage, finish_reason=result.finish_reason,
+                      latency_ms=result.latency_ms, cached=result.cached,
+                      _raw=result.raw, internal="memory_digest")
+        written = []
+        for title, content in parse_memory_blocks(result.message.get("content") or ""):
+            t = memory_mod.write_card(title, content)
+            if t:
+                self.bus.emit("memory_write", title=t,
+                              overwritten=any(c["title"] == t for c in cards))
+                written.append(t)
+        self.bus.emit("memory_digest", cards=written, usage=result.usage or {})
 
     # ------ Compact (M5 落地于 at.py, M7 下沉为本方法: 手动/自动共用一条路) ------
     def compact(self, min_chars=COMPACT_MIN_CHARS):

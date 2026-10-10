@@ -289,6 +289,8 @@ def render_sink():
 
     def sink(ev):
         t, d = ev["type"], ev["data"]
+        if d.get("internal"):             # 内部机械调用(记忆整理等)不渲染
+            return
         if t == "turn_start":
             st["streamed"] = False
             print("\n" + CYAN + BOLD + "> " + RST + CYAN + d.get("user_text", "") + RST,

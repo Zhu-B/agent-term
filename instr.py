@@ -158,6 +158,8 @@ def plain_sink():
     def sink(ev):
         t = ev["type"]
         d = ev["data"]
+        if d.get("internal"):             # 内部机械调用(记忆整理等)不渲染
+            return
         if t == "turn_start":
             st["streamed"] = False
             print("\n> %s" % d.get("user_text", ""))

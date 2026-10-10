@@ -569,8 +569,100 @@ TODO = {
 }
 
 
+# ------ Tool: memory(M9 记忆卡) ------
+def run_memory(args, ctx):
+    """跨会话共享记忆卡: list=列卡名+摘要, read=读一张(发 memory_read 事件,
+    UI 据此把该卡标成已读; trace 记账 = 记忆消费行为可回放). 只读, 免权限门."""
+    import memory as memory_mod
+    action = args.get("action", "list")
+    if action == "list":
+        cards = memory_mod.list_cards()          # 两区合并, 每张带 zone 标
+        if not cards:
+            return ToolRet(True, "记忆库是空的(没有记忆卡).")
+        lines = ["共 %d 张记忆卡(新→旧):" % len(cards)]
+        for c in cards:
+            mark = "〔遗忘区·周末清理〕" if c.get("zone") == "forget" else ""
+            lines.append("- %s%s (%s · %dB): %s"
+                         % (c["title"], mark, memory_mod.fmt_mtime(c["mtime"]),
+                            c["size"], c["head"][:50]))
+        return ToolRet(True, "\n".join(lines))
+    if action == "read":
+        title = (args.get("title") or "").strip()
+        text = memory_mod.read_card(title)
+        if not text:
+            return ToolRet(False, "没有这张记忆卡: %r (先 action=list 看清单; "
+                                  "卡在 ~/.agent-term/memory/, 由用户在聊天窗左侧新建)"
+                           % title)
+        if ctx.bus is not None:
+            ctx.bus.emit("memory_read", title=title)
+        return ToolRet(True, "【记忆卡·%s】\n%s" % (title, text))
+    return ToolRet(False, "action 只许 list/read, 收到 %r" % action)
+
+
+MEMORY = {
+    "name": "memory",
+    "description": ("跨会话共享记忆卡: 存放持久事实/用户偏好/项目背景, 所有会话共用. "
+                    "涉及历史背景、既有约定或拿不准的偏好时, 先 action=list 看有哪些卡, "
+                    "再 action=read 读相关的卡; 记忆卡优先于你的猜测. 卡分留档区/遗忘区, "
+                    "两区都可读 —— 遗忘区的卡每逢周末自动清理, 长期事实以留档区为准. "
+                    "写入/更新用 memory_write 工具."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "read"],
+                       "description": "list=列全部卡片(卡名+时间+摘要); read=读指定一张"},
+            "title": {"type": "string", "description": "卡名(action=read 时必填, 见 list 结果)"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",
+    "run": run_memory,
+}
+
+
+# ------ Tool: memory_write(M9: agent 自己存卡) ------
+def run_memory_write(args, ctx):
+    """把值得跨会话保留的信息存成记忆卡(新建/同名覆写留 .bak). 发 memory_write
+    事件 → 各窗卡列热刷. 写类: 过权限门, 用户可'本会话总允许'."""
+    import memory as memory_mod
+    title = (args.get("title") or "").strip()
+    content = (args.get("content") or "").strip()
+    if not title:
+        return ToolRet(False, "missing 'title' (卡名, 短而准)")
+    if not content:
+        return ToolRet(False, "missing 'content' (卡内容)")
+    existed = memory_mod.card_exists(title)
+    t = memory_mod.write_card(title, content)
+    if not t:
+        return ToolRet(False, "卡名清洗后为空(去掉 \\ / : * ? \" < > | 与换行再试)")
+    if ctx.bus is not None:
+        ctx.bus.emit("memory_write", title=t, overwritten=existed)
+    note = "同名覆写, 旧版已留 .bak" if existed else "新建"
+    return ToolRet(True, "记忆卡已保存(%s): %s\n所有会话可用 memory 工具读取, "
+                         "用户在各聊天窗左侧可见这张卡。" % (note, t))
+
+
+MEMORY_WRITE = {
+    "name": "memory_write",
+    "description": ("把值得跨会话保留的信息存成记忆卡(所有会话/用户可见): 用户偏好与"
+                    "长期指示 / 项目背景与关键决定 / 工具核实过的稳定事实. "
+                    "卡名短而准(同名=覆写更新, 旧版自动留底); 只存对未来会话真正有用的"
+                    "事实, 不存临时上下文和一次性的任务细节."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "卡名(唯一; 同名覆写)"},
+            "content": {"type": "string", "description": "卡内容: 给未来会话读的事实, 直接可读的文本"},
+        },
+        "required": ["title", "content"],
+    },
+    "risk": "write",
+    "run": run_memory_write,
+}
+
+
 # ------ Register ------
-BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO]
+BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE]
 
 
 def build_registry(tools=None):

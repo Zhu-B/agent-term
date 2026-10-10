@@ -39,7 +39,8 @@ import perms as perms_mod
 import provider as provider_mod
 import session as session_mod
 from provider import ChatResult
-from tools import build_registry
+from tools import ToolCtx, build_registry
+import tools
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REQ = os.path.join(BASE, "req")
@@ -351,8 +352,10 @@ def compact_selfcheck() -> list:
             return checks
         bn, bc = stats["before"]
         an, ac = stats["after"]
+        # 0.6 阈(2026-10-10 从 0.5 放宽): after 含重建的系统提示词, BASE_RULES 每次
+        # 增行都会把 after 顶高 —— 断言的本意是"压完确实大幅变小", 不是精确半线
         checks.append(("compact:消息与字符大降",
-                       an <= 2 and ac < bc * 0.5,
+                       an <= 2 and ac < bc * 0.6,
                        "%d/%d → %d/%d" % (bn, bc, an, ac)))
         checks.append(("compact:旧档轮转保留",
                        os.path.isfile(stats["rotated"]), stats["rotated"]))
@@ -552,6 +555,152 @@ def stream_selfcheck() -> list:
     return checks
 
 
+# ------ Memory self-check (M9 记忆卡) ------
+def memory_selfcheck() -> list:
+    """存储层(卡名清洗/落盘/list 倒序/覆写留 bak) + 工具路(list/read/坏卡名报错/
+    memory_read 事件)."""
+    import memory as mem
+    checks = []
+    old = mem.MEM_DIR
+    d = tempfile.mkdtemp(prefix="at_v_mem_")
+    try:
+        mem.MEM_DIR = d
+        t = mem.write_card("测试/卡:一", "内容甲\n第二行")
+        checks.append(("memory:卡名清洗+落盘", t == "测试卡一" and mem.card_exists("测试卡一"), t))
+        checks.append(("memory:读卡(空卡/坏名返空)",
+                       mem.read_card("测试卡:一") == "内容甲\n第二行"
+                       and mem.read_card("没有的") == "", ""))
+        mem.write_card("第二张", "内容乙")
+        got = [c["title"] for c in mem.list_cards()]
+        checks.append(("memory:list 摘要+新卡在前",
+                       got == ["第二张", "测试卡一"]
+                       and mem.list_cards()[0]["head"].startswith("内容乙"), str(got)))
+        mem.write_card("第二张", "内容乙改")            # 覆写留底
+        import glob as _g
+        checks.append(("memory:覆写留 .bak",
+                       bool(_g.glob(os.path.join(d, "第二张.md.bak*")))
+                       and "内容乙改" in mem.read_card("第二张"), ""))
+        # 工具路: registry dispatch → list/read + memory_read 事件 + 坏卡名报错
+        evs = []
+        bus = instr.EventBus("v_mem", [evs.append])
+        ctx = tools.ToolCtx(cwd=d, bus=bus)
+        reg = build_registry()
+        r1 = reg.dispatch("memory", json.dumps({"action": "list"}), ctx)
+        r2 = reg.dispatch("memory", json.dumps({"action": "read", "title": "第二张"}), ctx)
+        r3 = reg.dispatch("memory", json.dumps({"action": "read", "title": "没有的"}), ctx)
+        marks = [e["data"]["title"] for e in evs if e["type"] == "memory_read"]
+        checks.append(("memory:工具 list/read+事件+坏卡名报错",
+                       r1.ok and "第二张" in r1.content and r2.ok
+                       and "内容乙改" in r2.content and not r3.ok
+                       and marks == ["第二张"],
+                       "r3=%r marks=%r" % (r3.content[:60], marks)))
+        # 写卡工具路: 新建→事件; 同名覆写→overwritten 标记; 空内容→报错
+        w1 = reg.dispatch("memory_write",
+                          json.dumps({"title": "agent存卡", "content": "事实丙"}), ctx)
+        w2 = reg.dispatch("memory_write",
+                          json.dumps({"title": "agent存卡", "content": "事实丙改"}), ctx)
+        w3 = reg.dispatch("memory_write", json.dumps({"title": "空内容"}), ctx)
+        wmarks = [e["data"] for e in evs if e["type"] == "memory_write"]
+        checks.append(("memory_write:存卡/覆写/事件/空内容报错",
+                       w1.ok and w2.ok and not w3.ok
+                       and len(wmarks) == 2
+                       and wmarks[0].get("overwritten") is False
+                       and wmarks[1].get("overwritten") is True
+                       and "事实丙改" in mem.read_card("agent存卡"),
+                       str(wmarks)))
+        # 分区(M9.1 忆库): 换区/硬删/周末清理
+        import datetime
+        mem.write_card("留档卡", "甲")
+        mem.write_card("遗忘卡", "乙", zone="forget")
+        zones = {c["title"]: c.get("zone") for c in mem.list_cards()}
+        checks.append(("memory:两区都进默认清单(带区标, 都可读)",
+                       zones.get("留档卡") == "archive" and zones.get("遗忘卡") == "forget"
+                       and not mem.card_exists("遗忘卡", zone="archive")
+                       and mem.read_card("遗忘卡") == "乙", str(zones)))
+        moved = mem.move_zone("留档卡", "archive", "forget")
+        checks.append(("memory:拖入遗忘区(换区)",
+                       moved == "留档卡" and not mem.card_exists("留档卡", zone="archive")
+                       and mem.card_exists("留档卡", zone="forget"), moved))
+        sat = datetime.date.today()
+        sat += datetime.timedelta(days=(5 - sat.weekday()) % 7)   # 最近一个周六
+        wed = sat - datetime.timedelta(days=3)                    # 周三
+        r0 = mem.weekend_purge(today=wed)
+        r1 = mem.weekend_purge(today=sat)
+        r2 = mem.weekend_purge(today=sat)
+        checks.append(("memory:周末自动清理遗忘区(非周末不动/每周一次)",
+                       "非周末" in r0 and "清掉" in r1 and "本周已清过" in r2
+                       and not mem.card_exists("留档卡", zone="forget")
+                       and mem.card_exists("遗忘卡", zone="forget") is False,
+                       " | ".join((r0, r1, r2))))
+        mem.write_card("次周卡", "丙", zone="forget")
+        r3 = mem.weekend_purge(today=sat)
+        r4 = mem.weekend_purge(today=sat + datetime.timedelta(days=7))
+        checks.append(("memory:次周周末再清",
+                       "本周已清过" in r3 and "清掉" in r4
+                       and not mem.card_exists("次周卡", zone="forget"), r3 + " / " + r4))
+        mem.delete_card("agent存卡")                              # 彻底删除
+        import glob as _g2
+        left = _g2.glob(os.path.join(d, "agent存卡*"))
+        checks.append(("memory:彻底删除(直接消失不留尾巴)", not left, str(left)))
+    finally:
+        mem.MEM_DIR = old
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# ------ Memory-digest self-check (M9.3 轮末自动记忆) ------
+def memory_digest_selfcheck() -> list:
+    """轮末自动记忆: 块解析→写卡+事件+internal 标记; 回"无"零写; 默认关."""
+    import memory as mem
+    checks = []
+    old = mem.MEM_DIR
+    d = tempfile.mkdtemp(prefix="at_v_dig_")
+    try:
+        mem.MEM_DIR = d
+        checks.append(("digest:块解析(含多块/空块剔除)",
+                       agent.parse_memory_blocks("前噪音\n【记忆】甲\n内容一\n【/记忆】\n"
+                                                 "【记忆】乙\n内容二\n【/记忆】")
+                       == [("甲", "内容一"), ("乙", "内容二")]
+                       and agent.parse_memory_blocks("无") == [], ""))
+        evs = []
+        bus = instr.EventBus("v_dig", [evs.append])
+        fp = FakeProvider([{"content": "回复正文"},
+                           {"content": "【记忆】用户称呼\n用户希望被称为小朱\n【/记忆】"}])
+        loop = agent.AgentLoop(fp, build_registry(), bus, sysprompt="v", cwd=d,
+                               auto_memory=True)
+        s = loop.run_turn("顺便说下, 叫我小朱就行")
+        marks = [e["data"]["title"] for e in evs if e["type"] == "memory_write"]
+        digs = [e for e in evs if e["type"] == "memory_digest"]
+        internal = [e for e in evs if e["type"] == "llm_request"
+                    and e["data"].get("internal") == "memory_digest"]
+        checks.append(("digest:轮末自动存卡+memory_write+internal 标记",
+                       s.final_text == "回复正文"
+                       and [c["title"] for c in mem.list_cards()] == ["用户称呼"]
+                       and "小朱" in mem.read_card("用户称呼")
+                       and marks == ["用户称呼"] and len(digs) == 1
+                       and len(internal) == 1, ""))
+        evs2 = []
+        bus2 = instr.EventBus("v_dig2", [evs2.append])
+        fp2 = FakeProvider([{"content": "好的"}, {"content": "无"}])
+        loop2 = agent.AgentLoop(fp2, build_registry(), bus2, sysprompt="v", cwd=d,
+                                auto_memory=True)
+        loop2.run_turn("帮我个忙")
+        checks.append(("digest:无价值零写",
+                       [c["title"] for c in mem.list_cards()] == ["用户称呼"]
+                       and not [e for e in evs2 if e["type"] == "memory_write"], ""))
+        evs3 = []
+        bus3 = instr.EventBus("v_dig3", [evs3.append])
+        fp3 = FakeProvider([{"content": "普通回复"}])   # 剧本只给一步: 误触发会耗尽报错
+        loop3 = agent.AgentLoop(fp3, build_registry(), bus3, sysprompt="v", cwd=d)
+        loop3.run_turn("问")
+        checks.append(("digest:默认关(runlab 实验口径零污染)",
+                       not [e for e in evs3 if e["type"] == "memory_digest"], ""))
+    finally:
+        mem.MEM_DIR = old
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
 # ------ Runlab self-check (M7) ------
 def runlab_selfcheck() -> list:
     """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
@@ -729,6 +878,18 @@ def main(argv):
 
     print("== 流式层自检 (M6 SSE) ==")
     for name, ok, detail in stream_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 记忆卡自检 (M9) ==")
+    for name, ok, detail in memory_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 轮末自动记忆自检 (M9.3) ==")
+    for name, ok, detail in memory_digest_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

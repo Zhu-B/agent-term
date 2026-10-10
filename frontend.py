@@ -11,7 +11,7 @@
   python frontend.py                          # 默认家/默认档
   python frontend.py --provider glm --model glm-5.2
   python frontend.py --resume                 # 续最近会话
-面板: Enter 发送 / Shift+Enter 或 Ctrl+Enter 换行(微信默认模式, IME 稳);
+面板: Enter 恒发送 / Ctrl+Enter 换行(2026-10-10 终版, 不判 Shift=IME 污染免疫);
 M6: 聊天窗口默认 SSE 流式(正文逐字, 思考流暗色); 中断在当前请求返回后生效;
 M8.8: 忙时 Enter 自动排队(收工续发, 排队条点击清空);
 写/执行弹确认框, 胶囊开关=本会话全放行.
@@ -27,12 +27,14 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from tkinter import messagebox
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
 import at as at_mod                       # 复用 pick_provider / _collect_knobs
+import memory as mem_mod
 import provider as provider_mod
 from driver import AgentApp
 
@@ -118,6 +120,8 @@ class ScrollFrame(tk.Frame):
 # 事件 → UI 投影(白名单: 大字段不出队列, 与 web 版同一套思想)
 def project(ev):
     t, d = ev["type"], ev["data"]
+    if d.get("internal"):                 # 内部机械调用(轮末记忆整理等): 不进 UI
+        return None
     if t == "llm_request":
         return {"type": t, "model": d.get("model")}
     if t == "llm_chunk":                      # M6 流式增量(小事件, 逐字呈现用)
@@ -140,6 +144,14 @@ def project(ev):
         return {"type": t, "name": d.get("name"), "decision": d.get("decision")}
     if t == "todo_update":
         return {"type": t, "items": d.get("items") or []}
+    if t == "memory_read":                 # M9: 该会话读过了哪张记忆卡(点卡/工具同源)
+        return {"type": t, "title": d.get("title")}
+    if t == "memory_write":                # M9: agent 存了/更新了一张卡(全窗刷列)
+        return {"type": t, "title": d.get("title"),
+                "overwritten": bool(d.get("overwritten"))}
+    if t == "memory_digest":               # M9.3: 轮末整理收尾(空轮也要有反馈)
+        return {"type": t, "n": len(d.get("cards") or []),
+                "err": (d.get("err") or "")[:80]}
     if t == "turn_end":
         return {"type": t, "iters": d.get("iterations"),
                 "usage": d.get("usage_total") or {}, "aborted": bool(d.get("aborted"))}
@@ -163,7 +175,17 @@ class SessionPanel:
         self.q: queue.Queue = queue.Queue()
         self.busy = False
         self._streamed = False    # M6: 本响应的增量已渲染过(llm_response 不重打正文)
+        # M9.4 OS 层回车兜底: 本机 IME+Tk Text 会把 Enter 在 Tk 内部整个吞掉
+        # (绑定零触发), wndproc 只入队 → _drain 消费; 与 <Return> 绑定 250ms 去重
+        self._enter_at = 0.0
+        self._os_enter_q = deque()
+        self._disable_enter = None
         self.primary_label = "%s/%s" % (app.provider.name, app.provider.model)
+        self._disable_drop = None
+        if isinstance(parent, tk.Toplevel):     # 聊天窗: 文件拖放(M9.2, 仅 Windows)
+            import dropfiles
+            self._disable_drop = dropfiles.enable_drop(parent, self._on_drop_files)
+            self._disable_enter = dropfiles.watch_enter(parent, self._os_enter_cb)
         self._build_widgets()
         self.refresh_header()
         self._after = self.root.after(120, self._drain)
@@ -201,13 +223,21 @@ class SessionPanel:
         # body 的 pack 延后到输入区之后(见本方法底部): pack 按调用序分配空间,
         # 后 pack 的先被挤没 —— chat(tk.Text 自带大 reqheight) 若先 expand,
         # 缩窗时输入行会被吃成 1px / 顶出窗外("缩到最小输入行消失", 2026-10-09 实测).
-        self.chat = tk.Text(body, bg=C["bg"], fg=C["text"], wrap="word",
+        # M9 记忆卡列: 左侧固定宽先占位(同 pack 顺序坑), 所有窗共享库, 已读按会话记
+        self.memcol = tk.Frame(body, bg=C["panel2"], width=170)
+        self.memcol.pack(side="left", fill="y")
+        self.memcol.pack_propagate(False)
+        self._read_cards = set()
+        self._build_memcol()
+        main = tk.Frame(body, bg=C["bg"])   # 聊天主区(卡列右侧, 吃剩余宽)
+        main.pack(side="left", fill="both", expand=True)
+        self.chat = tk.Text(main, bg=C["bg"], fg=C["text"], wrap="word",
                             state="disabled", relief="flat", padx=16, pady=10,
                             font=F(11), spacing1=1, spacing3=1,
                             insertbackground=C["text"], cursor="arrow",
                             highlightthickness=0, borderwidth=0,
                             selectbackground="#dbe7ff")
-        bar = tk.Scrollbar(body, command=self.chat.yview, width=12,
+        bar = tk.Scrollbar(main, command=self.chat.yview, width=12,
                            bg=C["panel2"], troughcolor=C["bg"],
                            activebackground=C["border"], relief="flat",
                            borderwidth=0, highlightthickness=0)
@@ -253,7 +283,7 @@ class SessionPanel:
             self.chat.tag_configure(name, **cfg)
         # 空状态引导(首条消息进来即销毁)
         self.welcome = tk.Label(
-            body, justify="center", bg=C["bg"], fg=C["dim"], font=F(12),
+            main, justify="center", bg=C["bg"], fg=C["dim"], font=F(12),
             text="给 agent 派个活试试\n\n例如： 帮我看看这个目录里有什么文件\n"
                  "　　　 用 todo 列个两步计划并执行")
         self.welcome.place(relx=0.5, rely=0.42, anchor="center")
@@ -279,26 +309,37 @@ class SessionPanel:
         self.input.pack(fill="both", expand=True, padx=1, pady=1)
         self.input.bind("<FocusIn>", lambda e: self.ring.configure(bg=C["accent"]))
         self.input.bind("<FocusOut>", lambda e: self.ring.configure(bg=C["border"]))
-        # 键位(微信默认模式): Enter=发送 · Ctrl/Cmd+Enter=换行 · Shift+Enter=换行.
-        # 坑: 中文输入法会把 Shift+Enter 翻成无修饰的 Enter 再下发,
-        # 单独绑 <Shift-Return> 拦不住 —— 在 <Return> 处理器里检查 Shift 位兜底.
+        # 键位(2026-10-10 终版, 用户拍板): Enter=恒发送 · Ctrl/Cmd+Enter=换行.
+        # 不再判 Shift —— IME 会污染 event.state(GetKeyState/GetAsyncKeyState
+        # 都试过仍不稳), 干脆不给 Shift+Enter 任何语义, 简单即可靠.
+        # KP_Enter(小键盘回车)是 Tk 里另一个事件, 不绑就漏.
         self.input.bind("<Return>", self._key_enter)
+        self.input.bind("<KP_Enter>", self._key_enter)
         self.input.bind("<Control-Return>", self._key_newline)
+        self.input.bind("<Control-KP_Enter>", self._key_newline)
         self.input.bind("<Command-Return>", self._key_newline)
+        # 粘贴文件(路线⑤): 资源管理器 Ctrl+C 复制文件 → 这里 Ctrl+V 插路径;
+        # 剪贴板没有 CF_HDROP 时返回 None 放行普通文本粘贴
+        self.input.bind("<<Paste>>", self._on_paste)
         self.btn_send = mk_btn(inputrow, "发 送", self.on_send, "accent")
         self.btn_send.configure(font=F(11, "bold"), padx=22, pady=10)
         self.btn_send.pack(side="left", fill="y", padx=(10, 0))
-        tk.Label(foot, text="Enter 发送(忙时自动排队) · Shift+Enter / Ctrl+Enter 换行 · 写 / 执行类工具会弹确认框 · 中断在当前请求返回后生效",
+        tk.Label(foot, text="Enter 发送(忙时自动排队) · Ctrl+Enter 换行 · 文件复制(Ctrl+C)后 Ctrl+V 插入路径 · 写 / 执行类工具会弹确认框 · 中断在当前请求返回后生效",
                  bg=C["bg"], fg=C["dim"], font=F(9)).pack(anchor="w", pady=(7, 0))
 
         body.pack(fill="both", expand=True, padx=10, pady=(2, 2))   # 收尾: 填中间剩余
 
     # ---- 输入区键位 ----
     def _key_enter(self, event):
-        if event.state & 0x0001:            # Shift 按住 → 换行(IME 吞位时的兜底)
-            return self._key_newline(event)
-        self.on_send()
+        now = time.time()
+        if now - self._enter_at > 0.25:      # 与 OS 层兜底可能双触发, 短窗去重
+            self._enter_at = now
+            self.on_send()
         return "break"
+
+    def _os_enter_cb(self):
+        """wndproc 里被调(只做一件事): 记下时间戳. 消费在 _drain(Tk 定时器上下文)."""
+        self._os_enter_q.append(time.time())
 
     def _key_newline(self, event):
         self.input.insert("insert", "\n")
@@ -324,6 +365,163 @@ class SessionPanel:
             self.btn_allow.bind("<Leave>",
                                 lambda e: self.btn_allow.configure(bg=C["toggle_off"]))
 
+    # ---- M9 记忆卡列(左侧): 共享库 ~/.agent-term/memory/, 已读状态按会话记 ----
+    def _build_memcol(self):
+        head = tk.Frame(self.memcol, bg=C["panel2"])
+        head.pack(fill="x", padx=10, pady=(12, 4))
+        tk.Label(head, text="记忆卡", bg=C["panel2"], fg=C["text"],
+                 font=F(10, "bold")).pack(side="left")
+        tk.Button(head, text="＋", relief="flat", borderwidth=0,
+                  highlightthickness=0, font=F(10, "bold"), padx=7, pady=0,
+                  cursor="hand2", bg=C["accent"], fg="#ffffff",
+                  activebackground=C["accent2"], activeforeground="#ffffff",
+                  command=self._new_card).pack(side="left", padx=(8, 0))
+        self._memlist = ScrollFrame(self.memcol, bg=C["panel2"])
+        self._memlist.pack(fill="both", expand=True)
+        self.refresh_cards()
+
+    def refresh_cards(self):
+        """重画卡列: 未读=白卡+左缘蓝条, 已读=融底色+✓ 前缀. 库变更时全窗广播."""
+        holder = self._memlist.inner
+        for w in holder.winfo_children():
+            w.destroy()
+        cards = mem_mod.list_cards()
+        if not cards:
+            tk.Label(holder, text="（空）\n点 ＋ 新建记忆卡\n\n所有聊天窗口共享\n这些卡片",
+                     bg=C["panel2"], fg=C["dim"], font=F(9), justify="left",
+                     wraplength=130).pack(anchor="w", padx=12, pady=8)
+            return
+        for c in cards:
+            self._mem_card(holder, c)
+
+    def _mem_card(self, holder, c):
+        title = c["title"]
+        read = title in self._read_cards
+        cur = "" if read else "hand2"             # 已读=不可再点, 手型只给能点的卡
+        bg = C["panel2"] if read else "#ffffff"   # 未读=白卡跳出, 已读=融进底色
+        card = tk.Frame(holder, bg=bg, cursor=cur)
+        card.pack(fill="x", padx=8, pady=3)
+        if not read:                              # 未读主信号: 左缘 3px 蓝条
+            tk.Frame(card, bg=C["accent"], width=3).pack(side="left", fill="y")
+        row = tk.Frame(card, bg=bg, cursor=cur)
+        row.pack(fill="x", padx=(9, 8), pady=6)
+        shown = title[:14] + ("…" if len(title) > 14 else "")
+        tk.Label(row, text=("✓ %s" % shown) if read else shown, bg=bg,
+                 cursor=cur, fg=C["dim"] if read else C["text"],
+                 font=F(9, "bold"), anchor="w", justify="left",
+                 wraplength=126).pack(fill="x")
+        zone_note = "遗忘区·会清理 · " if c.get("zone") == "forget" else ""
+        tk.Label(row, text="%s%s · %dB" % (zone_note, mem_mod.fmt_mtime(c["mtime"]),
+                                           c["size"]),
+                 bg=bg, cursor=cur, fg=C["dim"], font=F(8),
+                 anchor="w").pack(fill="x")
+        if c.get("head"):
+            tk.Label(row, text=c["head"][:26], bg=bg, cursor=cur,
+                     fg=C["dim"], font=F(8), anchor="w", wraplength=126
+                     ).pack(fill="x", pady=(2, 0))
+        if not read:                              # 只有未读卡可点(已读不可重复注入)
+            for w in (card, row) + tuple(row.winfo_children()):
+                w.bind("<Button-1>", lambda e, t=title: self._pick_card(t))
+
+    def _pick_card(self, title):
+        """点卡 → 确认(不可逆) → 内容注入本会话上下文; 已读样式由 memory_read 事件驱动."""
+        if title in self._read_cards:             # 已读本会话的卡不可再注入
+            return
+        if not mem_mod.card_exists(title):
+            self.refresh_cards()                  # 卡刚被删: 列刷掉它
+            return
+        content = mem_mod.read_card(title)
+        if not self._confirm_card(title, content):
+            return
+        self.app.inject_memory(title, content)
+        shown = content[:400] + ("…" if len(content) > 400 else "")
+        self._insert("🗂 记忆卡 · %s\n%s\n\n" % (title, shown), "sys")
+
+    def _confirm_card(self, title, content):
+        """两键确认(默认取消): 注入不可撤销 —— 内容进上下文后只能压缩, 无法移除.
+        不用 grab_set(同权限框的坑)."""
+        box = tk.Toplevel(self.root)
+        box.title("读取记忆卡")
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.root)
+        result = {"v": False}
+        try:
+            box.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - box.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text="把这张记忆卡注入本会话？", bg=C["panel"], fg=C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text=title, bg=C["panel"], fg=C["accent"],
+                 font=F(11)).pack(anchor="w", pady=(6, 2))
+        prev = (content or "").strip()[:200] + ("…" if len(content or "") > 200 else "")
+        tk.Label(box, text=prev, bg=C["asstbg"], fg=C["text"], justify="left",
+                 font=(MONO, 10), wraplength=420, padx=12, pady=10
+                 ).pack(anchor="w", pady=(0, 10))
+        warn = "读取后不可撤销：卡片内容将进入本会话上下文（之后只能压缩，无法移除）。"
+        tk.Label(box, text=warn, bg=C["panel"], fg=C["red"], font=F(9),
+                 justify="left", wraplength=420).pack(anchor="w", pady=(0, 10))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, "取消", lambda: pick(False), "danger").pack(side="left", padx=4)
+        mk_btn(row, "读取", lambda: pick(True), "accent").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.wait_window()
+        return result["v"]
+
+    def _new_card(self):
+        """新建记忆卡: 标题+内容小编辑框; 保存后广播刷新所有窗的卡列(shell 持名册)."""
+        box = tk.Toplevel(self.root)
+        box.title("新建记忆卡")
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.root)
+        ent = tk.Entry(box, bg=C["input"], fg=C["dim"], insertbackground=C["text"],
+                       relief="flat", font=F(11), width=34, highlightthickness=1,
+                       highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent.pack(fill="x", ipady=5, ipadx=6)
+        ent.insert(0, "卡名(唯一, 即文件名)")
+        ent.bind("<FocusIn>", lambda e: (ent.get().startswith("卡名")
+                                         and (ent.delete(0, "end"),
+                                              ent.configure(fg=C["text"]))))
+        txt = tk.Text(box, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                      relief="flat", font=F(10), padx=10, pady=8, height=9,
+                      wrap="word", highlightthickness=1,
+                      highlightbackground=C["border"], highlightcolor=C["accent"])
+        txt.pack(fill="both", expand=True, pady=(8, 6))
+        msg = tk.Label(box, text="", bg=C["panel"], fg=C["yellow"], font=F(9))
+        msg.pack(anchor="w")
+
+        def save():
+            title = ent.get().strip()
+            body = txt.get("1.0", "end").strip()
+            if not title or title.startswith("卡名"):
+                msg.configure(text="先填卡名")
+                return
+            if not body:
+                msg.configure(text="内容是空的")
+                return
+            t = mem_mod.write_card(title, body)
+            if not t:
+                msg.configure(text="卡名里没有可用字符(去掉 \\ / : 等再试)")
+                return
+            box.destroy()
+            if self.shell is not None:              # 广播: 别的窗也看得见新卡
+                self.shell.refresh_memcols()
+            else:
+                self.refresh_cards()
+
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+        mk_btn(row, "保存", save, "accent").pack(side="left", padx=4)
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+
     # ---- 事件入口(worker 线程调用: 只入队, 不碰控件) ----
     def sink(self, ev):
         """事件入口(worker 线程调用: 只入队, 不碰控件)."""
@@ -339,14 +537,59 @@ class SessionPanel:
                 self._render(ev)
         except queue.Empty:
             pass
+        while self._os_enter_q:              # M9.4: OS 层回车兜底消费
+            t = self._os_enter_q.popleft()
+            now = time.time()
+            if now - t < 5 and now - self._enter_at > 0.25:
+                self._enter_at = t
+                try:
+                    if self.root.focus_get() is self.input:   # 焦点在输入框才发
+                        self.on_send()
+                except Exception:
+                    pass
         if self.busy:
             self._tick_status()
         self._after = self.root.after(120, self._drain)
 
     def stop(self):
-        """关窗前停掉 UI 轮询(取消 after; 其余收敛由 AppShell._close_chat 负责)."""
+        """关窗前停掉 UI 轮询与拖放子类化(取消 after; 其余收敛由 AppShell._close_chat 负责)."""
+        d = getattr(self, "_disable_drop", None)
+        if d is not None:
+            try:
+                d()
+            except Exception:
+                pass
+        d = getattr(self, "_disable_enter", None)
+        if d is not None:
+            try:
+                d()
+            except Exception:
+                pass
         try:
             self.root.after_cancel(getattr(self, "_after", None))
+        except Exception:
+            pass
+
+    def _on_paste(self, event):
+        """Ctrl+V: 剪贴板里是复制的文件(CF_HDROP) → 插入路径(与拖放同款处理);
+        是普通文本 → 返回 None 走 Tk 默认粘贴."""
+        import dropfiles
+        files = dropfiles.clipboard_files()
+        if not files:
+            return None
+        self._on_drop_files(files)
+        return "break"
+
+    def _on_drop_files(self, paths):
+        """拖文件进聊天窗: 路径(转正斜杠)插到输入框光标处 —— 发送前可编辑,
+        agent 拿路径用自己的 read/bash 工具去读(不主动塞内容进上下文)."""
+        if not paths:
+            return
+        text = " ".join(p.replace("\\", "/") for p in paths)
+        self.input.insert("insert", text + " ")
+        self.input.see("insert")
+        try:
+            self.input.focus_set()
         except Exception:
             pass
 
@@ -413,6 +656,25 @@ class SessionPanel:
             if ev["decision"] != "allow":
                 self._insert("⚠ 权限拦截: %s → %s(已回喂模型)\n"
                              % (ev["name"], ev["decision"]), "warn")
+        elif t == "memory_read":              # M9: 本会话读过这张卡(点卡/工具同源)
+            if ev.get("title"):
+                self._read_cards.add(ev["title"])
+                self.refresh_cards()
+        elif t == "memory_write":             # M9: agent 存卡 → 聊天流提示 + 全窗刷列
+            if ev.get("title"):
+                self._insert("🗂 已存记忆卡 · %s%s\n"
+                             % (ev["title"], "（覆盖旧卡）" if ev.get("overwritten") else ""),
+                             "sys")
+                if self.shell is not None:    # 广播: 所有窗的卡列都看得见新卡
+                    self.shell.refresh_memcols()
+                else:
+                    self.refresh_cards()
+        elif t == "memory_digest":             # M9.3: 整理收尾反馈("无"不能鸦雀无声)
+            if ev.get("err"):
+                self._insert("· 记忆整理未成: %s\n" % ev["err"], "dim")
+            elif not ev.get("n"):
+                self._insert("· 记忆整理: 本轮没有需要长期记住的内容\n", "dim")
+            # n>0: 每张卡已有"🗂 已存记忆卡"行, 不重复
         elif t == "todo_update":
             self._insert("☑ 任务清单\n", "todo_t")
             marks = {"pending": ("[ ]", "todo_pend"),
@@ -1010,6 +1272,185 @@ class ModelPanel:
         self._build()
 
 
+class MemoryLibPanel:
+    """忆库(M9.1): 记忆卡两区管理页. 留档区=默认(所有会话可读); 遗忘区=拖进去的卡
+    移出读取范围, 每周末自动清理(也可手动清). 卡片按住拖到另一区即换区;
+    ✕=彻底删除(直接消失, 不进遗忘区不留底)."""
+
+    def __init__(self, parent, on_change):
+        self.parent = parent
+        self.on_change = on_change       # 卡集变化 → 刷新各聊天窗卡列
+        self.zcount = {}
+        self.zones = {}
+        self._drag = None
+        self._build()
+        self.refresh()
+
+    def _build(self):
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="忆库", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 text="记忆卡两区: 留档区的卡所有会话可读(聊天窗点卡 / agent 的 memory 工具); "
+                      "拖到遗忘区 = 移出读取, 每周末自动清理; ✕ = 彻底删除, 直接消失不进遗忘区."
+                 ).pack(anchor="w", pady=(4, 8))
+        body = tk.Frame(self.parent, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=30, pady=(0, 24))
+        for key, name, note in (("archive", "留档区", "默认 · 所有会话可读"),
+                                ("forget", "遗忘区", "周末自动清理 · 拖回留档区可恢复")):
+            col = tk.Frame(body, bg=C["bg"])
+            col.pack(side="left", fill="both", expand=True,
+                     padx=(0 if key == "archive" else 14, 0))
+            zh = tk.Frame(col, bg=C["bg"])
+            zh.pack(fill="x", pady=(0, 4))
+            tk.Label(zh, text=name, bg=C["bg"], fg=C["text"],
+                     font=F(12, "bold")).pack(side="left")
+            self.zcount[key] = tk.Label(zh, text="0 张", bg=C["bg"], fg=C["dim"],
+                                        font=F(9))
+            self.zcount[key].pack(side="left", padx=(8, 0))
+            tk.Label(zh, text=note, bg=C["bg"], fg=C["dim"], font=F(9)).pack(
+                side="left", padx=(8, 0))
+            if key == "forget":
+                mk_btn(zh, "立即清理", self._purge_forget).pack(side="right")
+            sf = ScrollFrame(col, bg=C["bg"])
+            sf.pack(fill="both", expand=True)
+            self.zones[key] = sf
+
+    def refresh(self):
+        for key in ("archive", "forget"):
+            holder = self.zones[key].inner
+            for w in holder.winfo_children():
+                w.destroy()
+            cards = mem_mod.list_cards(zone=key)
+            self.zcount[key].configure(text="%d 张" % len(cards))
+            if not cards:
+                tk.Label(holder, text=("（空）还没有记忆卡 —— 在聊天窗左列点＋新建, "
+                                       "或让 agent 自己存" if key == "archive" else "（空）"),
+                         bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                         wraplength=200).pack(anchor="w", pady=6)
+                continue
+            for c in cards:
+                self._card(holder, key, c)
+
+    def _card(self, holder, zone, c):
+        title = c["title"]
+        bg = "#ffffff" if zone == "archive" else C["panel2"]
+        row = tk.Frame(holder, bg=bg, cursor="fleur")
+        row.pack(fill="x", pady=3)
+        inner = tk.Frame(row, bg=bg, cursor="fleur")
+        inner.pack(side="left", fill="x", expand=True, padx=(9, 4), pady=7)
+        shown = title[:16] + ("…" if len(title) > 16 else "")
+        tk.Label(inner, text=shown, bg=bg, fg=C["text"], font=F(10, "bold"),
+                 anchor="w", justify="left", wraplength=180).pack(fill="x")
+        tk.Label(inner, text="%s · %dB" % (mem_mod.fmt_mtime(c["mtime"]), c["size"]),
+                 bg=bg, fg=C["dim"], font=F(8), anchor="w").pack(fill="x")
+        if c.get("head"):
+            tk.Label(inner, text=c["head"][:32], bg=bg, fg=C["dim"], font=F(8),
+                     anchor="w", wraplength=180).pack(fill="x", pady=(2, 0))
+        b = mk_btn(row, "✕", lambda z=zone, t=title: self._purge_card(z, t), "danger")
+        b.configure(font=F(9, "bold"), padx=9, pady=2)
+        b.pack(side="right", padx=(0, 8))
+        for w in (row, inner) + tuple(inner.winfo_children()):
+            w.bind("<Button-1>", lambda e, z=zone, t=title: self._press(z, t, e))
+
+    # ---- 拖拽换区(pure tk: 按住 → 位移超阈值出幽灵卡 → 松手落在哪区就挪哪区) ----
+    def _press(self, zone, title, ev):
+        self._drag = {"zone": zone, "title": title, "x": ev.x_root, "y": ev.y_root,
+                      "ghost": None}
+        self.parent.bind_all("<B1-Motion>", self._motion)
+        self.parent.bind_all("<ButtonRelease-1>", self._release)
+
+    def _motion(self, ev):
+        d = self._drag
+        if d is None:
+            return
+        if d["ghost"] is None and (abs(ev.x_root - d["x"]) > 6
+                                   or abs(ev.y_root - d["y"]) > 6):
+            d["ghost"] = tk.Label(self.parent, text=" %s " % d["title"][:16],
+                                  bg=C["accent"], fg="#ffffff", font=F(9))
+        if d["ghost"] is not None:
+            d["ghost"].place(in_=self.parent,
+                             x=ev.x_root - self.parent.winfo_rootx() + 10,
+                             y=ev.y_root - self.parent.winfo_rooty() + 8)
+
+    def _release(self, ev):
+        d = self._drag
+        self._drag = None
+        self.parent.unbind_all("<B1-Motion>")
+        self.parent.unbind_all("<ButtonRelease-1>")
+        if d is None:
+            return
+        if d["ghost"] is not None:
+            d["ghost"].destroy()
+            w = self.parent.winfo_containing(ev.x_root, ev.y_root)
+            target = None
+            while w is not None:              # 从落点向上找是哪一区的容器
+                for key, sf in self.zones.items():
+                    if w is sf:
+                        target = key
+                if target:
+                    break
+                w = w.master
+            if target and target != d["zone"]:
+                mem_mod.move_zone(d["title"], d["zone"], target)
+                self.refresh()
+                self.on_change()
+
+    def _purge_card(self, zone, title):
+        if not self._confirm("彻底删除记忆卡",
+                             "「%s」将从%s直接消失, 不可恢复 —— 不进遗忘区, "
+                             "连覆写历史(.bak)一并清除。"
+                             % (title, "留档区" if zone == "archive" else "遗忘区")):
+            return
+        mem_mod.delete_card(title, zone)      # 彻底删除: 直接消失, 不进遗忘区
+        self.refresh()
+        self.on_change()
+
+    def _purge_forget(self):
+        n = len(mem_mod.list_cards(zone="forget"))
+        if not n:
+            return
+        if not self._confirm("清空遗忘区",
+                             "遗忘区的 %d 张记忆卡将全部彻底删除, 不可恢复。" % n):
+            return
+        mem_mod.purge_forget()
+        self.refresh()
+        self.on_change()
+
+    def _confirm(self, head, body_text):
+        """两键确认(默认取消, 关窗=取消): 硬删不可恢复, 手一抖也得再点一下.
+        不用 grab_set(同权限框的坑)."""
+        box = tk.Toplevel(self.parent)
+        box.title(head)
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        result = {"v": False}
+        try:
+            box.update_idletasks()
+            x = self.parent.winfo_rootx() + (self.parent.winfo_width() - box.winfo_width()) // 2
+            y = self.parent.winfo_rooty() + (self.parent.winfo_height() - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text=head, bg=C["panel"], fg=C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text=body_text, bg=C["panel"], fg=C["red"], font=F(9),
+                 justify="left", wraplength=380).pack(anchor="w", pady=(8, 10))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, "取消", lambda: pick(False)).pack(side="left", padx=4)
+        mk_btn(row, "删除", lambda: pick(True), "danger").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.wait_window()
+        return result["v"]
+
+
 class AppShell:
     """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
 
@@ -1017,7 +1458,7 @@ class AppShell:
     窗口名带 (1)(2) 区分, 只剩一扇回裸名. 启动不自动弹窗(--resume 例外);
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
-    MODULES = (("chat", "会  话"), ("models", "模  型"))
+    MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"))
 
     def __init__(self, root: tk.Tk, providers, args):
         self.root = root
@@ -1028,6 +1469,10 @@ class AppShell:
         self.models_cache = {}   # 家名 → /models 拉取结果(模型页免重复拉)
         self.frames = {}
         self.current = None
+        try:
+            mem_mod.weekend_purge()      # 周末启动: 遗忘区自动清空(每 ISO 周一次)
+        except Exception:
+            pass
         self._build()
         want = getattr(args, "page", None) or ("chat" if self._pick() else "models")
         self.show(want)
@@ -1132,6 +1577,13 @@ class AppShell:
             ModelPanel(fr.inner, self.providers, self.on_models_changed,
                        cache=self.models_cache)
             self.frames["models"] = fr
+        if mod == "memlib":     # 忆库页(M9.1): 每次进重建, 两区卡集随操作刷新
+            old = self.frames.pop("memlib", None)
+            if old is not None:
+                old.destroy()
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.panel = MemoryLibPanel(fr, on_change=self.refresh_memcols)
+            self.frames["memlib"] = fr
         fr = self.frames[mod]
         fr.pack(fill="both", expand=True)
         self._refresh_nav()
@@ -1220,7 +1672,8 @@ class AppShell:
         app = AgentApp(pc, cwd=self.args.cwd or os.getcwd(), quiet=True,
                        perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
                        knobs=at_mod._collect_knobs(self.args),
-                       resume=resume, mode="frontend", stream=True)
+                       resume=resume, mode="frontend", stream=True,
+                       auto_memory=True)   # M9.3: 轮末自动记忆(用户拍板默认开)
         app.attach_mcp()
         key = (label, self._next_chat_no(label))
         top = tk.Toplevel(self.root)
@@ -1279,6 +1732,14 @@ class AppShell:
             messagebox.showerror("agent-term 内部错误", "%s: %s" % (exc.__name__, val))
         except Exception:
             pass
+
+    def refresh_memcols(self):
+        """记忆库变更(新建卡): 广播刷新所有已开窗的卡列(已读状态是各窗自己的)."""
+        for pan in self.chats.values():
+            try:
+                pan.refresh_cards()
+            except Exception:
+                pass
 
     # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):
@@ -1346,7 +1807,7 @@ def main(argv=None):
     ap.add_argument("--model", help="覆盖默认型号")
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
-    ap.add_argument("--page", choices=["chat", "models"],
+    ap.add_argument("--page", choices=["chat", "models", "memlib"],
                     help="启动进哪页(默认: 有可用家进会话, 没 key 进模型页)")
     ap.add_argument("--yes", action="store_true", help="默认放行写/执行")
     ap.add_argument("--effort")

@@ -9,12 +9,14 @@ FakeProvider(/models 打桩) 驱动五段:
   5. 模型发现闭环: chips→加入→「可调用 agent」热刷→多聊天开页(同模型并发多开,
      序号 (1)(2) 追踪)→备注/专用 key(同模型多 api)→设默认(全程备份/恢复
      models.json 与 settings.json)
+  6. 记忆卡(M9): 新建→列显→点卡注入(打桩确认)→已读样式→memory_read 事件同源
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 
@@ -156,6 +158,67 @@ def main():
     panel2.stop()
     app2.shutdown()
 
+    # ---- 1d) Enter 键路由(2026-10-10 终版): Enter 恒发送(任何污染位都不拦),
+    #          Ctrl+Enter 换行; 不再判 Shift(IME 污染免疫的用户拍板方案) ----
+    class _Ev:
+        def __init__(self, state=0):
+            self.state = state
+    sent = []
+    real_send = panel.on_send
+    panel.on_send = lambda: sent.append(1)
+    panel._key_enter(_Ev(0x0001))              # 带 Shift 位(IME 污染)也照发
+    panel._enter_at = 0.0                      # 模拟过了去重窗(真实连击 >250ms)
+    panel._key_enter(_Ev(0x0009))              # 带 Alt 位(用户 IME 实测值)也照发
+    if len(sent) != 2:
+        print("PANEL SMOKE FAIL(1d) 带污染位的 Enter 未发送")
+        return 1
+    panel.input.event_generate("<Control-Return>")
+    pump(root, 0.1)
+    if len(sent) != 2 or "\n" not in panel.input.get("1.0", "end"):
+        print("PANEL SMOKE FAIL(1d) Ctrl+Enter 未换行")
+        return 1
+    # OS 层回车兜底(M9.4): wndproc 入队 → _drain 消费; 与 Tk 绑定 250ms 去重
+    panel.root.focus_get = lambda: panel.input    # 打桩焦点(withdraw 窗拿不准)
+    panel._enter_at = 0.0                          # 过掉上一发的去重窗
+    panel._os_enter_cb()
+    panel._key_enter(_Ev())                        # 同帧双路 → 只发一次
+    pump(root, 0.3)
+    if len(sent) != 3:
+        print("PANEL SMOKE FAIL(1d) 双路回车去重失效: %d" % len(sent))
+        return 1
+    pump(root, 0.3)                                # 过了去重窗后单走 OS 路
+    panel._os_enter_cb()
+    pump(root, 0.3)
+    if len(sent) != 4:
+        print("PANEL SMOKE FAIL(1d) OS 回车兜底未发: %d" % len(sent))
+        return 1
+    panel.on_send = real_send
+    panel.input.delete("1.0", "end")
+
+    # ---- 1e) 粘贴插入文件路径(M9.2 路线⑤): CF_HDROP→插路径; 无文件→放行默认 ----
+    import dropfiles as df_mod
+    real_cf = df_mod.clipboard_files
+    if not isinstance(real_cf(), list):        # 真剪贴板调用不崩即可
+        print("PANEL SMOKE FAIL(1e) clipboard_files 崩")
+        return 1
+    df_mod.clipboard_files = lambda: ["C:\\a\\b.txt"]
+    panel.input.event_generate("<<Paste>>")
+    pump(root, 0.1)
+    if "C:/a/b.txt" not in panel.input.get("1.0", "end"):
+        print("PANEL SMOKE FAIL(1e) 粘贴未插入路径")
+        return 1
+    df_mod.clipboard_files = lambda: []
+    panel.input.delete("1.0", "end")
+    root.clipboard_clear()
+    root.clipboard_append("纯文本")
+    panel.input.event_generate("<<Paste>>")
+    pump(root, 0.1)
+    if "纯文本" not in panel.input.get("1.0", "end"):
+        print("PANEL SMOKE FAIL(1e) 文本粘贴默认行为被吞")
+        return 1
+    df_mod.clipboard_files = real_cf
+    panel.input.delete("1.0", "end")
+
     # ---- 2) 询问流: 打桩弹框返 always, 走 perms.decide 全链路(always 入表在 decide) ----
     panel._allow_all = False
     panel._perm_dialog = lambda tool, args: "always"
@@ -272,6 +335,18 @@ def main():
             print("PANEL SMOKE FAIL(5) 剩单扇未摘序号: %s"
                   % shell.chats[("fake/m0", 2)].root.title())
             return 1
+        # 文件拖放(M9.2): 聊天窗(Toplevel)应挂上拖放子类化, 路径插入输入框
+        pan0 = shell.chats[("fake/m0", 2)]
+        if sys.platform == "win32" and not getattr(pan0.root, "_drop_proc_ref", None):
+            print("PANEL SMOKE FAIL(5) 聊天窗未挂文件拖放")
+            return 1
+        if sys.platform == "win32" and not getattr(pan0.root, "_enter_proc_ref", None):
+            print("PANEL SMOKE FAIL(5) 聊天窗未挂 OS 回车兜底")
+            return 1
+        pan0._on_drop_files(["C:\\a\\b.txt", "C:\\c d\\e.md"])
+        if "C:/a/b.txt C:/c d/e.md" not in pan0.input.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(5) 拖放路径未插入输入框")
+            return 1
         shell.show("models")
         pump5()
         chips = []
@@ -368,7 +443,196 @@ def main():
                 pass
         root5.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环)")
+    # ---- 6) 记忆卡(M9): 新建→列显→点卡注入→已读样式→事件同源标已读 ----
+    import memory as mem_mod
+    mem_old = mem_mod.MEM_DIR
+    mem_dir = tempfile.mkdtemp(prefix="at_smoke_mem_")
+    root6 = tk.Tk()
+    root6.withdraw()
+    try:
+        mem_mod.MEM_DIR = mem_dir
+        fp3 = _verify.FakeProvider([{"content": "ok"}])
+        app3 = AgentApp(fp3, cwd=BASE, quiet=True,
+                        perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        holder3 = tk.Frame(root6)
+        panel3 = fe.SessionPanel(holder3, app3)
+        app3.subscribe(panel3.sink)
+
+        def walk6(w, out):
+            for ch in w.winfo_children():
+                try:
+                    out.append(ch.cget("text"))
+                except Exception:
+                    pass
+                walk6(ch, out)
+            return out
+
+        mem_mod.write_card("卡A", "甲内容第一行")
+        panel3.refresh_cards()
+        pump(root6, 0.15)
+        texts = walk6(panel3._memlist.inner, [])
+        if not any(t == "卡A" for t in texts):
+            print("PANEL SMOKE FAIL(6) 卡列未显示: %r" % texts)
+            return 1
+        panel3._confirm_card = lambda t, c: True      # 打桩: 确认框直接放行
+        panel3._pick_card("卡A")
+        pump(root6, 0.2)
+        if "卡A" not in panel3._read_cards:
+            print("PANEL SMOKE FAIL(6) 点卡未标已读")
+            return 1
+        sys_msgs = [m for m in app3.loop.messages
+                    if m.get("role") == "system" and "记忆卡" in (m.get("content") or "")]
+        if not sys_msgs or "甲内容第一行" not in sys_msgs[-1]["content"]:
+            print("PANEL SMOKE FAIL(6) 未注入上下文: %r" % app3.loop.messages[-1])
+            return 1
+        panel3._pick_card("卡A")                       # 已读卡再点: 不得重复注入
+        pump(root6, 0.2)
+        n_after = len([m for m in app3.loop.messages
+                       if m.get("role") == "system" and "记忆卡" in (m.get("content") or "")])
+        if n_after != len(sys_msgs):
+            print("PANEL SMOKE FAIL(6) 已读卡被重复注入")
+            return 1
+        body6 = panel3.chat.get("1.0", "end")
+        if "🗂 记忆卡 · 卡A" not in body6:
+            print("PANEL SMOKE FAIL(6) 聊天流无卡片渲染")
+            return 1
+        texts = walk6(panel3._memlist.inner, [])
+        if not any(isinstance(t, str) and t.startswith("✓ 卡A") for t in texts):
+            print("PANEL SMOKE FAIL(6) 已读样式未变: %r" % texts)
+            return 1
+        panel3.sink({"seq": 60, "type": "memory_read", "data": {"title": "卡B"}})
+        pump(root6, 0.2)
+        if "卡B" not in panel3._read_cards:
+            print("PANEL SMOKE FAIL(6) memory_read 事件未标已读")
+            return 1
+        # agent 自己存卡: 走真 registry dispatch(事件→队列→UI 刷列+聊天流提示)
+        wret = app3.registry.dispatch(
+            "memory_write",
+            json.dumps({"title": "agent卡C", "content": "事实丙"}), app3.loop.ctx)
+        pump(root6, 0.3)
+        if not wret.ok or not mem_mod.card_exists("agent卡C"):
+            print("PANEL SMOKE FAIL(6) memory_write 未落盘: %r" % wret.content[:80])
+            return 1
+        texts = walk6(panel3._memlist.inner, [])
+        if not any(t == "agent卡C" for t in texts):
+            print("PANEL SMOKE FAIL(6) 存卡后卡列未热刷: %r" % texts)
+            return 1
+        if "🗂 已存记忆卡 · agent卡C" not in panel3.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(6) 聊天流无存卡提示")
+            return 1
+        mem_mod.write_card("卡F", "遗忘内容", zone="forget")
+        panel3.refresh_cards()
+        pump(root6, 0.15)
+        texts = walk6(panel3._memlist.inner, [])
+        if not any(t == "卡F" for t in texts):
+            print("PANEL SMOKE FAIL(6) 遗忘区卡不出现在卡列(应可读): %r" % texts)
+            return 1
+        if not any("遗忘区·会清理" in str(t) for t in texts):
+            print("PANEL SMOKE FAIL(6) 遗忘区卡无区标")
+            return 1
+        panel3.stop()
+        app3.shutdown()
+
+        # ---- 6b) 轮末自动记忆(M9.3): 收工后自动落卡+聊天流提示, internal 调用不进 UI ----
+        fp4 = _verify.FakeProvider([{"content": "好的知道了"},
+                                    {"content": "【记忆】口味\n用户吃辣, 不吃香菜\n【/记忆】"}])
+        app4 = AgentApp(fp4, cwd=BASE, quiet=True, auto_memory=True,
+                        perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        holder4 = tk.Frame(root6)
+        panel4 = fe.SessionPanel(holder4, app4)
+        app4.subscribe(panel4.sink)
+        panel4.input.insert("1.0", "记住我吃辣不吃香菜")
+        panel4.on_send()
+        t0 = time.time()
+        while panel4.busy and time.time() - t0 < 10:
+            root6.update()
+            time.sleep(0.03)
+        pump(root6, 0.3)
+        body4 = panel4.chat.get("1.0", "end")
+        if "🗂 已存记忆卡 · 口味" not in body4:
+            print("PANEL SMOKE FAIL(6b) 轮末自动记忆未提示: %r" % body4[-120:])
+            return 1
+        if "吃辣, 不吃香菜" not in mem_mod.read_card("口味"):
+            print("PANEL SMOKE FAIL(6b) 自动记忆未落盘")
+            return 1
+        if "请求中" in body4.split("— 1 轮")[-1]:
+            print("PANEL SMOKE FAIL(6b) internal 调用泄漏进 UI")
+            return 1
+        panel4.sink({"seq": 70, "type": "memory_digest", "data": {"cards": []}})
+        pump(root6, 0.2)
+        if "本轮没有需要长期记住的内容" not in panel4.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(6b) digest 空轮无反馈行")
+            return 1
+        panel4.stop()
+        app4.shutdown()
+    finally:
+        mem_mod.MEM_DIR = mem_old
+        root6.destroy()
+
+    # ---- 7) 忆库(M9.1): 两区渲染/拖拽换区API/彻底删除/无落点拖拽不崩 ----
+    import argparse as ap7
+    import memory as mem7
+    mem7.MEM_DIR = tempfile.mkdtemp(prefix="at_smoke_lib_")
+    root7 = tk.Tk()
+    root7.withdraw()
+    try:
+        prov7 = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
+                "model": "m0", "key_env": "FAKE_API_KEY_7"})}
+        prov7["fake"].key = "sk-test"
+        prov7["fake"].available = True
+        args7 = ap7.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                              effort=None, temperature=None, top_p=None,
+                              max_tokens=None, knob=None, resume=False, page="memlib")
+        shell7 = fe.AppShell(root7, prov7, args7)
+        shell7.show("memlib")
+        for _ in range(10):
+            root7.update_idletasks(); root7.update(); time.sleep(0.03)
+        p7 = shell7.frames["memlib"].panel
+        mem7.write_card("卡X", "内容X")
+        mem7.write_card("卡Y", "内容Y")
+        mem7.move_zone("卡Y", "archive", "forget")
+        p7.refresh()
+        for _ in range(10):
+            root7.update_idletasks(); root7.update(); time.sleep(0.03)
+        if p7.zcount["archive"].cget("text") != "1 张" or \
+           p7.zcount["forget"].cget("text") != "1 张":
+            print("PANEL SMOKE FAIL(7) 两区计数错: %s / %s"
+                  % (p7.zcount["archive"].cget("text"), p7.zcount["forget"].cget("text")))
+            return 1
+        mem7.move_zone("卡X", "archive", "forget")
+        p7.refresh()
+        if not mem7.card_exists("卡X", zone="forget"):
+            print("PANEL SMOKE FAIL(7) 换区未落盘")
+            return 1
+        p7._confirm = lambda h, b: False          # 取消: 卡不动
+        p7._purge_card("forget", "卡X")
+        if not mem7.card_exists("卡X", zone="forget"):
+            print("PANEL SMOKE FAIL(7) 取消确认却删了卡")
+            return 1
+        p7._confirm = lambda h, b: True           # 确认: 彻底删除
+        p7._purge_card("forget", "卡X")
+        if mem7.card_exists("卡X", zone="forget"):
+            print("PANEL SMOKE FAIL(7) 彻底删除未生效")
+            return 1
+
+        class _Ev7:
+            def __init__(self, x, y):
+                self.x_root, self.y_root = x, y
+        # 拖拽手势全流程(落点在 withdrawn 窗外=取消): 不崩, 卡不动
+        p7._press("archive", "卡Y", _Ev7(10, 10))
+        p7._motion(_Ev7(80, 80))
+        p7._release(_Ev7(99999, 99999))
+        for _ in range(5):
+            root7.update_idletasks(); root7.update(); time.sleep(0.03)
+        if not mem7.card_exists("卡Y", zone="forget"):
+            print("PANEL SMOKE FAIL(7) 取消拖拽却动了卡")
+            return 1
+        shell7.shutdown()
+    finally:
+        mem7.MEM_DIR = mem_old
+        root7.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡)")
     return 0
 
 

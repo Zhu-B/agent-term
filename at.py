@@ -240,7 +240,8 @@ def repl(p, args, editor_factory=None):
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
                    resume=getattr(args, "resume", False), mode="repl",
-                   stream=getattr(args, "stream", False))
+                   stream=getattr(args, "stream", False),
+                   auto_memory=getattr(args, "auto_memory", False))
     if not editor_factory:
         app.attach_mcp()
     st = {"app": app, "provider": p, "args": args}
@@ -303,7 +304,8 @@ def run_oneshot(providers, args):
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
                    resume=getattr(args, "resume", False), mode="oneshot",
-                   stream=getattr(args, "stream", False))
+                   stream=getattr(args, "stream", False),
+                   auto_memory=getattr(args, "auto_memory", False))
     app.attach_mcp()
     try:
         t0 = time.time()
@@ -338,6 +340,8 @@ def main(argv=None):
     ap.add_argument("--plain", action="store_true", help="无色降级渲染(调试/管道)")
     ap.add_argument("--stream", action="store_true",
                     help="SSE 流式输出(逐字呈现; 会话内 /stream 可随时切换)")
+    ap.add_argument("--auto-memory", action="store_true",
+                    help="每轮收工自动整理记忆卡(默认关; 前端恒开, runlab 恒关)")
     ap.add_argument("--yes", action="store_true",
                     help="one-shot 模式自动放行写/执行类工具(默认全拒, 拒绝消息会回喂模型)")
     # M6 实验旋钮: 便捷 flag + 任意注入; 同值也可 AT_KNOBS env / REPL /knob 设置

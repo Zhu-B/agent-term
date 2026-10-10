@@ -37,7 +37,7 @@ class AgentApp:
 
     def __init__(self, provider, cwd=None, plain=False, perms=None,
                  registry=None, knobs=None, resume=False, mode="app", quiet=False,
-                 stream=False):
+                 stream=False, auto_memory=False):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
@@ -46,6 +46,7 @@ class AgentApp:
         self.registry = registry or build_registry()
         self.knobs = knobs if knobs is not None else {}   # 同一 dict: /knob 原地改
         self.stream = stream  # M6: SSE 流式(前端默认开; runlab 恒关保数据可比)
+        self.auto_memory = auto_memory  # M9.3: 轮末自动记忆(前端默认开)
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -69,7 +70,8 @@ class AgentApp:
         self.loop = agent.AgentLoop(self.provider, self.registry, self.bus,
                                     sysprompt=sp, cwd=self.cwd, session=sess,
                                     preload=preload, perms=self.perms,
-                                    knobs=self.knobs, todos=todos, stream=self.stream)
+                                    knobs=self.knobs, todos=todos, stream=self.stream,
+                                    auto_memory=self.auto_memory)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]
@@ -115,6 +117,14 @@ class AgentApp:
 
     def todos(self):
         return self.loop.ctx.todos
+
+    def inject_memory(self, title, content):
+        """把一张记忆卡注入当前会话(面板点卡走这). 消息进 messages+transcript,
+        并发 memory_read 事件 —— UI 标已读与工具读走同一条路, 口径不漂移."""
+        self.loop._append({"role": "system",
+                           "content": "【记忆卡·%s】用户指定注入的跨会话记忆, "
+                                      "作为本会话的既有事实使用:\n\n%s" % (title, content)})
+        self.bus.emit("memory_read", title=title)
 
     def interrupt(self):
         """请求中断当前轮(线程安全标志; REPL 的 Ctrl+C 走 KeyboardInterrupt, 前端走这)."""

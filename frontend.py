@@ -963,7 +963,8 @@ class ModelPanel:
 class AppShell:
     """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
 
-    新用户无任何 key 时默认落在"模型"页先配 key; 有可用家则自动开一个默认聊天窗口.
+    同一模型可并发开多扇窗(M8.7): 名册键=(label, 序号), 同模型 ≥2 扇时
+    窗口名带 (1)(2) 区分, 只剩一扇回裸名. 启动不自动弹窗(--resume 例外);
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
     MODULES = (("chat", "会  话"), ("models", "模  型"))
@@ -973,7 +974,7 @@ class AppShell:
         self.providers = providers
         self.args = args
         self.settings = provider_mod.load_settings()   # 默认家/档(M8.4)
-        self.chats = {}          # label → SessionPanel: 每个聊天=一个独立窗口(Toplevel)
+        self.chats = {}          # (label, 序号) → SessionPanel: 同模型可开多扇(M8.7)
         self.models_cache = {}   # 家名 → /models 拉取结果(模型页免重复拉)
         self.frames = {}
         self.current = None
@@ -1018,8 +1019,8 @@ class AppShell:
         self._refresh_open_windows()
         self.chat_hint = tk.Label(
             chat_frame, bg=C["bg"], fg=C["dim"], font=F(12), justify="center",
-            text="点上方「＋」开一个聊天窗口\n\n"
-                 "每个窗口 = 一个模型的独立对话（可同时开多个）\n"
+            text="点上方「＋」开一个聊天窗口（同一模型的＋可反复点）\n\n"
+                 "每个窗口 = 一次独立对话；同模型开多扇时名字带 (1)(2) 区分\n"
                  "下方列表 = 已打开的窗口（点一下让它置顶；关窗即结束该对话）")
         self.chat_hint.place(relx=0.5, rely=0.42, anchor="center")
         self._refresh_nav()
@@ -1096,7 +1097,36 @@ class AppShell:
             self.open_chat("%s/%s" % (p.name, p.model), resume=True)
         return True
 
-    # ---- 已开窗口列表: 点一项 = 把该窗口置顶 ----
+    # ---- 同模型多窗(M8.7): 名册键=(label, 序号); 单扇=裸名, 多扇=每扇带 (1)(2) ----
+    def _next_chat_no(self, label):
+        nos = [no for lab, no in self.chats if lab == label]
+        return (max(nos) + 1) if nos else 1
+
+    def _chat_display(self, key):
+        """窗口名: 该 label 只开一扇=裸名; ≥2 扇=每扇 label(n) —— 追踪用."""
+        label, no = key
+        if sum(1 for k in self.chats if k[0] == label) < 2:
+            return label
+        return "%s(%d)" % (label, no)
+
+    def _chat_order(self):
+        """名册展平: 同 label 的窗挨在一起(按首次出现序), 组内按序号."""
+        out = []
+        for lab, _no in self.chats:
+            if lab not in [k[0] for k in out]:
+                out.extend(sorted(k for k in self.chats if k[0] == lab))
+        return out
+
+    def _relabel_chats(self, label):
+        """该 label 组名册有变: 重写组内每扇窗标题(开/关第二扇时其它扇补/摘序号)."""
+        for k, pan in self.chats.items():
+            if k[0] == label:
+                try:
+                    pan.root.title(self._chat_display(k))
+                except tk.TclError:
+                    pass
+
+    # ---- 已开窗口列表: 点一项 = 把该窗口置顶; 同模型多扇带 (1)(2) 序号 ----
     def _refresh_open_windows(self):
         for w in self.open_row.winfo_children():
             w.destroy()
@@ -1108,24 +1138,23 @@ class AppShell:
             return
         row = self.open_row
         n = 0
-        for label in self.chats:               # dict 保持插入序
+        for key in self._chat_order():          # 同模型的窗挨在一起(label 归组)
             if n and n % 4 == 0:
                 row = tk.Frame(self.open_row, bg=C["bg"])
                 row.pack(anchor="w", pady=(2, 0))
             n += 1
-            b = tk.Button(row, text=label, relief="flat", borderwidth=0,
-                          highlightthickness=0, font=F(10), padx=10, pady=3,
-                          cursor="hand2", bg=C["panel2"], fg=C["text"],
-                          activebackground="#e4e7ec", activeforeground=C["text"],
-                          command=lambda l=label: self._focus_chat(l))
+            b = tk.Button(row, text=self._chat_display(key), relief="flat",
+                          borderwidth=0, highlightthickness=0, font=F(10),
+                          padx=10, pady=3, cursor="hand2", bg=C["panel2"],
+                          fg=C["text"], activebackground="#e4e7ec",
+                          activeforeground=C["text"],
+                          command=lambda k=key: self._focus_chat(k))
             b.pack(side="left", padx=(0, 6))
 
-    # ---- 聊天窗口(点「可调用 agent」的 ＋ = 新开一个独立窗口) ----
+    # ---- 聊天窗口(点「可调用 agent」的 ＋ = 每次都新开一扇独立窗口) ----
     def open_chat(self, label, resume=False):
-        """已有该模型的窗口则提起它; 没有则新开一个 Toplevel(独立会话/trace/权限门)."""
-        if label in self.chats:
-            self._focus_chat(label)
-            return self.chats[label]
+        """每次调用都新开一扇 Toplevel(独立会话/trace/权限门) —— 同模型可并发多扇,
+        名册键=(label, 序号), 同模型 ≥2 扇时窗口名带 (1)(2) 区分."""
         m = next((x for x in self.available_models() if x["label"] == label), None)
         if m is None:
             return None
@@ -1143,9 +1172,11 @@ class AppShell:
                        knobs=at_mod._collect_knobs(self.args),
                        resume=resume, mode="frontend")
         app.attach_mcp()
+        key = (label, self._next_chat_no(label))
         top = tk.Toplevel(self.root)
-        top.title(label)
-        top.geometry("980x720")
+        top.title(label)                       # 占位; 入名册后 _relabel_chats 定名
+        off = 26 * (len(self.chats) % 8)       # 级联错位: 多扇不全叠在同一处
+        top.geometry("980x720+%d+%d" % (70 + off, 50 + off))
         top.minsize(720, 480)
         top.configure(bg=C["bg"])
         top.report_callback_exception = self._on_toplevel_exc
@@ -1153,16 +1184,17 @@ class AppShell:
         app.subscribe(panel.sink)
         if app.perms is not None:
             app.perms.ask_fn = panel.ask_perm   # 每窗独立权限门, 确认框归属清晰
-        top.protocol("WM_DELETE_WINDOW", lambda l=label: self._close_chat(l))
-        self.chats[label] = panel
-        self._focus_chat(label)
+        top.protocol("WM_DELETE_WINDOW", lambda k=key: self._close_chat(k))
+        self.chats[key] = panel
+        self._relabel_chats(label)             # 组内 ≥2 扇: 每扇名补 (1)(2)(含本扇)
+        self._focus_chat(key)
         self._refresh_bar()
         self._refresh_open_windows()
         self._refresh_nav()
         return panel
 
-    def _focus_chat(self, label):
-        top = self.chats[label].root
+    def _focus_chat(self, key):
+        top = self.chats[key].root
         try:
             top.deiconify()
             top.lift()
@@ -1170,9 +1202,9 @@ class AppShell:
         except tk.TclError:
             pass
 
-    def _close_chat(self, label):
+    def _close_chat(self, key):
         """关窗 = 结束该对话: 停 UI 定时器 + 收敛 AgentApp(杀 MCP/落会话), 移出名册."""
-        pan = self.chats.pop(label, None)
+        pan = self.chats.pop(key, None)
         if pan is None:
             return
         try:
@@ -1187,6 +1219,7 @@ class AppShell:
             pan.root.destroy()
         except tk.TclError:
             pass
+        self._relabel_chats(key[0])            # 组内只剩一扇: 摘序号回裸名
         self._refresh_bar()
         self._refresh_open_windows()
         self._refresh_nav()

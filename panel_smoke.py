@@ -6,8 +6,9 @@ FakeProvider(/models 打桩) 驱动五段:
   2. 权限询问: 打桩弹框返 always → 会话 always 表记入, 二次同工具不再问
   3. 本会话全放行勾选 → bash 直接放行真执行(echo)
   4. 本地 key 库: 存取往返 + env 优先 + load_providers 合并
-  5. 模型发现闭环: chips→加入→「可调用 agent」热刷→多聊天开页→
-     备注/专用 key(同模型多 api)→设默认(全程备份/恢复 models.json 与 settings.json)
+  5. 模型发现闭环: chips→加入→「可调用 agent」热刷→多聊天开页(同模型并发多开,
+     序号 (1)(2) 追踪)→备注/专用 key(同模型多 api)→设默认(全程备份/恢复
+     models.json 与 settings.json)
 """
 from __future__ import annotations
 
@@ -173,10 +174,36 @@ def main():
         assert shell._bar_btns, "初始「可调用 agent」条未渲染"
         shell._bar_btns["fake/m0"].invoke()    # 点 ＋ 开窗(完整链路)
         pump5(10)
-        assert "fake/m0" in shell.chats, "点＋未开窗: %r" % list(shell.chats)
+        assert ("fake/m0", 1) in shell.chats, "点＋未开窗: %r" % list(shell.chats)
         ows = [b.cget("text") for b in shell.open_row.winfo_children()
                if isinstance(b, tk.Button)]
-        assert "fake/m0" in ows, "已开窗口列表未追踪: %r" % ows
+        assert ows == ["fake/m0"], "已开窗口列表未追踪: %r" % ows
+        # 同模型并发多开(M8.7): 再点 ＋ = 新开第二扇, 名字带 (1)(2)
+        shell._bar_btns["fake/m0"].invoke()
+        pump5(10)
+        nos = sorted(no for lab, no in shell.chats if lab == "fake/m0")
+        if nos != [1, 2]:
+            print("PANEL SMOKE FAIL(5) 同模型未并发多开: %r" % list(shell.chats))
+            return 1
+        titles = sorted(pan.root.title() for k, pan in shell.chats.items()
+                        if k[0] == "fake/m0")
+        if titles != ["fake/m0(1)", "fake/m0(2)"]:
+            print("PANEL SMOKE FAIL(5) 多窗名未带序号: %r" % titles)
+            return 1
+        ows = [b.cget("text") for b in shell.open_row.winfo_children()
+               if isinstance(b, tk.Button)]
+        if sorted(ows) != ["fake/m0(1)", "fake/m0(2)"]:
+            print("PANEL SMOKE FAIL(5) 列表未按序号追踪: %r" % ows)
+            return 1
+        shell._close_chat(("fake/m0", 1))      # 关一扇; 剩单扇应摘序号回裸名
+        pump5(5)
+        if ("fake/m0", 1) in shell.chats or ("fake/m0", 2) not in shell.chats:
+            print("PANEL SMOKE FAIL(5) 关窗未从名册移除: %r" % list(shell.chats))
+            return 1
+        if shell.chats[("fake/m0", 2)].root.title() != "fake/m0":
+            print("PANEL SMOKE FAIL(5) 剩单扇未摘序号: %s"
+                  % shell.chats[("fake/m0", 2)].root.title())
+            return 1
         shell.show("models")
         pump5()
         chips = []
@@ -207,13 +234,13 @@ def main():
             return 1
         shell.open_chat("fake/m1")
         pump5(10)
-        pan = shell.chats.get("fake/m1")
+        pan = shell.chats.get(("fake/m1", 1))
         if pan is None or not isinstance(pan.root, tk.Toplevel):
             print("PANEL SMOKE FAIL(5) 未开独立聊天窗口")
             return 1
-        shell._close_chat("fake/m1")          # 关窗 = 结束对话
+        shell._close_chat(("fake/m1", 1))     # 关窗 = 结束对话
         pump5(5)
-        if "fake/m1" in shell.chats:
+        if ("fake/m1", 1) in shell.chats:
             print("PANEL SMOKE FAIL(5) 关窗未从名册移除")
             return 1
         ows = [b.cget("text") for b in shell.open_row.winfo_children()
@@ -221,9 +248,9 @@ def main():
         if "fake/m1" in ows:
             print("PANEL SMOKE FAIL(5) 关窗后列表未移除: %r" % ows)
             return 1
-        shell.open_chat("fake/m1")            # 关后可重开
+        shell.open_chat("fake/m1")            # 关后可重开(组空 → 序号回到 1)
         pump5(10)
-        if "fake/m1" not in shell.chats:
+        if ("fake/m1", 1) not in shell.chats:
             print("PANEL SMOKE FAIL(5) 关窗后重开失败")
             return 1
         # 同模型多 api: 带备注+专用 key 的条目
@@ -234,7 +261,7 @@ def main():
             return 1
         shell.open_chat("fake/m1（公司号）")
         pump5(10)
-        pan = shell.chats.get("fake/m1（公司号）")
+        pan = shell.chats.get(("fake/m1（公司号）", 1))
         if pan is None or pan.app.provider.key != "sk-com":
             print("PANEL SMOKE FAIL(5) 专用 key 未生效")
             return 1

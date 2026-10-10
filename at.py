@@ -137,7 +137,7 @@ BARE_COMMANDS = {"exit": "exit", "quit": "exit", "q": "exit",
                  "help": "help", "usage": "usage", "resume": "resume",
                  "clear": "clear", "compact": "compact",
                  "knobs": "knobs", "knob": "knob", "todos": "todos",
-                 "sessions": "sessions"}
+                 "sessions": "sessions", "stream": "stream"}
 
 
 def _slash(cmd, st, rest="") -> str:
@@ -150,7 +150,8 @@ def _slash(cmd, st, rest="") -> str:
         print("命令: usage 本会话token账 · sessions 会话列表 · resume [sid前缀] 续会话 · "
               "clear 新会话 · compact 压缩会话(摘要替换旧消息, 省token) · "
               "knobs 看当前旋钮 · knob k=v 设/改(k= 清除) · todos 任务清单 · "
-              "exit 退出(或双击 Ctrl+C). 斜杠 /usage 和裸写 usage 都行")
+              "stream 切换SSE流式输出 · exit 退出(或双击 Ctrl+C). "
+              "斜杠 /usage 和裸写 usage 都行")
     elif cmd == "knob":
         kv = knobs_mod.parse_pairs([rest])
         if not kv:
@@ -178,6 +179,10 @@ def _slash(cmd, st, rest="") -> str:
             print("  %-14s = %-20r → %s" % (k, v,
                                             r.get("field") if r.get("applied")
                                             else "不注入(" + r.get("note", "?") + ")"))
+    elif cmd == "stream":
+        app.loop.stream = not app.loop.stream
+        print("流式输出: %s" % ("开(逐字呈现, 中断仍在当前请求返回后生效)"
+                               if app.loop.stream else "关(整块返回)"))
     elif cmd == "usage":
         print(usage_mod.report_for_session(app.trace_path))
         lvl = usage_mod.context_level(app.trace_path)
@@ -234,7 +239,8 @@ def repl(p, args, editor_factory=None):
     perms = perms_mod.Perms(ask_fn=tui.confirm)   # 交互模式: 写/执行类弹确认框
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
-                   resume=getattr(args, "resume", False), mode="repl")
+                   resume=getattr(args, "resume", False), mode="repl",
+                   stream=getattr(args, "stream", False))
     if not editor_factory:
         app.attach_mcp()
     st = {"app": app, "provider": p, "args": args}
@@ -296,7 +302,8 @@ def run_oneshot(providers, args):
     perms = perms_mod.Perms(auto="allow" if args.yes else "deny")
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
-                   resume=getattr(args, "resume", False), mode="oneshot")
+                   resume=getattr(args, "resume", False), mode="oneshot",
+                   stream=getattr(args, "stream", False))
     app.attach_mcp()
     try:
         t0 = time.time()
@@ -329,6 +336,8 @@ def main(argv=None):
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
     ap.add_argument("--plain", action="store_true", help="无色降级渲染(调试/管道)")
+    ap.add_argument("--stream", action="store_true",
+                    help="SSE 流式输出(逐字呈现; 会话内 /stream 可随时切换)")
     ap.add_argument("--yes", action="store_true",
                     help="one-shot 模式自动放行写/执行类工具(默认全拒, 拒绝消息会回喂模型)")
     # M6 实验旋钮: 便捷 flag + 任意注入; 同值也可 AT_KNOBS env / REPL /knob 设置

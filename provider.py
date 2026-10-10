@@ -240,8 +240,14 @@ class Provider:
         payload.update(extra)   # M6 旋钮从这里进, trace 全量可见
         return payload
 
-    def send(self, payload):
-        """POST /chat/completions. 失败返回 None(家法), 细节在 self.last_error."""
+    def send(self, payload, on_chunk=None):
+        """POST /chat/completions. 失败返回 None(家法), 细节在 self.last_error.
+
+        M6: on_chunk 不为 None → SSE 流式 —— content/reasoning 增量边收边回调
+        (kind, text), 返回值仍是组装好的规范形 ChatResult(与非流式同构,
+        trace/记账/回放口径全部不变)."""
+        if on_chunk is not None:
+            return self._send_stream(payload, on_chunk)
         url = self.base_url + "/chat/completions"
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
@@ -267,6 +273,115 @@ class Provider:
         except Exception as ex:
             self.last_error = "bad response shape: %s: %s" % (type(ex).__name__, ex)
             return None
+
+    # ------ Streaming (M6 收官: SSE 流式) ------
+    def _stream_request(self, url, headers, wire):
+        """发流式请求. 个别兼容端点不认 stream_options → 400 时摘掉该键重发一次
+        (代价=末块没 usage, 记账变 0; 不猜别的形状)."""
+        body = json.dumps(wire, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+        try:
+            return _open(req, TIMEOUT)
+        except urllib.error.HTTPError as ex:
+            if ex.code == 400:
+                try:
+                    detail = ex.read().decode("utf-8", "replace")[:300]
+                except Exception:
+                    detail = ""
+                if "stream_options" in detail:
+                    wire = {k: v for k, v in wire.items() if k != "stream_options"}
+                    body = json.dumps(wire, ensure_ascii=False).encode("utf-8")
+                    req = urllib.request.Request(url, data=body, method="POST",
+                                                 headers=headers)
+                    return _open(req, TIMEOUT)
+            raise
+
+    def _send_stream(self, payload, on_chunk):
+        url = self.base_url + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = "Bearer " + self.key
+        # wire 形多两键(拷贝, 不动调用方 payload —— sha1 与回放口径稳定):
+        # stream 必置; stream_options 尽量把 usage 要到末块(记账不断流).
+        wire = dict(payload)
+        wire["stream"] = True
+        wire["stream_options"] = {"include_usage": True}
+        t0 = time.time()
+        try:
+            with self._stream_request(url, headers, wire) as r:
+                raw = self._consume_sse(r, on_chunk)
+        except urllib.error.HTTPError as ex:
+            try:
+                detail = ex.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detail = ""
+            self.last_error = "HTTP %s: %s" % (ex.code, detail)
+            return None
+        except Exception as ex:
+            self.last_error = "%s: %s" % (type(ex).__name__, ex)
+            return None
+        try:
+            return self._parse(raw, int((time.time() - t0) * 1000))
+        except Exception as ex:
+            self.last_error = "bad stream shape: %s: %s" % (type(ex).__name__, ex)
+            return None
+
+    @staticmethod
+    def _consume_sse(lines, on_chunk):
+        """SSE 行流(OpenAI 兼容 delta 形) → 组装成与非流式同形的 pseudo-raw
+        (再走 _parse 复用全部抹平逻辑). 纯函数不碰网 —— 回归网直接喂合成行.
+
+        on_chunk(kind, text) 只回吐 content/reasoning 增量; tool_call 分片在此
+        静默组装(index 归位, id 首块到, arguments 跨块拼接), 组装完随规范形走."""
+        content, reasoning = [], []
+        calls = {}                      # index → {"id","name","args":[...]}
+        finish, usage = "", None
+        for raw_line in lines:
+            if isinstance(raw_line, bytes):
+                raw_line = raw_line.decode("utf-8", "replace")
+            line = raw_line.rstrip("\r\n")
+            if not line or line.startswith(":") or not line.startswith("data:"):
+                continue                # 空行 / keep-alive 注释 / 事件头, 全跳过
+            data_str = line[len("data:"):].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data_str)
+            except Exception:
+                continue
+            if chunk.get("usage"):
+                usage = chunk["usage"]  # 末块常带 usage(choices 为空)
+            ch = (chunk.get("choices") or [{}])[0]
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+            delta = ch.get("delta") or {}
+            for key, bucket, kind in (("content", content, "content"),
+                                      ("reasoning_content", reasoning, "reasoning")):
+                piece = delta.get(key)
+                if piece:
+                    bucket.append(piece)
+                    on_chunk(kind, piece)
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", 0),
+                                        {"id": "", "name": "", "args": []})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["args"].append(fn["arguments"])
+        msg = {"role": "assistant", "content": "".join(content)}
+        if reasoning:
+            # 借道 _parse 的剥离逻辑进 ChatResult.reasoning(规范形里本来就不带)
+            msg["reasoning_content"] = "".join(reasoning)
+        if calls:
+            msg["tool_calls"] = [
+                {"id": slot["id"], "type": "function",
+                 "function": {"name": slot["name"], "arguments": "".join(slot["args"])}}
+                for _, slot in sorted(calls.items())]
+        return {"choices": [{"message": msg, "finish_reason": finish}],
+                "usage": usage or {}, "streamed": True}
 
     # ------ Normalize ------
     def _parse(self, data, latency_ms):

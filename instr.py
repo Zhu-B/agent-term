@@ -153,10 +153,13 @@ def plain_sink():
         ⎿ ok 0.4s · 132B
         ⎿ 输出前 8 行
     """
+    st = {"streamed": False}      # M6: llm_chunk 逐字出过后, llm_response 不重打正文
+
     def sink(ev):
         t = ev["type"]
         d = ev["data"]
         if t == "turn_start":
+            st["streamed"] = False
             print("\n> %s" % d.get("user_text", ""))
         elif t == "todo_update":
             print("[todo] " + " | ".join(
@@ -166,12 +169,24 @@ def plain_sink():
         elif t == "llm_request":
             n = len((d.get("payload") or {}).get("messages") or [])
             print("  · %s/%s 请求中 (messages=%d)…" % (d.get("provider"), d.get("model"), n))
+        elif t == "llm_chunk":
+            txt = d.get("text") or ""
+            if txt:
+                sys.stdout.write(txt)      # 纯文本降级: 思考流也不上色
+                sys.stdout.flush()
+                st["streamed"] = True
         elif t == "llm_response":
             u = d.get("usage") or {}
-            print("  ◷ %s %.1fs · in=%s out=%s%s" % (
+            footer = "  ◷ %s %.1fs · in=%s out=%s%s" % (
                 d.get("model"), d.get("latency_ms", 0) / 1000.0,
                 u.get("prompt_tokens", "?"), u.get("completion_tokens", "?"),
-                " (cached)" if d.get("cached") else ""))
+                " (cached)" if d.get("cached") else "")
+            if st["streamed"]:             # 正文已逐字出过: 收行+落款, 不重打
+                st["streamed"] = False
+                print(flush=True)
+                print(footer)
+                return
+            print(footer)
             text = (d.get("message") or {}).get("content") or ""
             for line in text.splitlines():
                 print("  | %s" % line)

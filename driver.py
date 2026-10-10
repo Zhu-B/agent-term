@@ -36,7 +36,8 @@ class AgentApp:
     """一次装配 = 会话 + 总线 + agent 循环; /resume /clear = 原地重建."""
 
     def __init__(self, provider, cwd=None, plain=False, perms=None,
-                 registry=None, knobs=None, resume=False, mode="app", quiet=False):
+                 registry=None, knobs=None, resume=False, mode="app", quiet=False,
+                 stream=False):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
@@ -44,6 +45,7 @@ class AgentApp:
         self.perms = perms
         self.registry = registry or build_registry()
         self.knobs = knobs if knobs is not None else {}   # 同一 dict: /knob 原地改
+        self.stream = stream  # M6: SSE 流式(前端默认开; runlab 恒关保数据可比)
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -67,7 +69,7 @@ class AgentApp:
         self.loop = agent.AgentLoop(self.provider, self.registry, self.bus,
                                     sysprompt=sp, cwd=self.cwd, session=sess,
                                     preload=preload, perms=self.perms,
-                                    knobs=self.knobs, todos=todos)
+                                    knobs=self.knobs, todos=todos, stream=self.stream)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]

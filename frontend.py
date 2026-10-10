@@ -12,7 +12,9 @@
   python frontend.py --provider glm --model glm-5.2
   python frontend.py --resume                 # 续最近会话
 面板: Enter 发送 / Shift+Enter 或 Ctrl+Enter 换行(微信默认模式, IME 稳);
-中断=当前模型请求返回后生效(非流式限制); 写/执行弹确认框, 胶囊开关=本会话全放行.
+M6: 聊天窗口默认 SSE 流式(正文逐字, 思考流暗色); 中断在当前请求返回后生效;
+M8.8: 忙时 Enter 自动排队(收工续发, 排队条点击清空);
+写/执行弹确认框, 胶囊开关=本会话全放行.
 """
 from __future__ import annotations
 
@@ -117,6 +119,8 @@ def project(ev):
     t, d = ev["type"], ev["data"]
     if t == "llm_request":
         return {"type": t, "model": d.get("model")}
+    if t == "llm_chunk":                      # M6 流式增量(小事件, 逐字呈现用)
+        return {"type": t, "kind": d.get("kind"), "text": d.get("text") or ""}
     if t == "turn_start":
         return {"type": t, "text": d.get("user_text", "")}
     if t == "llm_response":
@@ -157,6 +161,7 @@ class SessionPanel:
         self.shell = shell          # AppShell(多模型工厂); None=单模型模式(测试)
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self._streamed = False    # M6: 本响应的增量已渲染过(llm_response 不重打正文)
         self.primary_label = "%s/%s" % (app.provider.name, app.provider.model)
         self._build_widgets()
         self.refresh_header()
@@ -255,7 +260,14 @@ class SessionPanel:
         # 输入区: 1px 描边环 + 聚焦变蓝(环变色, 控件本体仍白)
         foot = self.foot = tk.Frame(self.root, bg=C["bg"])
         foot.pack(side="bottom", fill="x", padx=22, pady=(6, 14))   # 先占底, 缩窗保命
-        inputrow = tk.Frame(foot, bg=C["bg"])
+        # 排队条(M8.8): 忙时 Enter 的消息进队列, 收工自动续发; 点击=清空.
+        # 有货才 pack(不常驻占行), 位置钉在输入框上方(before=inputrow).
+        self._queue = []
+        self.queuelab = tk.Label(foot, text="", bg=C["bg"], fg=C["dim"],
+                                 font=F(9), cursor="hand2", justify="left",
+                                 anchor="w")
+        self.queuelab.bind("<Button-1>", self._clear_queue)
+        inputrow = self.inputrow = tk.Frame(foot, bg=C["bg"])
         inputrow.pack(fill="x")
         self.ring = tk.Frame(inputrow, bg=C["border"])
         self.ring.pack(side="left", fill="both", expand=True)
@@ -275,7 +287,7 @@ class SessionPanel:
         self.btn_send = mk_btn(inputrow, "发 送", self.on_send, "accent")
         self.btn_send.configure(font=F(11, "bold"), padx=22, pady=10)
         self.btn_send.pack(side="left", fill="y", padx=(10, 0))
-        tk.Label(foot, text="Enter 发送 · Shift+Enter / Ctrl+Enter 换行 · 写 / 执行类工具会弹确认框 · 中断在当前请求返回后生效",
+        tk.Label(foot, text="Enter 发送(忙时自动排队) · Shift+Enter / Ctrl+Enter 换行 · 写 / 执行类工具会弹确认框 · 中断在当前请求返回后生效",
                  bg=C["bg"], fg=C["dim"], font=F(9)).pack(anchor="w", pady=(7, 0))
 
         body.pack(fill="both", expand=True, padx=10, pady=(2, 2))   # 收尾: 填中间剩余
@@ -366,11 +378,22 @@ class SessionPanel:
             return
         if t == "turn_start":
             return                          # 用户气泡在 on_send 里本地渲染(只一次)
+        if t == "llm_chunk":                # M6 流式: 正文逐字, 思考流暗色
+            txt = ev.get("text") or ""
+            if txt:
+                self._insert(txt, "dim" if ev.get("kind") == "reasoning" else "assistant")
+                self._streamed = True
+            return
         elif t == "llm_response":
+            streamed, self._streamed = self._streamed, False
             if ev["tools"]:
+                if streamed:
+                    self._insert("\n", "dim")   # 收掉流式正文行再起工具行
                 self._insert("◦ 准备调用工具\n", "dim")
-                if ev["text"]:
+                if ev["text"] and not streamed:
                     self._insert(ev["text"] + "\n", "dim")
+            elif streamed:                  # 正文已逐字流过, 只补落款空行
+                self._insert("\n\n")
             elif ev["text"]:
                 self._insert(ev["text"] + "\n\n")
         elif t == "tool_call":
@@ -423,7 +446,7 @@ class SessionPanel:
         else:
             self.status.configure(text="● 空闲", fg=C["dim"])
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
-        self.btn_send.configure(state="normal" if not self.busy else "disabled")
+        # 发送键不再随 busy 禁用: 忙时点击/Enter = 排队(M8.8)
 
     def _set_busy(self, on):
         self.busy = on
@@ -433,12 +456,35 @@ class SessionPanel:
 
     def on_send(self):
         text = self.input.get("1.0", "end").strip()
-        if not text or self.busy:
+        if not text:
             return
         self.input.delete("1.0", "end")
-        self._insert("> %s\n\n" % text, "user")   # 用户气泡本地渲染
+        if self.busy:                       # M8.8 消息排队: 忙时入库, 收工自动续发
+            self._queue.append(text)
+            self._refresh_queue_label()
+            return
+        self._launch(text)
+
+    def _launch(self, text):
+        """渲染用户气泡 + 起一轮 worker(直接发送与排队续发共用一条路)."""
+        self._insert("> %s\n\n" % text, "user")   # 用户气泡本地渲染(只一次)
         self._set_busy(True)
         threading.Thread(target=self._run_one, args=(text,), daemon=True).start()
+
+    def _refresh_queue_label(self):
+        """排队条: 有货才显示(条数+预览), 没货即收起."""
+        if not self._queue:
+            self.queuelab.pack_forget()
+            return
+        shown = " / ".join(q[:18] for q in self._queue[:3])
+        more = " …" if len(self._queue) > 3 else ""
+        self.queuelab.configure(text="⏳ 排队 %d 条(收工自动发 · 点击清空): %s%s"
+                                % (len(self._queue), shown, more))
+        self.queuelab.pack(fill="x", anchor="w", pady=(0, 4), before=self.inputrow)
+
+    def _clear_queue(self, _e=None):
+        self._queue.clear()
+        self._refresh_queue_label()
 
     def _run_one(self, text):
         try:
@@ -527,9 +573,12 @@ class SessionPanel:
         box.wait_window()
         return result["v"]
 
-    # _busy_off 是内部信号: 一路 worker 收工(经队列=不跨线程碰控件), 全收完才解除 busy
+    # _busy_off 是内部信号: worker 收工(经队列=不跨线程碰控件)
     def _render_busy_off(self):
         self._set_busy(False)
+        if self._queue:                     # M8.8: 排队消息, 上轮收工(含中断)即续发队首
+            self._launch(self._queue.pop(0))
+            self._refresh_queue_label()
 
 
 class ModelPanel:
@@ -1170,7 +1219,7 @@ class AppShell:
         app = AgentApp(pc, cwd=self.args.cwd or os.getcwd(), quiet=True,
                        perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
                        knobs=at_mod._collect_knobs(self.args),
-                       resume=resume, mode="frontend")
+                       resume=resume, mode="frontend", stream=True)
         app.attach_mcp()
         key = (label, self._next_chat_no(label))
         top = tk.Toplevel(self.root)

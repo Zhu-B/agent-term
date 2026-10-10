@@ -2,7 +2,7 @@
 """run/panel_smoke.py — tkinter 面板无头冒烟(需显示环境, 不进 _verify 回归网).
 
 FakeProvider(/models 打桩) 驱动五段:
-  1. 手动事件渲染 + 真发送(worker线程全链路) + busy 复位
+  1. 手动事件渲染 + 真发送(worker线程全链路) + busy 复位 + 流式渲染去重 + 消息排队
   2. 权限询问: 打桩弹框返 always → 会话 always 表记入, 二次同工具不再问
   3. 本会话全放行勾选 → bash 直接放行真执行(echo)
   4. 本地 key 库: 存取往返 + env 优先 + load_providers 合并
@@ -87,6 +87,74 @@ def main():
     if missing:
         print("PANEL SMOKE FAIL(1) missing=%r" % missing)
         return 1
+
+    # ---- 1b) 流式渲染(M6): chunk 增量逐字 + llm_response 不重打正文 ----
+    panel.sink({"seq": 20, "type": "llm_chunk",
+                "data": {"kind": "reasoning", "text": "(思考)"}})
+    panel.sink({"seq": 21, "type": "llm_chunk",
+                "data": {"kind": "content", "text": "流式"}})
+    panel.sink({"seq": 22, "type": "llm_chunk",
+                "data": {"kind": "content", "text": "答案"}})
+    panel.sink({"seq": 23, "type": "llm_response",
+                "data": {"message": {"content": "流式答案"}, "usage": {}}})
+    pump(root, 0.2)
+    body1b = panel.chat.get("1.0", "end")
+    if body1b.count("流式答案") != 1 or "(思考)" not in body1b:
+        print("PANEL SMOKE FAIL(1b) 流式渲染/去重: count=%d"
+              % body1b.count("流式答案"))
+        return 1
+    if panel._streamed:
+        print("PANEL SMOKE FAIL(1b) _streamed 未随 llm_response 复位")
+        return 1
+
+    # ---- 1c) 消息排队(M8.8): busy 时 Enter 入队不丢字, 收工自动续发, 点条清空 ----
+    fp2 = _verify.FakeProvider([{"content": "排队后答B"}])
+    app2 = AgentApp(fp2, cwd=BASE, quiet=True,
+                    perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+    holder2 = tk.Frame(root)
+    panel2 = fe.SessionPanel(holder2, app2)
+    app2.subscribe(panel2.sink)
+    panel2._set_busy(True)                  # 模拟当前轮进行中
+    panel2.input.insert("1.0", "排队消息B")
+    panel2.on_send()
+    pump(root, 0.1)
+    if panel2._queue != ["排队消息B"] or panel2.input.get("1.0", "end").strip():
+        print("PANEL SMOKE FAIL(1c) 忙时未入队/输入未清: %r" % panel2._queue)
+        return 1
+    if panel2.queuelab.winfo_manager() != "pack":   # root 是 withdraw 的, 只能看 pack 逻辑态
+        print("PANEL SMOKE FAIL(1c) 排队条未显示")
+        return 1
+    panel2._render_busy_off()               # worker 收工信号 → 自动续发队首
+    t0 = time.time()
+    while panel2.busy and time.time() - t0 < 10:
+        root.update()
+        time.sleep(0.03)
+    pump(root, 0.3)
+    body1c = panel2.chat.get("1.0", "end")
+    if "> 排队消息B" not in body1c or "排队后答B" not in body1c:
+        print("PANEL SMOKE FAIL(1c) 排队消息未续发: %r" % body1c[-120:])
+        return 1
+    if panel2.queuelab.winfo_manager():
+        print("PANEL SMOKE FAIL(1c) 发完后排队条未收起")
+        return 1
+    panel2._set_busy(True)                  # 再入两条 → 点排队条 = 全清
+    panel2.input.insert("1.0", "x1")
+    panel2.on_send()
+    panel2.input.insert("1.0", "x2")
+    panel2.on_send()
+    if len(panel2._queue) != 2:
+        print("PANEL SMOKE FAIL(1c) 二次入队异常: %r" % panel2._queue)
+        return 1
+    if not panel2.queuelab.bind("<Button-1>"):    # 挂线检查(未映射控件收不到合成点击)
+        print("PANEL SMOKE FAIL(1c) 排队条没绑清空动作")
+        return 1
+    panel2._clear_queue()
+    pump(root, 0.1)
+    if panel2._queue or panel2.queuelab.winfo_manager():
+        print("PANEL SMOKE FAIL(1c) 清空未生效: %r" % panel2._queue)
+        return 1
+    panel2.stop()
+    app2.shutdown()
 
     # ---- 2) 询问流: 打桩弹框返 always, 走 perms.decide 全链路(always 入表在 decide) ----
     panel._allow_all = False

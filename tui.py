@@ -283,23 +283,41 @@ def enable_vt():
 
 # ------ Render sink ------
 def render_sink():
-    """彩色版事件渲染(M1 的 UI, 替换 M0 的 plain_sink; --plain 仍用旧版降级)."""
+    """彩色版事件渲染(M1 的 UI, 替换 M0 的 plain_sink; --plain 仍用旧版降级).
+    M6: llm_chunk 增量直写(正文原色逐字, 思考流暗色), llm_response 只补落款."""
+    st = {"streamed": False}
+
     def sink(ev):
         t, d = ev["type"], ev["data"]
         if t == "turn_start":
+            st["streamed"] = False
             print("\n" + CYAN + BOLD + "> " + RST + CYAN + d.get("user_text", "") + RST,
                   flush=True)
         elif t == "llm_request":
             n = len((d.get("payload") or {}).get("messages") or [])
             print(DIM + "· %s 请求中 (messages=%d)… Ctrl+C 可中断"
                   % (d.get("model"), n) + RST, flush=True)
+        elif t == "llm_chunk":
+            txt = d.get("text") or ""
+            if txt:
+                if d.get("kind") == "reasoning":
+                    sys.stdout.write(DIM + txt + RST)
+                else:
+                    sys.stdout.write(txt)
+                sys.stdout.flush()
+                st["streamed"] = True
         elif t == "llm_response":
             u = d.get("usage") or {}
             tag = " (cached)" if d.get("cached") else ""
-            print(DIM + "◷ %s %.1fs · in=%s out=%s%s"
-                  % (d.get("model"), d.get("latency_ms", 0) / 1000.0,
-                     u.get("prompt_tokens", "?"), u.get("completion_tokens", "?"),
-                     tag) + RST, flush=True)
+            footer = DIM + "◷ %s %.1fs · in=%s out=%s%s" % (
+                d.get("model"), d.get("latency_ms", 0) / 1000.0,
+                u.get("prompt_tokens", "?"), u.get("completion_tokens", "?"), tag) + RST
+            if st["streamed"]:             # 正文已逐字流过: 收行+落款, 不重打
+                st["streamed"] = False
+                print(flush=True)
+                print(footer, flush=True)
+                return
+            print(footer, flush=True)
             msg = d.get("message") or {}
             text = msg.get("content") or ""
             inter = bool(msg.get("tool_calls"))  # 带工具调用的中间叙事 → 暗色缩进

@@ -85,11 +85,12 @@ class TurnSummary:
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
                  cwd=None, session=None, preload=None, perms=None, knobs=None,
-                 todos=None):
+                 todos=None, stream=False):
         self.provider = provider
         self.registry = registry
         self.bus = bus
         self.max_iters = max_iters
+        self.stream = stream   # M6: SSE 流式(loop 级开关; compact 摘要调用恒非流式)
         self.knobs = knobs if knobs is not None else {}   # 同一 dict 引用: REPL /knob 原地改
         self.abort = AbortFlag()
         self.perms = perms
@@ -252,7 +253,9 @@ class AgentLoop:
     # ------ Pieces ------
     def _call_llm(self):
         """build → trace → send(带退避重试). 发出去的 payload 与回来的响应都全量落事件.
-        AT_CACHE=1 时先查回放缓存(同 payload 命中历史响应, 不发网络, usage 记账单列)."""
+        AT_CACHE=1 时先查回放缓存(同 payload 命中历史响应, 不发网络, usage 记账单列).
+        stream=True 时 send 带 on_chunk: 增量走 llm_chunk 事件(UI 逐字呈现),
+        llm_response 仍发组装后的规范形(transcript/记账/golden 口径不变)."""
         payload = self.provider.build_payload(
             self.messages, tools=self.registry.schemas() or None)
         # M6 旋钮缝: build 与 send 之间注入 —— payload 带旋钮落 trace,
@@ -260,9 +263,12 @@ class AgentLoop:
         payload, knob_record = knobs_mod.apply(payload, self.knobs,
                                                getattr(self.provider, "family", ""))
         sha = payload_sha1(payload)
+        emit_kw = {}
+        if self.stream:
+            emit_kw["stream"] = True   # 事件级标注; payload 不动(sha1 与回放口径稳定)
         self.bus.emit("llm_request", provider=self.provider.name,
                       model=self.provider.model, payload=payload,
-                      payload_sha1=sha, knobs=knob_record)
+                      payload_sha1=sha, knobs=knob_record, **emit_kw)
         if self.use_cache:
             hit = instr.cache_get(sha)
             if hit is not None:
@@ -277,8 +283,15 @@ class AgentLoop:
                                   usage=result.usage, finish_reason=result.finish_reason,
                                   latency_ms=0, cached=True, _raw=hit)
                     return result
+        emitted = [0]                  # 已吐出的流式增量数
+
+        def on_chunk(kind, text):
+            emitted[0] += 1
+            self.bus.emit("llm_chunk", kind=kind, text=text)
+
         for attempt in range(RETRIES + 1):
-            result = self.provider.send(payload)
+            result = self.provider.send(payload,
+                                        on_chunk=on_chunk if self.stream else None)
             if result is not None:
                 if self.use_cache:
                     instr.cache_put(sha, result.raw)
@@ -290,6 +303,8 @@ class AgentLoop:
                 return result
             self.bus.emit("error", where="provider.send",
                           repr_=self.provider.last_error, attempt=attempt)
+            if emitted[0]:
+                break   # 流式半途而废: 正文已吐一半, 重发会重复 —— 本轮直接失败
             if attempt < RETRIES:
                 time.sleep(BACKOFF * (2 ** attempt))
         return None

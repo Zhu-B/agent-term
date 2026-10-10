@@ -67,7 +67,7 @@ class FakeProvider(provider_mod.Provider):
     def build_payload(self, messages, tools=None, **extra):
         return {"model": self.model, "messages": messages, "tools": tools or []}
 
-    def send(self, payload):
+    def send(self, payload, on_chunk=None):
         if self.count_sends:
             self.sends += 1
         if self.i >= len(self.steps):
@@ -428,6 +428,130 @@ def knobs_selfcheck() -> list:
     return checks
 
 
+# ------ Stream self-check (M6 SSE) ------
+class FakeStreamProvider(FakeProvider):
+    """流式剧本 provider: send 带 on_chunk 时把正文拆两块回调后再返整块结果
+    (测 agent 缝的 llm_chunk 事件流; SSE 行解析由 _consume_sse 直测, 见下)."""
+
+    def send(self, payload, on_chunk=None):
+        if self.count_sends:
+            self.sends += 1
+        if self.i >= len(self.steps):
+            raise RuntimeError("剧本耗尽但 loop 还在要响应(场景或实现有 bug)")
+        msg = dict(self.steps[self.i])
+        self.i += 1
+        if on_chunk and msg.get("content"):
+            half = len(msg["content"]) // 2
+            on_chunk("content", msg["content"][:half])
+            on_chunk("content", msg["content"][half:])
+        finish = "tool_calls" if msg.get("tool_calls") else "stop"
+        usage = {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}
+        raw = {"choices": [{"message": {"role": "assistant", **msg},
+                            "finish_reason": finish}], "usage": usage}
+        return ChatResult(message={"role": "assistant", **msg},
+                          usage=usage, finish_reason=finish,
+                          latency_ms=3, raw=raw)
+
+
+class FlakyStreamProvider(FakeProvider):
+    """半途而废: 吐一块增量后返回 None —— loop 必须放弃重试(重发会重复正文)."""
+
+    def send(self, payload, on_chunk=None):
+        if self.count_sends:
+            self.sends += 1
+        if on_chunk:
+            on_chunk("content", "吐了一半")
+        self.last_error = "flaky stream died"
+        return None
+
+
+def stream_selfcheck() -> list:
+    """SSE 流式三层: ① _consume_sse 纯函数(合成行: 组装/回调/分片拼装) ② loop 缝
+    (llm_chunk 事件 + llm_response 规范形不变 + llm_request 带 stream 标注) ③ 半途
+    失败不重试."""
+    checks = []
+
+    def sse(obj):
+        return "data: %s\n\n" % json.dumps(obj, ensure_ascii=False)
+
+    lines = [
+        ": keep-alive\n\n",
+        sse({"choices": [{"delta": {"role": "assistant", "content": "你"}}]}),
+        sse({"choices": [{"delta": {"reasoning_content": "想:"}}]}),
+        sse({"choices": [{"delta": {"content": "好"}}]}),
+        sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "type": "function",
+             "function": {"name": "bash", "arguments": '{"comm'}}]}}]}),
+        sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": 'and":"ls"}'}}]}}]}),
+        sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        sse({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 4,
+                                      "total_tokens": 13}}),
+        "data: [DONE]\n\n",
+        sse({"choices": [{"delta": {"content": "[DONE]后的行不该被吃进来"}}]}),
+    ]
+    got = []
+    raw = provider_mod.Provider._consume_sse(lines, lambda k, t: got.append((k, t)))
+    msg = raw["choices"][0]["message"]
+    tc0 = (msg.get("tool_calls") or [{}])[0]
+    fn0 = tc0.get("function") or {}
+    checks.append(("stream:SSE行组装(content/usage/finish/[DONE]截断)",
+                   msg.get("content") == "你好"
+                   and raw["usage"].get("total_tokens") == 13
+                   and raw["choices"][0]["finish_reason"] == "tool_calls"
+                   and raw.get("streamed") is True,
+                   json.dumps(raw, ensure_ascii=False)[:160]))
+    checks.append(("stream:回调只吐content+reasoning且保序",
+                   got == [("content", "你"), ("reasoning", "想:"), ("content", "好")],
+                   str(got)))
+    checks.append(("stream:tool_call分片拼装(id一次/args跨块拼接)",
+                   len(msg.get("tool_calls") or []) == 1 and tc0.get("id") == "c1"
+                   and fn0.get("name") == "bash"
+                   and fn0.get("arguments") == '{"command":"ls"}',
+                   json.dumps(msg.get("tool_calls"), ensure_ascii=False)))
+    p = provider_mod.Provider("fake", {"base_url": "", "model": "m", "key_env": ""})
+    r = p._parse(raw, 12)
+    checks.append(("stream:组装后走_parse(规范形/reasoning剥离)",
+                   r.message["content"] == "你好"
+                   and "reasoning_content" not in r.message
+                   and r.reasoning == "想:" and r.usage.get("prompt_tokens") == 9,
+                   str(r.reasoning)))
+
+    # loop 缝: llm_chunk 事件 + llm_response 仍是组装后的规范形
+    sb = tempfile.mkdtemp(prefix="at_v_s_")
+    trace_path = os.path.join(sb, "trace.jsonl")
+    try:
+        bus = instr.EventBus("v_stream", [instr.jsonl_sink(trace_path)])
+        loop = agent.AgentLoop(FakeStreamProvider([{"content": "流式答案"}]),
+                               build_registry(), bus, sysprompt="verify",
+                               cwd=sb, stream=True)
+        s = loop.run_turn("问")
+        with open(trace_path, encoding="utf-8") as f:
+            evs = [json.loads(ln) for ln in f if ln.strip()]
+        chunks = [e for e in evs if e["type"] == "llm_chunk"]
+        req = next(e for e in evs if e["type"] == "llm_request")
+        resp = next(e for e in evs if e["type"] == "llm_response")
+        checks.append(("stream:loop发llm_chunk且规范形不变",
+                       [c["data"]["text"] for c in chunks] == ["流式", "答案"]
+                       and resp["data"]["message"]["content"] == "流式答案"
+                       and s.final_text == "流式答案",
+                       str([c["data"]["text"] for c in chunks])))
+        checks.append(("stream:llm_request带stream标注(payload不动)",
+                       req["data"].get("stream") is True
+                       and "stream" not in req["data"]["payload"], ""))
+        # 半途失败不重试: 剧本只该被咬一口, 且本轮带 error 收场
+        fp = FlakyStreamProvider([], count_sends=True)
+        loop2 = agent.AgentLoop(fp, build_registry(), instr.EventBus("v_stream2", []),
+                                sysprompt="v", cwd=sb, stream=True)
+        s2 = loop2.run_turn("问")
+        checks.append(("stream:半途失败不重试(防正文重复)",
+                       fp.sends == 1 and s2.error and not s2.final_text,
+                       "sends=%d error=%r" % (fp.sends, s2.error)))
+    finally:
+        shutil.rmtree(sb, ignore_errors=True)
+    return checks
+
+
 # ------ Runlab self-check (M7) ------
 def runlab_selfcheck() -> list:
     """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
@@ -599,6 +723,12 @@ def main(argv):
 
     print("== 旋钮层自检 (M6) ==")
     for name, ok, detail in knobs_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 流式层自检 (M6 SSE) ==")
+    for name, ok, detail in stream_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

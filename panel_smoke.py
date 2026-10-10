@@ -619,13 +619,34 @@ def main():
             def __init__(self, x, y):
                 self.x_root, self.y_root = x, y
         # 拖拽手势全流程(落点在 withdrawn 窗外=取消): 不崩, 卡不动
-        p7._press("archive", "卡Y", _Ev7(10, 10))
+        p7._press("forget", "卡Y", _Ev7(10, 10))
         p7._motion(_Ev7(80, 80))
         p7._release(_Ev7(99999, 99999))
         for _ in range(5):
             root7.update_idletasks(); root7.update(); time.sleep(0.03)
         if not mem7.card_exists("卡Y", zone="forget"):
             print("PANEL SMOKE FAIL(7) 取消拖拽却动了卡")
+            return 1
+        # 整卡克隆拖拽: 带 row 的 press → ghost 是全尺寸 Frame, 取消后原卡复原
+        card_w = [w for w in p7.zones["forget"].inner.winfo_children()
+                  if isinstance(w, tk.Frame)]
+        if not card_w:
+            print("PANEL SMOKE FAIL(7) 遗忘区没有卡控件")
+            return 1
+        p7._press("forget", "卡Y", _Ev7(30, 10), card_w[0])
+        p7._motion(_Ev7(90, 80))
+        for _ in range(5):
+            root7.update_idletasks(); root7.update(); time.sleep(0.02)
+        g = p7._drag["ghost"] if p7._drag else None
+        full = g is not None and isinstance(g, tk.Frame) and g.winfo_width() >= 100
+        p7._release(_Ev7(99999, 99999))
+        for _ in range(5):
+            root7.update_idletasks(); root7.update(); time.sleep(0.02)
+        if not full:
+            print("PANEL SMOKE FAIL(7) 拖拽幽灵不是整卡: %r" % g)
+            return 1
+        if not mem7.card_exists("卡Y", zone="forget"):
+            print("PANEL SMOKE FAIL(7) 整卡拖拽取消却动了卡")
             return 1
         shell7.shutdown()
     finally:

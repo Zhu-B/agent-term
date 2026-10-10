@@ -1352,12 +1352,21 @@ class MemoryLibPanel:
         b.configure(font=F(9, "bold"), padx=9, pady=2)
         b.pack(side="right", padx=(0, 8))
         for w in (row, inner) + tuple(inner.winfo_children()):
-            w.bind("<Button-1>", lambda e, z=zone, t=title: self._press(z, t, e))
+            w.bind("<Button-1>", lambda e, z=zone, t=title, r=row: self._press(z, t, e, r))
 
-    # ---- 拖拽换区(pure tk: 按住 → 位移超阈值出幽灵卡 → 松手落在哪区就挪哪区) ----
-    def _press(self, zone, title, ev):
-        self._drag = {"zone": zone, "title": title, "x": ev.x_root, "y": ev.y_root,
-                      "ghost": None}
+    # ---- 拖拽换区(pure tk: 按住 → 位移超阈值整张卡克隆跟手(原卡淡掉) →
+    #      松手按坐标框判定落在哪区就挪哪区) ----
+    def _press(self, zone, title, ev, row=None):
+        d = {"zone": zone, "title": title, "x": ev.x_root, "y": ev.y_root,
+             "ghost": None, "src": row, "saved": [], "off": (36, 8), "dim": (210, 44)}
+        if row is not None:
+            try:
+                d["off"] = (ev.x_root - row.winfo_rootx(),
+                            ev.y_root - row.winfo_rooty())   # 抓哪拖哪, 手感对齐
+                d["dim"] = (row.winfo_width(), row.winfo_height())
+            except Exception:
+                d["src"] = None
+        self._drag = d
         self.parent.bind_all("<B1-Motion>", self._motion)
         self.parent.bind_all("<ButtonRelease-1>", self._release)
 
@@ -1367,12 +1376,63 @@ class MemoryLibPanel:
             return
         if d["ghost"] is None and (abs(ev.x_root - d["x"]) > 6
                                    or abs(ev.y_root - d["y"]) > 6):
-            d["ghost"] = tk.Label(self.parent, text=" %s " % d["title"][:16],
-                                  bg=C["accent"], fg="#ffffff", font=F(9))
+            self._start_ghost(d)
         if d["ghost"] is not None:
             d["ghost"].place(in_=self.parent,
-                             x=ev.x_root - self.parent.winfo_rootx() + 10,
-                             y=ev.y_root - self.parent.winfo_rooty() + 8)
+                             x=ev.x_root - self.parent.winfo_rootx() - d["off"][0],
+                             y=ev.y_root - self.parent.winfo_rooty() - d["off"][1])
+
+    def _start_ghost(self, d):
+        """整张卡的克隆跟手(同尺寸/同内容/描边); 原卡淡掉表示'已被拿起来'."""
+        src = d.get("src")
+        if src is not None:
+            bg = "#ffffff" if d["zone"] == "archive" else C["panel2"]
+            g = tk.Frame(self.parent, bg=bg, highlightthickness=1,
+                         highlightbackground=C["border"], cursor="fleur")
+            inner = tk.Frame(g, bg=bg)
+            inner.pack(fill="both", expand=True, padx=(9, 4), pady=7)
+            c = next((x for x in mem_mod.list_cards(zone=d["zone"])
+                      if x["title"] == d["title"]), None)
+            if c:
+                shown = c["title"][:16] + ("…" if len(c["title"]) > 16 else "")
+                tk.Label(inner, text=shown, bg=bg, fg=C["text"], font=F(10, "bold"),
+                         anchor="w", justify="left", wraplength=180).pack(fill="x")
+                tk.Label(inner, text="%s · %dB" % (mem_mod.fmt_mtime(c["mtime"]),
+                                                   c["size"]),
+                         bg=bg, fg=C["dim"], font=F(8), anchor="w").pack(fill="x")
+                if c.get("head"):
+                    tk.Label(inner, text=c["head"][:32], bg=bg, fg=C["dim"], font=F(8),
+                             anchor="w", wraplength=180).pack(fill="x", pady=(2, 0))
+            g.configure(width=d["dim"][0], height=d["dim"][1])
+            g.pack_propagate(False)
+            self._set_dim(src, d)             # 原卡淡掉
+        else:
+            g = tk.Label(self.parent, text=" %s " % d["title"][:16],
+                         bg=C["accent"], fg="#ffffff", font=F(9))
+        d["ghost"] = g
+
+    def _set_dim(self, widget, d):
+        stack = [widget]
+        while stack:
+            x = stack.pop()
+            try:
+                fg = x.cget("foreground") if "foreground" in x.keys() else None
+                d["saved"].append((x, x.cget("background"), fg))
+                x.configure(background=C["panel2"])
+                if fg is not None:
+                    x.configure(foreground="#c8ccd4")
+            except tk.TclError:
+                pass
+            stack.extend(x.winfo_children())
+
+    def _undim(self, d):
+        for x, bg, fg in d["saved"]:
+            try:
+                x.configure(background=bg)
+                if fg is not None:
+                    x.configure(foreground=fg)
+            except tk.TclError:
+                pass
 
     def _release(self, ev):
         d = self._drag
@@ -1381,17 +1441,19 @@ class MemoryLibPanel:
         self.parent.unbind_all("<ButtonRelease-1>")
         if d is None:
             return
+        self._undim(d)
         if d["ghost"] is not None:
             d["ghost"].destroy()
-            w = self.parent.winfo_containing(ev.x_root, ev.y_root)
-            target = None
-            while w is not None:              # 从落点向上找是哪一区的容器
-                for key, sf in self.zones.items():
-                    if w is sf:
+            target = None                     # 坐标框命中(不用 winfo_containing:
+            for key, sf in self.zones.items():  # 克隆卡正垫在指针底下会挡路)
+                try:
+                    zx, zy = sf.winfo_rootx(), sf.winfo_rooty()
+                    if (zx <= ev.x_root <= zx + sf.winfo_width()
+                            and zy <= ev.y_root <= zy + sf.winfo_height()):
                         target = key
-                if target:
-                    break
-                w = w.master
+                        break
+                except tk.TclError:
+                    pass
             if target and target != d["zone"]:
                 mem_mod.move_zone(d["title"], d["zone"], target)
                 self.refresh()

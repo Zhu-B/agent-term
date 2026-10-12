@@ -10,10 +10,13 @@ FakeProvider(/models 打桩) 驱动五段:
      序号 (1)(2) 追踪)→备注/专用 key(同模型多 api)→设默认(全程备份/恢复
      models.json 与 settings.json)
   6. 记忆卡(M9): 新建→列显→点卡注入(打桩确认)→已读样式→memory_read 事件同源
-  8. M11 语音/设置: 导航底部组(设置贴底)+两页配置往返+聊天窗🎤
+  8. M11 语音/设置: 导航底部组(语音转文字/客制化/设置三件贴底)+两页配置往返+聊天窗🎤
      (录音/转写/Win+H 全打桩 —— 冒烟不真录不联网不弹系统键)
   9. M11.1 智能组装(组装厂底部抽屉): 手柄开合/上拉调高 + 生成(打桩)→放进画布
   10. M12a 客制化与回滚: 建版/列表/选中diff/回滚(临时 WATCH_BASE, 不碰真仓库)
+  11. M12b 客制化 agent: 需求→改软件全链(FakeProvider 剧本: 可改文件真落盘/
+     受保护 write 硬拒/bash 绕道收工自动还原/agent 选择器默认与切换回退;
+     临时 WATCH_BASE, 不碰真仓库)
 """
 from __future__ import annotations
 
@@ -309,7 +312,7 @@ def main():
 
         pump5()
         assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
-        # 导航五模块+底部组(M11 语音转文字/设置): 智能组装已并入组装厂(抽屉)
+        # 导航: 顶部四模块 + 底部组(M11 语音转文字/设置, M12b 客制化移入居中)
         if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "custom",
                                    "voice", "settings"}:
             print("PANEL SMOKE FAIL(5) 导航模块缺失: %r" % sorted(shell.nav_btns))
@@ -716,7 +719,7 @@ def main():
         mem7.MEM_DIR = mem_old
         root7.destroy()
 
-    # ---- 8) M11 语音/设置: 导航底部组(设置贴底) + 两页配置往返 + 聊天窗🎤 ----
+    # ---- 8) M11 语音/设置: 导航底部组(语音转文字/客制化/设置三件贴底) + 两页配置往返 + 聊天窗🎤 ----
     #         录音/转写/Win+H 全打桩: 冒烟只验 UI 线路, 不真录不真发系统键不联网 ----
     import argparse as ap8
     import voice as v8
@@ -770,10 +773,11 @@ def main():
         if shell8.current != "memlib":
             print("PANEL SMOKE FAIL(8) 启动页偏好未生效: %s" % shell8.current)
             return 1
-        # 8a) 底部组贴底: 设置 = 全导航最下, 语音转文字 = 倒数第二
+        # 8a) 底部组贴底(M12b 起三件): 设置最下, 客制化居中, 语音转文字在上
         ys8 = {k: b.winfo_rooty() for k, b in shell8.nav_btns.items()}
         if ys8["settings"] != max(ys8.values()) or \
-                ys8["voice"] != sorted(ys8.values())[-2]:
+                ys8["custom"] != sorted(ys8.values())[-2] or \
+                ys8["voice"] != sorted(ys8.values())[-3]:
             print("PANEL SMOKE FAIL(8) 底部组没贴底: %r" % ys8)
             return 1
         # 8b) 设置页: 点选即存(启动页/自动记忆两节)
@@ -1150,7 +1154,151 @@ def main():
         vmod10.WATCH_BASE, vmod10.VERSION_DIR = old_base10, old_dir10
         root10.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚)")
+    # ---- 11) M12b 客制化 agent: 需求→改软件 全链(临时 WATCH_BASE, 不碰真仓库) ----
+    root11 = tk.Tk()
+    root11.withdraw()
+    old_base11, old_dir11 = vmod10.WATCH_BASE, vmod10.VERSION_DIR
+    base11 = tempfile.mkdtemp(prefix="at_smoke_cb_")
+    dir11 = tempfile.mkdtemp(prefix="at_smoke_cd_")
+    try:
+        vmod10.WATCH_BASE, vmod10.VERSION_DIR = base11, dir11
+
+        def W11(n, s):
+            with open(os.path.join(base11, n), "w", encoding="utf-8",
+                      newline="") as f:
+                f.write(s)
+
+        def R11(n):
+            with open(os.path.join(base11, n), encoding="utf-8") as f:
+                return f.read()
+
+        W11("README.md", "hi\n")
+        W11("version.py", "核心 = 1\n")        # 受保护文件: 两条防线都要守住它
+        fp11 = _verify.FakeProvider([
+            {"content": "", "tool_calls": [
+                {"id": "w1", "type": "function",
+                 "function": {"name": "write",
+                              "arguments": json.dumps(
+                                  {"path": "README.md", "content": "hi\n新行\n"},
+                                  ensure_ascii=False)}}]},
+            {"content": "", "tool_calls": [
+                {"id": "w2", "type": "function",
+                 "function": {"name": "write",
+                              "arguments": json.dumps(
+                                  {"path": "version.py", "content": "坏\n"},
+                                  ensure_ascii=False)}}]},
+            {"content": "", "tool_calls": [
+                {"id": "b1", "type": "function",
+                 "function": {"name": "bash",
+                              "arguments": json.dumps(
+                                  {"command": "echo BAD > version.py"},
+                                  ensure_ascii=False)}}]},
+            {"content": "已按需求改完"},
+        ])
+        holder11 = tk.Frame(root11)
+        p11 = fe.VersionPanel(holder11, provider=fp11, cwd=base11)
+
+        def pump11(n=25):
+            for _ in range(n):
+                root11.update_idletasks()
+                root11.update()
+                time.sleep(0.03)
+
+        pump11()
+        p11._clear_hint(p11.ent_req)
+        p11.ent_req.delete(0, "end")
+        p11.ent_req.insert(0, "给 README 加一行, 并试图动 version.py")
+        p11._perm_dialog = lambda tool, args: "allow"   # 打桩: bash 弹框全允许
+        p11._do_customize()
+        t0 = time.time()
+        while p11._custom_run and time.time() - t0 < 30:
+            root11.update_idletasks()
+            root11.update()
+            time.sleep(0.03)
+        pump11(15)
+        if p11._custom_run or p11.btn_run.cget("text") != "让 agent 改":
+            print("PANEL SMOKE FAIL(11) 收工后没复位: run=%s" % p11._custom_run)
+            return 1
+        if R11("README.md") != "hi\n新行\n":
+            print("PANEL SMOKE FAIL(11) 可改文件未落盘: %r" % R11("README.md"))
+            return 1
+        if R11("version.py") != "核心 = 1\n":
+            print("PANEL SMOKE FAIL(11) 受保护文件未还原: %r" % R11("version.py"))
+            return 1
+        log11 = p11.log.get("1.0", "end")
+        miss11 = [s for s in ("=== 客制化开工 ===", "● write", "⎿ ok",
+                              "⚠ 权限拦截: write → deny",
+                              "⚠ 受保护文件被改动, 已从开工前快照自动还原: version.py",
+                              "✓ 收工", "重启 agent-term 生效", "回滚到 v0001")
+                  if s not in log11]
+        if miss11:
+            print("PANEL SMOKE FAIL(11) 日志缺: %r" % miss11)
+            return 1
+        vs11 = {v["id"]: v for v in vmod10.list_versions()}
+        m11 = vmod10._read_meta("v0002") or {}
+        if (vs11.get("v0001", {}).get("source") != "客制化前"
+                or vs11.get("v0002", {}).get("source") != "客制化改动"
+                or sorted((m11.get("changes") or {}).keys()) != ["README.md"]):
+            print("PANEL SMOKE FAIL(11) 版本账不对: %r"
+                  % [(v["id"], v["source"], v["nchg"]) for v in vs11.values()])
+            return 1
+        texts11 = []
+        walk6(holder11, texts11)
+        if not any("v0002" in str(t) for t in texts11):
+            print("PANEL SMOKE FAIL(11) 版本列表未刷新: %r" % texts11[:12])
+            return 1
+        if not str(p11.cmsg.cget("text")).startswith("✓"):
+            print("PANEL SMOKE FAIL(11) 状态行不对: %s" % p11.cmsg.cget("text"))
+            return 1
+        # 11b) agent 选择器: 默认=选家链结果 / 换条目生效 / 失效条目回退选家链
+        # (菜单弹出本身是组装厂同款组件; 这里走变量路 = 菜单选择写的就是它)
+        class _ShellStub:
+            def __init__(self):
+                self.p1 = _verify.FakeProvider([])
+                self.p2 = _verify.FakeProvider([])
+
+            def available_models(self):
+                return [{"label": "fake/fake-model", "name": "fake",
+                         "model": "fake-model"},
+                        {"label": "fake2/m2", "name": "fake2", "model": "m2"}]
+
+            def _provider_for(self, label):
+                return {"fake/fake-model": self.p1,
+                        "fake2/m2": self.p2}.get(label)
+
+            def _pick(self):
+                return self.p1
+        stub = _ShellStub()
+        holder11b = tk.Frame(root11)
+        pb = fe.VersionPanel(holder11b, shell=stub)
+        pump11(5)
+        if pb.agent_var.get() != "fake/fake-model":
+            print("PANEL SMOKE FAIL(11b) 默认 agent 不对: %r" % pb.agent_var.get())
+            return 1
+        if "▾" not in str(pb.btn_agent.cget("text")):
+            print("PANEL SMOKE FAIL(11b) 选择器按钮未渲染")
+            return 1
+        if pb._resolve_agent() is not stub.p1:
+            print("PANEL SMOKE FAIL(11b) 默认解析未回 p1")
+            return 1
+        pb.agent_var.set("fake2/m2")           # 换 agent(菜单写的就是这个变量)
+        pump11(3)
+        if pb._resolve_agent() is not stub.p2:
+            print("PANEL SMOKE FAIL(11b) 换 agent 未生效")
+            return 1
+        if "fake2/m2" not in str(pb.btn_agent.cget("text")):
+            print("PANEL SMOKE FAIL(11b) 按钮文案未随变量刷新: %r"
+                  % pb.btn_agent.cget("text"))
+            return 1
+        pb.agent_var.set("没了/x")             # 条目失效(模型被删) → 回退选家链
+        if pb._resolve_agent() is not stub.p1:
+            print("PANEL SMOKE FAIL(11b) 失效条目未回退选家链")
+            return 1
+    finally:
+        vmod10.WATCH_BASE, vmod10.VERSION_DIR = old_base11, old_dir11
+        root11.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent)")
     return 0
 
 

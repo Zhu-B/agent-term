@@ -5,6 +5,8 @@
 被跟踪对象 = agent-term 仓库根的源码文件(全量二进制备份, ~780KB/版, 不做增量:
 简单=可靠). 记录对标 GitHub: 每版逐文件 +新增行/−删除行 + 完整 diff, 落在
 manifest.md(人读, 事无巨细).
+命令行逃生口(M12b): python version.py list · python version.py rollback vNNNN
+—— 界面被客制化改崩也能在终端查版本、回滚(兜底防线).
 
 安全底线(结构性保证, 不是规则约定):
   - 回滚**只覆盖、永不删除** —— 快照里没有的新文件原样保留(关键系统不能被删);
@@ -18,11 +20,13 @@ WATCH_BASE 是模块变量(默认=仓库根), 测试指到临时目录 —— �
 """
 from __future__ import annotations
 
+import argparse
 import difflib
 import hashlib
 import json
 import os
 import shutil
+import sys
 import time
 
 WATCH_BASE = os.path.dirname(os.path.abspath(__file__))   # 测试缝: 指向临时目录
@@ -31,6 +35,50 @@ VERSION_DIR = os.environ.get("AT_VERSIONS_DIR") or os.path.join(
 # 跟踪范围: 仓库根一层(非递归). providers.json/mcp.json(本地配置)、run/tmp/
 # wechat-eye(子模块) 天然不在内.
 _EXTRA = ("README.md", "start.bat", "providers.example.json", "mcp.example.json")
+
+# ------ 客制化防护(M12b): agent 改软件的"绝不能碰"清单 ------
+# 铁律来源=用户拍板"一定不能改动回滚功能和其他核心的功能". 行为层(提示词点名)+
+# 结构层(check_protected 收工自动还原)双保险; 新建文件不受限(会照常入版).
+PROTECTED = frozenset([
+    "version.py",    # 回滚本体 —— 它没了保险就没了
+    # 核心机械(agent loop/权限/工具/总线/会话/记忆/MCP/入口/批跑/底层件)
+    "agent.py", "driver.py", "provider.py", "tools.py", "instr.py", "perms.py",
+    "session.py", "memory.py", "mcpclient.py", "at.py", "tui.py", "usage.py",
+    "knobs.py", "runlab.py", "dropfiles.py", "extract_pdf.py",
+])
+# 可改白名单 = 其余被跟踪文件(frontend/factory/voice/prompts/测试/README/start.bat)
+
+
+def is_protected(path: str) -> bool:
+    """该路径是否受保护. 按 basename 归一判定(正反斜杠/绝对相对/大小写一律)
+    —— agent 用什么姿势写都拦得住; 子目录里的同名文件不误伤(取 basename 后
+    仍要求路径不在子目录? v1 从宽: 只看文件名, 保护从严不误放)."""
+    if not path:
+        return False
+    name = os.path.basename(str(path).replace("\\", "/")).lower()
+    return name in PROTECTED
+
+
+def check_protected(pre_vid: str):
+    """收工完整性校验: 受保护文件当前 sha1 与 pre_vid 版比对, 有偏差(改了/删了)
+    的从该版快照**自动还原**(防 bash/git 绕道偷改). 返回被还原的文件名列表."""
+    meta = _read_meta(pre_vid) if pre_vid else None
+    if meta is None:
+        return []
+    vdir = os.path.join(VERSION_DIR, pre_vid)
+    fixed = []
+    for name in meta.get("files") or {}:
+        if not is_protected(name):
+            continue
+        cur = os.path.join(WATCH_BASE, name)
+        try:
+            if os.path.exists(cur) and _sha(cur) == meta["files"][name]:
+                continue
+            shutil.copyfile(os.path.join(vdir, name), cur)
+            fixed.append(name)
+        except OSError:
+            continue
+    return fixed
 
 
 def watched_files() -> list:
@@ -273,3 +321,63 @@ def _append_manifest(meta: dict, vdir: str, parent_dir: str) -> None:
             lines.append("```\n")
     with open(path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
+
+
+def main(argv=None):
+    """命令行逃生口(M12b): 界面被客制化改崩了, 终端也救得回来.
+
+        python version.py list                 # 版本清单(新→旧)
+        python version.py rollback v0002       # 回滚(自动存回滚前快照)"""
+    # 管道/重定向下 stdout 是 GBK 严格码(本命令不 import at, 没有它的 utf-8 待遇)
+    # —— 显式改 utf-8: 逃生口在任何终端/重定向下都必须能跑(− 这类字符 GBK 编不出).
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(
+        prog="version.py",
+        description="agent-term 版本快照/一键回滚(终端逃生口)")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("list", help="列出版本: id/时间/来源/备注/变更量")
+    rb = sub.add_parser("rollback", help="回滚到指定版本(自动存回滚前快照)")
+    rb.add_argument("vid", help="目标版本 id, 如 v0002")
+    args = ap.parse_args(argv)
+    if args.cmd == "list":
+        versions = list_versions()
+        if not versions:
+            print("还没有任何版本(界面里建立, 或在「客制化」跑过一次)")
+            return 0
+        for v in versions:
+            ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(v["ts"]))
+            chg = ("初始快照 %d 文件" % v["nfiles"] if not v["parent"] else
+                   "无变化(标记版)" if not v["nchg"] else
+                   "改 %d 文件 (+%d −%d)" % (v["nchg"], v["add"], v["del"]))
+            print("%s · %s · %s%s · %s"
+                  % (v["id"], ts, v["source"] or "?",
+                     (" · " + v["note"]) if v["note"] else "", chg))
+        print("\n回滚: python version.py rollback vNNNN")
+        return 0
+    if args.cmd == "rollback":
+        rep = rollback_to(args.vid)
+        if rep.get("error"):
+            print("回滚失败: %s(用 list 看有哪些版本)" % rep["error"])
+            return 1
+        names = ", ".join(rep["restored"][:10])
+        print("已回滚到 %s: 还原 %d 个文件%s"
+              % (args.vid, len(rep["restored"]),
+                 ("(%s%s)" % (names, " …" if len(rep["restored"]) > 10 else ""))
+                 if names else ""))
+        if rep.get("untouched"):
+            print("未动(该版之后新增的 %d 个文件): %s%s"
+                  % (len(rep["untouched"]), ", ".join(rep["untouched"][:12]),
+                     " …" if len(rep["untouched"]) > 12 else ""))
+        if rep.get("pre_id"):
+            print("回滚前快照已存: %s(滚错了用它再滚回来)" % rep["pre_id"])
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

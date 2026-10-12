@@ -1002,6 +1002,103 @@ def version_selfcheck() -> list:
     return checks
 
 
+# ------ Custom self-check (M12b 客制化防护) ------
+def custom_selfcheck() -> list:
+    """客制化三层防线的结构性部分: 受保护判定(路径形态全归一) / 收工校验还原
+    (改坏·删掉的受保护文件从开工前快照原样还原, 可改文件不误伤) /
+    sysprompt_extra 透传到 loop(且默认零影响) / CLI 逃生口(list 打印/rollback 还原)."""
+    import contextlib
+    import io
+    import version as vm
+    checks = []
+
+    cases = [("version.py", True), ("VERSION.PY", True), ("C:\\x\\version.py", True),
+             ("/a/b/driver.py", True), ("sub\\tools.py", True), ("a/b/version.py", True),
+             ("frontend.py", False), ("voice.py", False), ("readme.md", False),
+             ("version2.py", False), ("", False)]
+    checks.append(("custom:is_protected 形态归一判定",
+                   all(vm.is_protected(p) == want for p, want in cases),
+                   str([(p, vm.is_protected(p)) for p, _ in cases])))
+
+    old_base, old_dir = vm.WATCH_BASE, vm.VERSION_DIR
+    base = tempfile.mkdtemp(prefix="at_v_cb_")
+    vdir = tempfile.mkdtemp(prefix="at_v_cd_")
+
+    def W(n, s):
+        with open(os.path.join(base, n), "w", encoding="utf-8", newline="") as f:
+            f.write(s)
+
+    def R(n):
+        with open(os.path.join(base, n), encoding="utf-8") as f:
+            return f.read()
+
+    try:
+        vm.WATCH_BASE, vm.VERSION_DIR = base, vdir
+        W("version.py", "核心 = 1\n")
+        W("agent.py", "loop = 1\n")
+        W("frontend.py", "ui = 1\n")
+        vid, _ = vm.create_version("客制化前", "防护自检")
+        W("version.py", "坏\n")                        # 改坏受保护
+        os.remove(os.path.join(base, "agent.py"))      # 删掉受保护(bash 绕道形态)
+        W("frontend.py", "ui = 2\n")                   # 可改文件: 不许被还原
+        fixed = vm.check_protected(vid)
+        checks.append(("custom:check_protected 改坏·删除都还原且可改文件不误伤",
+                       sorted(fixed) == ["agent.py", "version.py"]
+                       and R("version.py") == "核心 = 1\n"
+                       and R("agent.py") == "loop = 1\n"
+                       and R("frontend.py") == "ui = 2\n", str(fixed)))
+
+        # sysprompt_extra: 真 AgentApp 透传到 loop 最末; 默认 None 零影响.
+        # sessions/trace 落盘目录也指到临时区, 回归网不脏真家目录.
+        from driver import AgentApp
+        old_sdir, old_tdir = session_mod.SESSIONS_DIR, instr.TRACE_DIR
+        session_mod.SESSIONS_DIR = tempfile.mkdtemp(prefix="at_v_cs_")
+        instr.TRACE_DIR = tempfile.mkdtemp(prefix="at_v_ct_")
+        try:
+            app = AgentApp(FakeProvider([{"content": "ok"}]), cwd=base, quiet=True,
+                           sysprompt_extra="【客制化模式】自检约束块")
+            sp = app.loop.messages[0]
+            checks.append(("custom:sysprompt_extra 追加在提示词最末",
+                           sp.get("role") == "system"
+                           and sp["content"].rstrip().endswith("自检约束块"),
+                           repr(sp["content"][-40:])))
+            app0 = AgentApp(FakeProvider([{"content": "ok"}]), cwd=base, quiet=True)
+            checks.append(("custom:默认零影响",
+                           "自检约束块" not in app0.loop.messages[0]["content"], ""))
+            app.shutdown()
+            app0.shutdown()
+        finally:
+            session_mod.SESSIONS_DIR, instr.TRACE_DIR = old_sdir, old_tdir
+
+        # CLI 逃生口: list 打印现况
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = vm.main(["list"])
+        out = buf.getvalue()
+        checks.append(("custom:CLI list 打印版本清单",
+                       rc == 0 and vid in out and "初始快照 3 文件" in out,
+                       out[:90]))
+        # rollback: 覆盖新改动 + 报回滚前快照; 不存在的版本=失败退出码
+        W("frontend.py", "ui = 3\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = vm.main(["rollback", vid])
+        out = buf.getvalue()
+        checks.append(("custom:CLI rollback 还原+自动存回滚前快照",
+                       rc == 0 and R("frontend.py") == "ui = 1\n"
+                       and "回滚前快照" in out, out[:120]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = vm.main(["rollback", "v9999"])
+        checks.append(("custom:CLI rollback 坏版本号报错退出",
+                       rc == 1 and "回滚失败" in buf.getvalue(), ""))
+    finally:
+        vm.WATCH_BASE, vm.VERSION_DIR = old_base, old_dir
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(vdir, ignore_errors=True)
+    return checks
+
+
 # ------ Runlab self-check (M7) ------
 def runlab_selfcheck() -> list:
     """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
@@ -1209,6 +1306,12 @@ def main(argv):
 
     print("== 客制化与回滚自检 (M12a) ==")
     for name, ok, detail in version_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 客制化防护自检 (M12b) ==")
+    for name, ok, detail in custom_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

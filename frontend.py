@@ -2127,19 +2127,55 @@ class VoicePanel:
         self._count()
 
 
+# 客制化 agent 的专属约束块(M12b): AgentApp(sysprompt_extra=...) 追加在系统提示词
+# 最末(近因最强) = 行为层防线; 结构层 = write/edit 硬拒 + 收工 check_protected
+# 自动还原(不靠模型听话); 兜底层 = 版本闭环 + python version.py 命令行逃生口.
+CUSTOM_SP = (
+    "【客制化模式】用户让你修改 agent-term 这个软件自身的代码 —— 这是本仓库的"
+    "正当用途, 但有一条铁律:\n"
+    "1. 受保护的核心文件绝不能碰: %s. 对它们用任何方法(write/edit/bash/git)都不行; "
+    "试图改动会被权限门拒绝, 就算绕道改了, 收工时的完整性校验也会自动还原你的改动.\n"
+    "2. 只在用户要求的范围内做最小改动: 不顺手重构、不批量格式化、不动无关文件.\n"
+    "3. 可改范围 = 界面/行为/文档/测试层(frontend.py、factory.py、voice.py、"
+    "prompts.py、panel_smoke.py、_verify.py、README.md、start.bat 等); 允许新建文件"
+    "(会自动入版可回滚).\n"
+    "4. 遵循仓库既有风格: 颜色用 C 字典、按钮用 mk_btn、纯 tkinter 零依赖、"
+    "中文注释、与相邻代码写法一致.\n"
+    "5. 不要动 run/ 与 tmp/ 目录、~/.agent-term/ 本地配置、providers.json、"
+    "mcp.json.\n"
+    "6. 改完自验: 用 bash 跑 python -m py_compile <改过的.py 文件> 确认语法; "
+    "能顺带跑测试就跑.\n"
+    "7. 收工用中文向用户交代: 改了哪些文件、为什么这么改、重启 agent-term 后生效、"
+    "不满意可以去「客制化与回滚」页一键回滚."
+    % " ".join(sorted(version_mod.PROTECTED))
+)
+
+
 class VersionPanel:
     """客制化与回滚(M12a): 版本快照 / 事无巨细日志 / 一键回滚.
 
     未来「客制化」(agent 改软件)的保险 —— 先建保险再上刀枪. 对标 GitHub:
     每版能看到新增/删除了哪些(绿加红减的 diff 面板). 安全底线: 回滚只覆盖
     永不删除(结构性保证), 回滚前自动存快照(回滚本身可再回滚), 两键确认
-    默认取消. 全本地文件操作, 量小同步即可."""
+    默认取消. 全本地文件操作, 量小同步即可.
 
-    def __init__(self, parent):
+    M12b: 顶部「客制化」区 —— 用户口述需求, agent 动手改软件自身. 三层防线:
+    提示词约束块(行为) / 受保护文件硬拒+收工 sha1 校验自动还原(结构) /
+    版本闭环 + python version.py 命令行逃生口(兜底)."""
+
+    def __init__(self, parent, shell=None, provider=None, cwd=None):
         self.parent = parent
+        self.shell = shell            # AppShell(选家链); 测试给 None
+        self._provider = provider     # 测试注入 FakeProvider; None=走 shell._pick()
+        self.cwd = cwd or BASE        # 客制化 agent 工作目录=仓库根(测试指临时目录)
         self._sel = None          # 选中的版本 id
+        self.q = queue.Queue()        # 客制化 worker(线程) → UI: 只入队(线程铁律)
+        self._app = None              # 正在跑的客制化 AgentApp(中断按钮用)
+        self._custom_run = False
+        self._log_shown = False       # 日志区有任务才现身
         self._build()
         self.refresh()
+        parent.after(120, self._drain)
 
     # ---- 布局 ----
     def _build(self):
@@ -2153,6 +2189,73 @@ class VersionPanel:
                       "随时一键回滚. 这是未来「客制化」(让 agent 改软件)的保险 —— "
                       "回滚只覆盖、永不删除, 回滚前自动存快照, 滚错了也能再滚回来."
                  ).pack(anchor="w", pady=(4, 8))
+        # ---- 客制化(M12b): 口述需求 → agent 动手改软件自身(三层防线见 CUSTOM_SP) ----
+        cus = tk.Frame(self.parent, bg=C["asstbg"])
+        cus.pack(fill="x", padx=30, pady=(4, 6))
+        cr1 = tk.Frame(cus, bg=C["asstbg"])
+        cr1.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(cr1, text="客制化", bg=C["asstbg"], fg=C["text"],
+                 font=F(10, "bold")).pack(side="left")
+        tk.Label(cr1, text="口述想让 agent 改什么, 它动手改本软件; 改坏了随时一键回滚",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9)).pack(side="left", padx=(8, 0))
+        cr2 = tk.Frame(cus, bg=C["asstbg"])
+        cr2.pack(fill="x", padx=14, pady=(4, 2))
+        # 动手 agent 选择器(自绘下拉, 同组装厂「生成模型」): 默认=选家链结果, 可换
+        self.btn_agent = mk_btn(cr2, "agent…  ▾", self._pick_agent)
+        self.btn_agent.configure(font=F(9), padx=10, pady=5)
+        self.btn_agent.pack(side="left", fill="y", padx=(0, 8))
+        self.ent_req = tk.Entry(cr2, bg=C["input"], fg=C["text"],
+                                insertbackground=C["text"], relief="flat",
+                                font=F(10), highlightthickness=1,
+                                highlightbackground=C["border"],
+                                highlightcolor=C["accent"])
+        self.ent_req.pack(side="left", fill="x", expand=True, ipady=5, ipadx=6)
+        self._hint(self.ent_req, "想让 agent 改什么? 如: 会话窗发送按钮改成圆角")
+        self.ent_req.bind("<Return>", lambda e: self._do_customize())
+        self.btn_run = mk_btn(cr2, "让 agent 改", self._do_customize, "accent")
+        self.btn_run.pack(side="left", fill="y", padx=(8, 0))
+        self._menu = None
+        self.agent_var = tk.StringVar(value="")
+        models = self.shell.available_models() if self.shell is not None else []
+        if models:
+            pick = self.shell._pick()
+            default = next((m["label"] for m in models
+                            if pick is not None and m.get("name") == pick.name
+                            and m.get("model") == pick.model), models[0]["label"])
+        elif self._provider is not None:      # 测试注入: 选择器锁在注入的 provider 上
+            default = "%s/%s" % (self._provider.name, self._provider.model)
+        else:
+            default = ""
+        self.agent_var.set(default)
+        self.agent_var.trace_add("write", lambda *a: self.btn_agent.configure(
+            text=self._agent_btn_text()))
+        self.btn_agent.configure(text=self._agent_btn_text())
+        if not models:
+            self.btn_agent.configure(state="disabled")
+        self.cmsg = tk.Label(cus, text="", bg=C["asstbg"], fg=C["dim"], font=F(9),
+                             justify="left", wraplength=760, anchor="w")
+        self.cmsg.pack(fill="x", padx=14, pady=(2, 2))
+        prot = sorted(version_mod.PROTECTED)
+        tk.Label(cus, bg=C["asstbg"], fg=C["dim"], font=F(8), justify="left",
+                 wraplength=760, anchor="w",
+                 text="agent 不能碰的核心文件(想改也会被拒; 绕道改了收工自动还原): "
+                      "%s 等 %d 个 · 界面被改崩了还有终端逃生口: "
+                      "python version.py list / python version.py rollback vNNNN"
+                      % (" ".join(prot[:5]), len(prot))
+                 ).pack(fill="x", padx=14, pady=(0, 10))
+        # 日志区: 有任务才 pack(高 ~20 行), 五色 tag 同聊天窗口径
+        self.log = tk.Text(cus, bg="#fbfcfd", fg=C["text"], wrap="word",
+                           relief="flat", font=(MONO, 9), padx=10, pady=8,
+                           height=20, state="disabled", highlightthickness=1,
+                           highlightbackground=C["border"], cursor="arrow")
+        for name, cfg in {
+                "assistant": {"foreground": C["text"]},
+                "sys": {"foreground": C["dim"]},
+                "tool": {"foreground": C["tool"]},
+                "res": {"foreground": C["dim"]},
+                "err": {"foreground": C["red"]},
+                "ok": {"foreground": C["green"]}}.items():
+            self.log.tag_configure(name, **cfg)
         bar = tk.Frame(self.parent, bg=C["bg"])
         bar.pack(fill="x", padx=30, pady=(4, 6))
         mk_btn(bar, "📸 建立当前版本", self._create_dialog, "accent").pack(side="left")
@@ -2414,6 +2517,340 @@ class VersionPanel:
         box.wait_window()
         return result["v"]
 
+    # ---- 客制化(M12b): 口述需求 → agent 动手改软件自身 ----
+    def _hint(self, ent, hint):
+        ent.insert(0, hint)
+        ent._hint = hint
+        ent.configure(fg=C["dim"])
+        ent.bind("<FocusIn>", lambda e: self._clear_hint(e.widget))
+
+    def _clear_hint(self, ent):
+        if getattr(ent, "_hint", "") and ent.get() == ent._hint:
+            ent.delete(0, "end")
+            ent.configure(fg=C["text"])
+
+    def _val(self, ent):
+        v = ent.get().strip()
+        return "" if v == getattr(ent, "_hint", "") else v
+
+    def _agent_btn_text(self):
+        """选择器按钮文案: 标签过长截断(带备注的长条目别把输入框挤没)."""
+        lab = self.agent_var.get() or "agent…"
+        if len(lab) > 24:
+            lab = lab[:23] + "…"
+        return lab + "  ▾"
+
+    def _pick_agent(self):
+        """弹出 agent 选择菜单(白底/蓝高亮/扁平, 同组装厂生成模型下拉)."""
+        models = self.shell.available_models() if self.shell is not None else []
+        if not models:
+            return
+        if self._menu is not None:                 # 上一只菜单收掉(防累积)
+            try:
+                self._menu.destroy()
+            except tk.TclError:
+                pass
+        menu = tk.Menu(self.btn_agent, tearoff=0, bg="#ffffff", fg=C["text"],
+                       activebackground=C["accent"],
+                       activeforeground="#ffffff", font=F(10), bd=0,
+                       relief="flat", activeborderwidth=0)
+        for m in models:
+            menu.add_radiobutton(label=m["label"], variable=self.agent_var)
+        self._menu = menu
+        try:
+            menu.tk_popup(self.btn_agent.winfo_rootx(),
+                          self.btn_agent.winfo_rooty()
+                          + self.btn_agent.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def _resolve_agent(self):
+        """选中的 agent → 可发请求 Provider. 测试注入优先; 选了但条目已失效
+        (模型被删/没 key) → 回退选家链, 不卡死任务."""
+        if self._provider is not None:
+            return self._provider
+        if self.shell is None:
+            return None
+        label = self.agent_var.get()
+        if label:
+            pc = self.shell._provider_for(label)
+            if pc is not None:
+                return pc
+        return self.shell._pick()
+
+    def _do_customize(self):
+        """「让 agent 改」/「中断」共用一个按钮: 跑任务时再点 = 请求中断."""
+        if self._custom_run:
+            app = self._app
+            if app is not None:
+                app.interrupt()
+                self.cmsg.configure(fg=C["yellow"],
+                                    text="● 已请求中断 —— 当前调用返回后收工")
+            return
+        req = self._val(self.ent_req)
+        if not req:
+            self.cmsg.configure(fg=C["yellow"], text="先写清楚想让 agent 改什么")
+            return
+        pc = self._resolve_agent()
+        if pc is None:
+            self.cmsg.configure(fg=C["yellow"],
+                                text="没有可用模型 —— 去「模型」页导入 key")
+            return
+        # 保险先行: 给现场拍「客制化前」快照; 内容与最近版本一致 → 该版即基准
+        pre, _why = version_mod.create_version("客制化前", req[:40])
+        if pre is None:
+            versions = version_mod.list_versions()
+            pre = versions[0]["id"] if versions else ""
+        self._custom_run = True
+        self._req = req
+        self._set_run_btn(True)
+        self.cmsg.configure(fg=C["accent"],
+                            text="● agent 工作中…(改代码要点时间, 全程日志见下)")
+        self._log("=== 客制化开工 ===\n需求: %s\nagent: %s\n前快照: %s\n\n"
+                  % (req, "%s/%s" % (getattr(pc, "name", "?"),
+                                     getattr(pc, "model", "?")),
+                     pre or "(无既有版本)"), "sys")
+        self.refresh()                          # 前快照马上进列表(现场可视化)
+        threading.Thread(target=self._run_customize, args=(req, pc, pre),
+                         daemon=True).start()
+
+    def _set_run_btn(self, busy):
+        """按钮两态: 空闲=accent「让 agent 改」; 忙=danger「中断」(hover 跟手换)."""
+        b = self.btn_run
+        for tag in ("<Enter>", "<Leave>"):
+            b.unbind(tag)
+        if busy:
+            b.configure(text="中断", bg="#fdecec", fg=C["red"],
+                        activebackground="#f8d7d7", activeforeground=C["red"])
+            b.bind("<Enter>", lambda e: b.configure(bg="#f8d7d7"))
+            b.bind("<Leave>", lambda e: b.configure(bg="#fdecec"))
+        else:
+            b.configure(text="让 agent 改", bg=C["accent"], fg="#ffffff",
+                        activebackground=C["accent2"], activeforeground="#ffffff")
+            b.bind("<Enter>", lambda e: b.configure(bg=C["accent2"]))
+            b.bind("<Leave>", lambda e: b.configure(bg=C["accent"]))
+
+    def _run_customize(self, req, pc, pre):
+        """worker 线程: agent 跑一轮 → 收工三段(校验还原→入档→报告) → 报告入队.
+        全程只入 self.q, 绝不碰控件(线程铁律); 正常/异常/中断同一条收工路."""
+        import perms as perms_mod
+        app = None
+        err, aborted = "", False
+        try:
+            app = AgentApp(pc, cwd=self.cwd, quiet=True,
+                           perms=perms_mod.Perms(ask_fn=self._ask),
+                           sysprompt_extra=CUSTOM_SP, auto_memory=False)
+            app.subscribe(self._custom_sink)
+            self._app = app
+            summary = app.send(req)
+            aborted = bool(getattr(summary, "aborted", False))
+            err = getattr(summary, "error", "") or ""
+        except Exception as ex:
+            err = "%s: %s" % (type(ex).__name__, ex)
+        fixed, vid, why, changed = [], None, "", []
+        try:
+            fixed = version_mod.check_protected(pre)   # 结构层: 绕道改的自动还原
+            vid, why = version_mod.create_version("客制化改动", req[:40])
+            if vid is not None:
+                meta = version_mod._read_meta(vid) or {}
+                changed = sorted((meta.get("changes") or {}).keys())
+        except Exception as ex:
+            err = err or ("收工建版失败: %s" % ex)
+        if app is not None:
+            try:
+                app.shutdown()
+            except Exception:
+                pass
+        self._app = None
+        self.q.put({"type": "_custom_done", "pre": pre, "vid": vid, "why": why,
+                    "fixed": fixed, "changed": changed, "err": err,
+                    "aborted": aborted})
+
+    def _custom_sink(self, ev):
+        """事件总线 sink(worker 线程调): 复用 project() 白名单投影 → 入队."""
+        p = project(ev)
+        if p is not None:
+            self.q.put(p)
+
+    def _ask(self, tool, args):
+        """权限门(worker 线程调): 受保护文件硬拒(deny 事件回喂模型自纠);
+        可改文件静默放行; bash/其余写类弹框; memory_write 只碰记忆库直接放行."""
+        name = tool.get("name", "?")
+        if name in ("write", "edit"):
+            path = args.get("path") or args.get("file_path") or ""
+            return "deny" if version_mod.is_protected(path) else "allow"
+        if name == "memory_write":
+            return "allow"
+        answer = {"v": "deny"}
+        done = threading.Event()
+        self.q.put({"type": "_perm_ask", "tool": tool, "args": args or {},
+                    "answer": answer, "done": done})
+        while not done.wait(0.2):
+            app = self._app
+            if app is not None and app.loop.abort.stop:
+                return "deny"                   # 中断按钮也能解锁询问等待
+        return answer["v"] or "deny"
+
+    def _perm_dialog(self, tool, args):
+        """三键确认框(UI 线程): 允许 / 本会话总允许 / 拒绝, 默认拒绝关窗=拒绝.
+        不用 grab_set(同权限框的坑)."""
+        box = tk.Toplevel(self.parent)
+        box.title("客制化权限确认")
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        result = {"v": "deny"}
+        try:
+            box.update_idletasks()
+            x = self.parent.winfo_rootx() + (self.parent.winfo_width()
+                                             - box.winfo_width()) // 2
+            y = self.parent.winfo_rooty() + (self.parent.winfo_height()
+                                             - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        name = tool.get("name", "?")
+        risk = tool.get("risk", "write")
+        tk.Label(box, text="agent 请求执行操作(客制化)", bg=C["panel"],
+                 fg=C["text"], font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text="%s  (风险级: %s)" % (name, risk), bg=C["panel"],
+                 fg=C["yellow"], font=("default", 11)).pack(anchor="w", pady=(6, 2))
+        preview = (args.get("command") or args.get("path")
+                   or json.dumps(args, ensure_ascii=False))[:400]
+        tk.Label(box, text=preview, bg=C["asstbg"], fg=C["text"], justify="left",
+                 font=(MONO, 10), wraplength=420, padx=12, pady=10
+                 ).pack(anchor="w", pady=(0, 12))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, "拒绝", lambda: pick("deny"), "danger").pack(side="left", padx=4)
+        mk_btn(row, "本会话总允许", lambda: pick("always")).pack(side="left", padx=4)
+        mk_btn(row, "允许", lambda: pick("allow"), "accent").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick("deny"))
+        box.wait_window()
+        return result["v"]
+
+    def _drain(self):
+        """UI 线程出队(客制化事件 + 控制消息); 页销毁即停表, 不留僵尸定时器."""
+        try:
+            if not self.parent.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        try:
+            while True:
+                ev = self.q.get_nowait()
+                if ev.get("type") == "_perm_ask":   # 控制消息: UI 弹框, 答案回传
+                    try:
+                        ev["answer"]["v"] = self._perm_dialog(ev["tool"], ev["args"])
+                    except Exception:
+                        ev["answer"]["v"] = "deny"
+                    finally:
+                        ev["done"].set()
+                elif ev.get("type") == "_custom_done":
+                    self._custom_report(ev)
+                else:
+                    self._render_custom(ev)
+        except queue.Empty:
+            pass
+        self.parent.after(120, self._drain)
+
+    def _render_custom(self, ev):
+        """客制化日志渲染(五色 tag, 口径对齐聊天窗的简版)."""
+        t = ev.get("type")
+        if t == "llm_request":
+            self._log("◷ %s 请求中…\n" % (ev.get("model") or "?"), "sys")
+        elif t == "llm_response":
+            if ev.get("tools"):
+                self._log("◦ 准备调用工具\n", "sys")
+            elif ev.get("text"):
+                self._log(ev["text"] + "\n", "assistant")
+        elif t == "tool_call":
+            self._log("● %s %s\n" % (ev.get("name"), ev.get("args")), "tool")
+        elif t == "tool_result":
+            secs = (ev.get("ms") or 0) / 1000.0
+            self._log("⎿ %s %.1fs\n" % ("ok" if ev.get("ok") else "err", secs),
+                      "res" if ev.get("ok") else "err")
+            content = (ev.get("content") or "").strip()
+            if content:
+                lines = content.splitlines()
+                shown = "\n".join(lines[:6])
+                if len(lines) > 6:
+                    shown += "\n…(截选前6行)"
+                self._log(shown + "\n", "res" if ev.get("ok") else "err")
+        elif t == "perm_decision":
+            if ev.get("decision") != "allow":
+                self._log("⚠ 权限拦截: %s → %s(已回喂模型)\n"
+                          % (ev.get("name"), ev.get("decision")), "err")
+        elif t == "memory_write":
+            self._log("🗂 存了记忆卡 · %s\n" % ev.get("title"), "sys")
+        elif t == "todo_update":
+            marks = {"pending": "[ ]", "in_progress": "[~]", "done": "[x]"}
+            for it in ev.get("items") or []:
+                self._log("%s %s\n" % (marks.get(it.get("status"), "[?]"),
+                                       it.get("content", "")), "sys")
+        elif t == "turn_end":
+            u = ev.get("usage") or {}
+            self._log("— %s 轮 · in %s / out %s tokens%s —\n"
+                      % (ev.get("iters"), u.get("prompt_tokens", 0),
+                         u.get("completion_tokens", 0),
+                         " · 已中断" if ev.get("aborted") else ""), "sys")
+        elif t == "error":
+            self._log("✗ %s: %s\n" % (ev.get("where"), ev.get("repr")), "err")
+
+    def _log(self, text, tag="sys"):
+        if not self._log_shown:                 # 有任务才现身(不常驻占版面)
+            self.log.pack(fill="x", padx=14, pady=(0, 10))
+            self._log_shown = True
+        self.log.configure(state="normal")
+        self.log.insert("end", text, tag)
+        self.log.configure(state="disabled")
+        self.log.see("end")
+
+    def _custom_report(self, ev):
+        """收工报告(UI 线程): 还原警告 → 异常 → 入档/无变化 → 后续指引 + 状态行."""
+        self._custom_run = False
+        self._set_run_btn(False)
+        fixed = ev.get("fixed") or []
+        changed = ev.get("changed") or []
+        if fixed:
+            self._log("⚠ 受保护文件被改动, 已从开工前快照自动还原: %s\n"
+                      % ", ".join(fixed), "err")
+        if ev.get("err"):
+            self._log("✗ 异常收工: %s\n" % ev["err"], "err")
+        if ev.get("vid"):
+            self._log("✓ 收工 · 已入档 %s · 改动: %s\n"
+                      % (ev["vid"], "、".join(changed) if changed
+                         else "(无文件级变化)"), "ok")
+        elif ev.get("why"):
+            self._log("· 没有改动可入档: %s\n" % ev["why"], "sys")
+        tail = []
+        if ev.get("aborted"):
+            tail.append("已中断(改动照常入档)")
+        tail.append("重启 agent-term 生效")
+        if ev.get("pre"):
+            tail.append("不满意可在下方回滚到 %s" % ev["pre"])
+        self._log("→ %s\n" % " · ".join(tail), "ok" if ev.get("vid") else "sys")
+        if ev.get("err") and not ev.get("vid"):
+            self.cmsg.configure(fg=C["red"], text="✗ 客制化异常收工 —— 详情见日志")
+        elif ev.get("vid"):
+            self.cmsg.configure(
+                fg=C["green"],
+                text="✓ 完成并已入档 %s —— 重启 agent-term 生效%s"
+                     % (ev["vid"],
+                        "(受保护改动已自动还原, 见日志)" if fixed else ""))
+        elif fixed:
+            self.cmsg.configure(fg=C["red"],
+                                text="⚠ 受保护文件曾被改动, 已自动还原 —— 见日志")
+        else:
+            self.cmsg.configure(fg=C["dim"], text="· agent 没有改动任何文件")
+        if ev.get("vid"):
+            self._sel = ev["vid"]               # 跳到新版: 下方 diff 直接看改了什么
+        self.refresh()
+
 
 class AppShell:
     """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
@@ -2423,9 +2860,11 @@ class AppShell:
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
     MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"),
-               ("factory", "组装厂"), ("custom", "客制化与回滚"))
-    # 底部组(M11): 贴导航列底边 —— 语音转文字在上, 设置最贴底(用户拍板).
-    BOTTOM_MODULES = (("voice", "语音转文字"), ("settings", "设  置"))
+               ("factory", "组装厂"))
+    # 底部组(M11): 贴导航列底边 —— 语音转文字在上, 客制化与回滚居中(M12b 移入),
+    # 设置最贴底(用户拍板).
+    BOTTOM_MODULES = (("voice", "语音转文字"), ("custom", "客制化与回滚"),
+                      ("settings", "设  置"))
 
     def __init__(self, root: tk.Tk, providers, args):
         self.root = root
@@ -2562,7 +3001,7 @@ class AppShell:
             if old is not None:
                 old.destroy()
             fr = tk.Frame(self.content, bg=C["bg"])
-            fr.panel = VersionPanel(fr)
+            fr.panel = VersionPanel(fr, shell=self)
             self.frames["custom"] = fr
         if mod == "settings":   # 设置页(M11): 每次进重建
             old = self.frames.pop("settings", None)

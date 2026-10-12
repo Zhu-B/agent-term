@@ -37,7 +37,7 @@ class AgentApp:
 
     def __init__(self, provider, cwd=None, plain=False, perms=None,
                  registry=None, knobs=None, resume=False, mode="app", quiet=False,
-                 stream=False, auto_memory=False):
+                 stream=False, auto_memory=False, sysprompt_extra=None):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
@@ -47,6 +47,8 @@ class AgentApp:
         self.knobs = knobs if knobs is not None else {}   # 同一 dict: /knob 原地改
         self.stream = stream  # M6: SSE 流式(前端默认开; runlab 恒关保数据可比)
         self.auto_memory = auto_memory  # M9.3: 轮末自动记忆(前端默认开)
+        # M12b: 客制化约束块, 追加在系统提示词最末(近因最强); 默认 None 零影响
+        self.sysprompt_extra = sysprompt_extra or ""
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -67,6 +69,8 @@ class AgentApp:
         self.trace_path = os.path.join(instr.TRACE_DIR, sess.sid + ".jsonl")
         self.bus = instr.EventBus(sess.sid, self._base_sinks())
         sp = build_sysprompt(self.provider, self.cwd, self.registry)[0]
+        if self.sysprompt_extra:               # M12b: 客制化的行为层防线(最末=近因最强)
+            sp += "\n\n" + self.sysprompt_extra
         self.loop = agent.AgentLoop(self.provider, self.registry, self.bus,
                                     sysprompt=sp, cwd=self.cwd, session=sess,
                                     preload=preload, perms=self.perms,

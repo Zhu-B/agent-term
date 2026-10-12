@@ -36,6 +36,7 @@ sys.path.insert(0, BASE)
 import at as at_mod                       # 复用 pick_provider / _collect_knobs
 import memory as mem_mod
 import provider as provider_mod
+import version as version_mod             # M12a 客制化与回滚
 import voice as voice_mod                 # M11 语音转文字底座
 from driver import AgentApp
 
@@ -2126,6 +2127,294 @@ class VoicePanel:
         self._count()
 
 
+class VersionPanel:
+    """客制化与回滚(M12a): 版本快照 / 事无巨细日志 / 一键回滚.
+
+    未来「客制化」(agent 改软件)的保险 —— 先建保险再上刀枪. 对标 GitHub:
+    每版能看到新增/删除了哪些(绿加红减的 diff 面板). 安全底线: 回滚只覆盖
+    永不删除(结构性保证), 回滚前自动存快照(回滚本身可再回滚), 两键确认
+    默认取消. 全本地文件操作, 量小同步即可."""
+
+    def __init__(self, parent):
+        self.parent = parent
+        self._sel = None          # 选中的版本 id
+        self._build()
+        self.refresh()
+
+    # ---- 布局 ----
+    def _build(self):
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="客制化与回滚", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 wraplength=660,
+                 text="软件自身的版本管理: 每次改动事无巨细记进日志(新增/删除了哪些一目了然), "
+                      "随时一键回滚. 这是未来「客制化」(让 agent 改软件)的保险 —— "
+                      "回滚只覆盖、永不删除, 回滚前自动存快照, 滚错了也能再滚回来."
+                 ).pack(anchor="w", pady=(4, 8))
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(4, 6))
+        mk_btn(bar, "📸 建立当前版本", self._create_dialog, "accent").pack(side="left")
+        mk_btn(bar, "✅ 合并改动(定型)", self._do_finalize, "danger"
+               ).pack(side="left", padx=(8, 0))
+        self.msg = tk.Label(bar, text="", bg=C["bg"], fg=C["green"], font=F(9),
+                            wraplength=560, justify="left")
+        self.msg.pack(side="left", padx=(12, 0))
+        body = tk.Frame(self.parent, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=30, pady=(4, 20))
+        # 左: 版本列表(可滚); 右: 选中版详情(统计 + diff + 回滚)
+        left = tk.Frame(body, bg=C["bg"], width=300)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        tk.Label(left, text="版本(新→旧)", bg=C["bg"], fg=C["dim"],
+                 font=F(9)).pack(anchor="w", pady=(0, 4))
+        self.vlist = ScrollFrame(left, bg=C["bg"])
+        self.vlist.pack(fill="both", expand=True)
+        self.detail = tk.Frame(body, bg=C["bg"])
+        self.detail.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+    def refresh(self):
+        """重画版本列表(新→旧); 点卡片 = 选中看详情."""
+        holder = self.vlist.inner
+        for w in holder.winfo_children():
+            w.destroy()
+        versions = version_mod.list_versions()
+        if not versions:
+            tk.Label(holder, text="（空）\n还没有版本 —— 点上方「📸 建立当前版本」\n"
+                                 "给现在的软件拍个底",
+                     bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                     wraplength=260).pack(anchor="w", padx=10, pady=10)
+            self._sel = None
+            self._render_detail()
+            return
+        for v in versions:
+            self._version_card(holder, v)
+        if self._sel not in {v["id"] for v in versions}:
+            self._sel = versions[0]["id"]
+        self._render_detail()
+
+    def _version_card(self, holder, v):
+        sel = v["id"] == self._sel
+        bg = "#ffffff" if sel else C["bg"]
+        card = tk.Frame(holder, bg=bg, cursor="hand2",
+                        highlightthickness=1 if sel else 0,
+                        highlightbackground=C["accent"])
+        card.pack(fill="x", padx=6, pady=3)
+        row = tk.Frame(card, bg=bg, cursor="hand2")
+        row.pack(fill="x", padx=10, pady=7)
+        ts = time.strftime("%m-%d %H:%M", time.localtime(v["ts"]))
+        head_txt = "%s · %s · %s" % (v["id"], ts, v["source"] or "?")
+        tk.Label(row, text=head_txt, bg=bg, fg=C["text"], font=F(10, "bold"),
+                 anchor="w").pack(fill="x")
+        if v["note"]:
+            tk.Label(row, text=v["note"][:40], bg=bg, fg=C["dim"], font=F(9),
+                     anchor="w", wraplength=260, justify="left").pack(fill="x")
+        chg = "初始快照 %d 文件" % v["nfiles"] if not v["parent"] else (
+            "标记版 · 内容与上版一致" if not v["nchg"] else
+            "改 %d 文件 (+%d −%d)" % (v["nchg"], v["add"], v["del"]))
+        tk.Label(row, text=chg, bg=bg, fg=C["dim"], font=F(9),
+                 anchor="w").pack(fill="x")
+        for w in (card, row) + tuple(row.winfo_children()):
+            w.bind("<Button-1>", lambda e, vid=v["id"]: self._select(vid))
+
+    # ---- 建版 ----
+    def _create_dialog(self):
+        """小备注框(可空): 建版走 _do_create(测试直调同一条路)."""
+        box = tk.Toplevel(self.parent)
+        box.title("建立当前版本")
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        try:
+            box.update_idletasks()
+            x = self.parent.winfo_rootx() + (self.parent.winfo_width()
+                                             - box.winfo_width()) // 2
+            y = self.parent.winfo_rooty() + (self.parent.winfo_height()
+                                             - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text="给当前软件状态拍个快照(备注可空)", bg=C["panel"],
+                 fg=C["text"], font=F(10, "bold")).pack(anchor="w")
+        ent = tk.Entry(box, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                       relief="flat", font=F(10), width=36, highlightthickness=1,
+                       highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent.pack(fill="x", ipady=5, ipadx=6, pady=(8, 10))
+        ent.focus_set()
+
+        def save():
+            box.destroy()
+            self._do_create(ent.get().strip())
+
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        mk_btn(row, "建立", save, "accent").pack(side="left", padx=4)
+        ent.bind("<Return>", lambda e: save())
+
+    def _do_create(self, note=""):
+        # 填了备注 = 明确要标记当前状态: 内容没变也照建(force)
+        vid, why = version_mod.create_version("手动", note, force=bool(note))
+        if vid is None:
+            self.msg.configure(fg=C["dim"], text="· %s —— 想给当前状态留个名字, "
+                                                   "在备注里写上再点建立" % why)
+        else:
+            self.msg.configure(fg=C["green"], text="✓ 已建立 %s%s"
+                               % (vid, (" · " + note) if note else ""))
+            self._sel = vid
+        self.refresh()
+
+    # ---- 定型(合并改动) ----
+    def _do_finalize(self):
+        """当前版本定型: 旧版本归档清出(不可再回退), 当前状态重开纪元当新基线."""
+        if not self._confirm(
+                "合并改动(定型)",
+                "当前版本将作为最终版定型:\n"
+                "· 旧版本与全部改动记录清出列表, 之后不能再回退到它们\n"
+                "· 旧数据自动归档保存(archive 目录, 真需要时可手工找回)\n"
+                "· 定型后以当前状态重新开始记版本(之后的新改动照常可回滚)\n\n"
+                "确定当前软件就是你满意的样子?", ok_text="定型"):
+            return
+        vid, arch, err = version_mod.finalize()
+        if vid is None:
+            self.msg.configure(fg=C["red"], text="✗ %s" % err)
+            return
+        self.msg.configure(fg=C["green"],
+                           text="✓ 已定型: 新基线 %s · 旧版本已归档(%s)"
+                                % (vid, arch))
+        self._sel = vid
+        self.refresh()
+
+    # ---- 选中详情 ----
+    def _select(self, vid):
+        self._sel = vid
+        self.refresh()
+
+    def _render_detail(self):
+        for w in self.detail.winfo_children():
+            w.destroy()
+        if self._sel is None:
+            tk.Label(self.detail, text="点左边一个版本看它改了什么",
+                     bg=C["bg"], fg=C["dim"], font=F(10)).pack(anchor="w", pady=10)
+            return
+        meta = version_mod._read_meta(self._sel)
+        if meta is None:
+            return
+        ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["ts"]))
+        head = tk.Frame(self.detail, bg=C["bg"])
+        head.pack(fill="x")
+        tk.Label(head, text="%s · %s · %s" % (meta["id"], ts, meta["source"]),
+                 bg=C["bg"], fg=C["text"], font=F(12, "bold")).pack(side="left")
+        mk_btn(head, "⏪ 一键回滚到此版本",
+               lambda: self._do_rollback(meta["id"]), "danger"
+               ).pack(side="right")
+        if meta["note"]:
+            tk.Label(self.detail, text="备注: %s" % meta["note"], bg=C["bg"],
+                     fg=C["dim"], font=F(9), anchor="w").pack(fill="x")
+        chg = meta.get("changes") or {}
+        # diff 面板(绿加红减, GitHub 式)
+        box = tk.Frame(self.detail, bg=C["bg"])
+        box.pack(fill="both", expand=True, pady=(6, 0))
+        txt = tk.Text(box, bg="#fbfcfd", fg=C["text"], wrap="none", relief="flat",
+                      font=(MONO, 9), padx=12, pady=8, state="disabled",
+                      highlightthickness=1, highlightbackground=C["border"],
+                      cursor="arrow")
+        ysb = tk.Scrollbar(box, command=txt.yview, width=12, bg=C["panel2"],
+                           troughcolor=C["bg"], activebackground=C["border"],
+                           relief="flat", borderwidth=0, highlightthickness=0)
+        txt.configure(yscrollcommand=ysb.set)
+        ysb.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True)
+        for name, cfg in {
+                "head": {"foreground": C["text"], "font": (MONO, 9, "bold")},
+                "plus": {"foreground": C["green"]},
+                "minus": {"foreground": C["red"]},
+                "meta": {"foreground": C["dim"]}}.items():
+            txt.tag_configure(name, **cfg)
+        txt.configure(state="normal")
+        if not meta.get("parent"):
+            txt.insert("end", "初始版本 · %d 个文件入档(无对比基准):\n"
+                       % len(meta["files"]), "meta")
+            for n in sorted(meta["files"]):
+                txt.insert("end", "  %s\n" % n, "meta")
+        elif not chg:
+            txt.insert("end", "(这一版没有文件级变化)", "meta")
+        else:
+            for n in sorted(chg):
+                a, r = chg[n]
+                if r is None:
+                    txt.insert("end", "### %s —— 已删除\n" % n, "minus")
+                    continue
+                txt.insert("end", "### %s  (+%d −%d)\n" % (n, a, r), "head")
+                for line in version_mod.diff_text(meta["id"], n).splitlines():
+                    if line.startswith("+"):
+                        txt.insert("end", line + "\n", "plus")
+                    elif line.startswith("-"):
+                        txt.insert("end", line + "\n", "minus")
+                    elif line.startswith(("---", "+++", "@@")):
+                        txt.insert("end", line + "\n", "meta")
+                    else:
+                        txt.insert("end", line + "\n")
+        txt.configure(state="disabled")
+        self.diff_txt = txt                    # 测试/诊断直摸( walk 类拿不到 Text 内容)
+
+    # ---- 回滚 ----
+    def _do_rollback(self, vid):
+        if not self._confirm("回滚到 %s" % vid,
+                             "当前软件文件将被覆盖为 %s 时的内容。\n"
+                             "· 回滚前会自动存「回滚前快照」, 滚错了也能再滚回来\n"
+                             "· 不会删除任何文件(%s 之后新增的文件原样保留)"
+                             % (vid, vid), ok_text="回滚"):
+            return
+        rep = version_mod.rollback_to(vid)
+        if rep.get("error"):
+            self.msg.configure(fg=C["red"], text="✗ %s" % rep["error"])
+            return
+        pre = ("; 回滚前快照 %s 已存" % rep["pre_id"]) if rep.get("pre_id") \
+            else "(现场与最近版本一致, 未另存)"
+        self.msg.configure(
+            fg=C["green"],
+            text="✓ 已回滚到 %s: 还原 %d 个文件, 该版之后新增的 %d 个文件未动%s"
+                 % (vid, len(rep["restored"]), len(rep["untouched"]), pre))
+        self._sel = vid
+        self.refresh()
+
+    def _confirm(self, head, body_text, ok_text="确定"):
+        """两键确认(默认取消, 关窗=取消) —— 覆盖现场的操作, 手一抖也得再点一下.
+        ok_text = 确认键的名字, 跟着动作走(回滚/定型), 别共用一个词误导用户.
+        不用 grab_set(同权限框的坑)."""
+        box = tk.Toplevel(self.parent)
+        box.title(head)
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        result = {"v": False}
+        try:
+            box.update_idletasks()
+            x = self.parent.winfo_rootx() + (self.parent.winfo_width()
+                                             - box.winfo_width()) // 2
+            y = self.parent.winfo_rooty() + (self.parent.winfo_height()
+                                             - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text=head, bg=C["panel"], fg=C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text=body_text, bg=C["panel"], fg=C["red"], font=F(9),
+                 justify="left", wraplength=420).pack(anchor="w", pady=(8, 10))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, "取消", lambda: pick(False)).pack(side="left", padx=4)
+        mk_btn(row, ok_text, lambda: pick(True), "danger").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.wait_window()
+        return result["v"]
+
+
 class AppShell:
     """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
 
@@ -2134,7 +2423,7 @@ class AppShell:
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
     MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"),
-               ("factory", "组装厂"), ("track", "试车场"))
+               ("factory", "组装厂"), ("custom", "客制化与回滚"))
     # 底部组(M11): 贴导航列底边 —— 语音转文字在上, 设置最贴底(用户拍板).
     BOTTOM_MODULES = (("voice", "语音转文字"), ("settings", "设  置"))
 
@@ -2268,6 +2557,13 @@ class AppShell:
             sf = ScrollFrame(self.content)
             sf.panel = VoicePanel(sf.inner)
             self.frames["voice"] = sf
+        if mod == "custom":     # 客制化与回滚(M12a): 版本快照/日志/一键回滚
+            old = self.frames.pop("custom", None)
+            if old is not None:
+                old.destroy()
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.panel = VersionPanel(fr)
+            self.frames["custom"] = fr
         if mod == "settings":   # 设置页(M11): 每次进重建
             old = self.frames.pop("settings", None)
             if old is not None:
@@ -2275,21 +2571,15 @@ class AppShell:
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.panel = SettingsPanel(fr)
             self.frames["settings"] = fr
-        if mod == "factory":    # 组装厂(M10): agent 可视化拼接编辑器(节点/连线/prompt)
+        if mod == "factory":    # 组装厂(M10+M11.1): 编辑器 + 底部智能组装抽屉
             old = self.frames.pop("factory", None)
             if old is not None:
                 old.destroy()
             import factory as factory_mod
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.editor = factory_mod.FactoryEditor(fr, agents_fn=self.available_models,
-                                                  theme={"C": C, "F": F})
+                                                  theme={"C": C, "F": F}, shell=self)
             self.frames["factory"] = fr
-        if mod == "track":      # 试车场: 规格未定, 占位
-            old = self.frames.pop("track", None)
-            if old is not None:
-                old.destroy()
-            fr = self._stub_page(mod)
-            self.frames["track"] = fr
         fr = self.frames[mod]
         fr.pack(fill="both", expand=True)
         self._refresh_nav()
@@ -2363,18 +2653,10 @@ class AppShell:
     def open_chat(self, label, resume=False):
         """每次调用都新开一扇 Toplevel(独立会话/trace/权限门) —— 同模型可并发多扇,
         名册键=(label, 序号), 同模型 ≥2 扇时窗口名带 (1)(2) 区分."""
-        m = next((x for x in self.available_models() if x["label"] == label), None)
-        if m is None:
-            return None
-        p = self.providers.get(m["name"])
-        if p is None or not p.available:
+        pc = self._provider_for(label)
+        if pc is None:
             return None
         import perms as perms_mod
-        pc = copy.copy(p)
-        pc.model = m["model"]
-        entry = m.get("entry") or {}
-        if entry.get("key"):                   # 条目专用 key(同模型多 api 时用)
-            pc.key, pc.available, pc.key_from_store = entry["key"], True, True
         app = AgentApp(pc, cwd=self.args.cwd or os.getcwd(), quiet=True,
                        perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
                        knobs=at_mod._collect_knobs(self.args),
@@ -2449,17 +2731,21 @@ class AppShell:
             except Exception:
                 pass
 
-    def _stub_page(self, mod):
-        """占位页(试车场): 只挂导航+牌子, 内容等规格."""
-        titles = {"factory": "组装厂", "track": "试车场"}
-        fr = tk.Frame(self.content, bg=C["bg"])
-        head = tk.Frame(fr, bg=C["bg"])
-        head.pack(fill="x", padx=30, pady=(26, 4))
-        tk.Label(head, text=titles[mod], bg=C["bg"], fg=C["text"],
-                 font=F(15, "bold")).pack(anchor="w")
-        tk.Label(fr, text="本模块规划中 —— 内容待定, 什么时候有规格什么时候动工.",
-                 bg=C["bg"], fg=C["dim"], font=F(10)).pack(anchor="w", padx=30)
-        return fr
+    def _provider_for(self, label):
+        """label → 可发请求的 Provider 副本(型号/条目专用 key 按条目覆盖);
+        不可用返 None. open_chat 与试车场生成器共用同一条解析路."""
+        m = next((x for x in self.available_models() if x["label"] == label), None)
+        if m is None:
+            return None
+        p = self.providers.get(m["name"])
+        if p is None or not p.available:
+            return None
+        pc = copy.copy(p)
+        pc.model = m["model"]
+        entry = m.get("entry") or {}
+        if entry.get("key"):                   # 条目专用 key(同模型多 api 时用)
+            pc.key, pc.available, pc.key_from_store = entry["key"], True, True
+        return pc
 
     # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):
@@ -2528,7 +2814,7 @@ def main(argv=None):
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
     ap.add_argument("--page",
-                    choices=["chat", "models", "memlib", "factory", "track",
+                    choices=["chat", "models", "memlib", "factory", "custom",
                              "voice", "settings"],
                     help="启动进哪页(默认: 有可用家进会话, 没 key 进模型页)")
     ap.add_argument("--yes", action="store_true", help="默认放行写/执行")

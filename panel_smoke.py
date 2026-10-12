@@ -12,6 +12,8 @@ FakeProvider(/models 打桩) 驱动五段:
   6. 记忆卡(M9): 新建→列显→点卡注入(打桩确认)→已读样式→memory_read 事件同源
   8. M11 语音/设置: 导航底部组(设置贴底)+两页配置往返+聊天窗🎤
      (录音/转写/Win+H 全打桩 —— 冒烟不真录不联网不弹系统键)
+  9. M11.1 智能组装(组装厂底部抽屉): 手柄开合/上拉调高 + 生成(打桩)→放进画布
+  10. M12a 客制化与回滚: 建版/列表/选中diff/回滚(临时 WATCH_BASE, 不碰真仓库)
 """
 from __future__ import annotations
 
@@ -307,8 +309,8 @@ def main():
 
         pump5()
         assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
-        # 导航五模块+底部组(M11 语音转文字/设置): 可切换不崩
-        if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "track",
+        # 导航五模块+底部组(M11 语音转文字/设置): 智能组装已并入组装厂(抽屉)
+        if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "custom",
                                    "voice", "settings"}:
             print("PANEL SMOKE FAIL(5) 导航模块缺失: %r" % sorted(shell.nav_btns))
             return 1
@@ -361,8 +363,6 @@ def main():
                 return 1
         finally:
             fac_mod.FLOW_DIR = fac_old
-        shell.show("track")
-        pump5(10)
         shell.show("chat")
         pump5(10)
         assert shell._bar_btns, "初始「可调用 agent」条未渲染"
@@ -916,7 +916,241 @@ def main():
             os.remove(k_path8)
         root8.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置)")
+    # ---- 9) M11.1 智能组装(组装厂底部抽屉): 开合/上拉调高 + 生成打桩 → 放进画布 ----
+    import factory as fac9
+    root9 = tk.Tk()
+    root9.geometry("1160x800")
+    fac_old9 = fac9.FLOW_DIR
+    fac9.FLOW_DIR = tempfile.mkdtemp(prefix="at_smoke_trk_")
+    real_gen9 = fac9.generate_flow
+    gen_calls9 = []
+
+    def fake_gen9(provider, prompt, agents, default_agent):
+        gen_calls9.append((prompt, agents, default_agent))
+        fm = fac9.FlowModel("冒烟产线")
+        fi = fm.add_node("", 0, 0, kind="input", label="输入", text="你好")
+        a1 = fm.add_node("fake/m0", 0, 0, label="翻译")
+        a2 = fm.add_node("fake/m1", 0, 0, label="总结")
+        fo = fm.add_node("", 0, 0, kind="output", label="输出")
+        fm.add_edge(fi["id"], a1["id"])
+        fm.add_edge(a1["id"], a2["id"])
+        fm.add_edge(a2["id"], fo["id"])
+        fac9.layout_flow(fm)
+        return fm, ["1 个自愈注记(打桩)"], ""
+
+    fac9.generate_flow = fake_gen9
+
+    class _Ev9:                                   # 抽屉手柄合成事件(只要 y_root)
+        def __init__(self, y):
+            self.x_root, self.y_root = 0, y
+
+    try:
+        prov9 = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
+                "model": "m0", "key_env": "FAKE_API_KEY_9"})}
+        prov9["fake"].key = "sk-test"
+        prov9["fake"].available = True
+        args9 = ap8.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                              effort=None, temperature=None, top_p=None,
+                              max_tokens=None, knob=None, resume=False,
+                              page="factory")
+        shell9 = fe.AppShell(root9, prov9, args9)
+
+        def pump9(n=25):
+            for _ in range(n):
+                root9.update_idletasks()
+                root9.update()
+                time.sleep(0.03)
+
+        pump9()
+        ed9 = shell9.frames["factory"].editor
+        dr = getattr(ed9, "drawer", None)
+        if dr is None:
+            print("PANEL SMOKE FAIL(9) 组装厂没挂智能组装抽屉")
+            return 1
+        if dr.content.winfo_manager():
+            print("PANEL SMOKE FAIL(9) 抽屉默认应收起")
+            return 1
+        dr._press(_Ev9(500))                       # 点击展开 → 收起 → 再展开
+        dr._release(_Ev9(500))
+        pump9(5)
+        if not dr.content.winfo_manager():
+            print("PANEL SMOKE FAIL(9) 点击没展开抽屉")
+            return 1
+        h_open = dr.winfo_height()
+        if h_open < 150:
+            print("PANEL SMOKE FAIL(9) 展开高度不对: %d" % h_open)
+            return 1
+        dr._press(_Ev9(500))
+        dr._release(_Ev9(500))
+        pump9(5)
+        if dr.content.winfo_manager():
+            print("PANEL SMOKE FAIL(9) 点击没收起抽屉")
+            return 1
+        dr._press(_Ev9(500))
+        dr._release(_Ev9(500))
+        pump9(5)
+        dr._press(_Ev9(600))                       # 手柄 600 → 上拉到 450 (+150)
+        dr._motion(_Ev9(450))
+        dr._release(_Ev9(450))
+        pump9(5)
+        if dr.winfo_height() < h_open + 100:
+            print("PANEL SMOKE FAIL(9) 上拉没调高: %d" % dr.winfo_height())
+            return 1
+        # 生成全链(打桩): prompt → 线程 → 队列 → 结果区 + 落盘
+        if dr.model_var.get() != "fake/m0":
+            print("PANEL SMOKE FAIL(9) 生成模型默认档不对: %s" % dr.model_var.get())
+            return 1
+        dr.prompt.insert("1.0", "做一条翻译再总结的流水线")
+        dr.btn_gen.invoke()
+        pump9(20)
+        if not gen_calls9 or gen_calls9[0][0] != "做一条翻译再总结的流水线":
+            print("PANEL SMOKE FAIL(9) 生成没起/参数没传对: %r" % gen_calls9)
+            return 1
+        if dr._busy or dr._fm is None:
+            print("PANEL SMOKE FAIL(9) 结果没回抽屉: busy=%s" % dr._busy)
+            return 1
+        if "冒烟产线" not in [f["name"] for f in fac9.list_flows()]:
+            print("PANEL SMOKE FAIL(9) 产线没落盘")
+            return 1
+        res_texts = []
+        walk6(shell9.frames["factory"], res_texts)
+        if not any("已生成: 冒烟产线" in str(t) for t in res_texts) or                 not any("输入 → 翻译 → 总结 → 输出" == str(t) for t in res_texts):
+            print("PANEL SMOKE FAIL(9) 结果区摘要/链路预览缺: %r" % res_texts[:8])
+            return 1
+        if not any("自愈注记" in str(t) for t in res_texts):
+            print("PANEL SMOKE FAIL(9) notes 没如实列出")
+            return 1
+        # 放进画布 → 编辑器当场换档
+        click8(shell9.frames["factory"], "放进画布").invoke()
+        pump9(10)
+        if ed9.fm.name != "冒烟产线" or len(ed9.fm.nodes) != 4                 or len(ed9.cv.find_all()) < 8:
+            print("PANEL SMOKE FAIL(9) 放进画布没换档: %s nodes=%d items=%d"
+                  % (ed9.fm.name, len(ed9.fm.nodes), len(ed9.cv.find_all())))
+            return 1
+        # 失败路: 打桩返回错误 → 状态行红字, 不炸不复位异常
+        fac9.generate_flow = lambda p, u, a, d: (None, [], "打桩失败")
+        dr.prompt.delete("1.0", "end")
+        dr.prompt.insert("1.0", "再来一次")
+        dr.btn_gen.invoke()
+        pump9(20)
+        if dr._busy or "打桩失败" not in str(dr.stat.cget("text")):
+            print("PANEL SMOKE FAIL(9) 失败路没复位/没显示: busy=%s stat=%s"
+                  % (dr._busy, dr.stat.cget("text")))
+            return 1
+        shell9.shutdown()
+    finally:
+        fac9.generate_flow = real_gen9
+        fac9.FLOW_DIR = fac_old9
+        root9.destroy()
+
+    # ---- 10) M12a 客制化与回滚: 建版/列表/diff/回滚(临时 WATCH_BASE) ----
+    import version as vmod10
+    root10 = tk.Tk()
+    root10.geometry("1160x800")
+    old_base10, old_dir10 = vmod10.WATCH_BASE, vmod10.VERSION_DIR
+    base10 = tempfile.mkdtemp(prefix="at_smoke_vb_")
+    dir10 = tempfile.mkdtemp(prefix="at_smoke_vd_")
+    try:
+        vmod10.WATCH_BASE, vmod10.VERSION_DIR = base10, dir10
+        with open(os.path.join(base10, "a.py"), "w", encoding="utf-8",
+                  newline="") as f:
+            f.write("x = 1\n")
+        with open(os.path.join(base10, "README.md"), "w", encoding="utf-8",
+                  newline="") as f:
+            f.write("hi\n")
+        prov10 = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
+                "model": "m0", "key_env": "FAKE_API_KEY_10"})}
+        prov10["fake"].key = "sk-test"
+        prov10["fake"].available = True
+        args10 = ap8.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                               effort=None, temperature=None, top_p=None,
+                               max_tokens=None, knob=None, resume=False,
+                               page="custom")
+        shell10 = fe.AppShell(root10, prov10, args10)
+
+        def pump10(n=25):
+            for _ in range(n):
+                root10.update_idletasks()
+                root10.update()
+                time.sleep(0.03)
+
+        pump10()
+        p10 = shell10.frames["custom"].panel
+        if not isinstance(p10, fe.VersionPanel):
+            print("PANEL SMOKE FAIL(10) 客制化与回滚未挂 VersionPanel")
+            return 1
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if not any("还没有版本" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 空态提示缺")
+            return 1
+        p10._do_create("冒烟首版")               # 建版(测试直调, 备注框同路)
+        pump10(10)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if not any("v0001" in str(t) for t in texts10) or                 not any("初始快照 2 文件" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 首版没进列表: %r" % texts10[:10])
+            return 1
+        # 改文件再建版 → 选中 v0002 应看到 diff
+        with open(os.path.join(base10, "a.py"), "w", encoding="utf-8",
+                  newline="") as f:
+            f.write("x = 2\ny = 3\n")
+        p10._do_create("冒烟二版")
+        pump10(10)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if not any("改 1 文件 (+2 −1)" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 二版统计没显示: %r" % texts10[:10])
+            return 1
+        p10._select("v0002")
+        pump10(10)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        diff_body = p10.diff_txt.get("1.0", "end")     # Text 内容 walk 拿不到, 直摸
+        if "+x = 2" not in diff_body or "-x = 1" not in diff_body:
+            print("PANEL SMOKE FAIL(10) diff 面板内容缺: %r" % diff_body[:80])
+            return 1
+        if not any("一键回滚到此版本" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 回滚按钮缺: %r" % texts10[:12])
+            return 1
+        # 回滚: 打桩确认 → a.py 还原
+        # (先复刻用户操作: 内容没变+填备注"稳定测试" → 标记版照建)
+        p10._do_create("稳定测试")
+        pump10(10)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if not any("标记版 · 内容与上版一致" in str(t) for t in texts10) or \
+                not any("v0003" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 标记版没建/没显示: %r" % texts10[:12])
+            return 1
+        p10._confirm = lambda *a, **k: True
+        p10._do_rollback("v0001")
+        pump10(10)
+        with open(os.path.join(base10, "a.py"), encoding="utf-8") as f:
+            a_now = f.read()
+        if a_now != "x = 1\n":
+            print("PANEL SMOKE FAIL(10) 回滚没还原 a.py: %r" % a_now)
+            return 1
+        if not any("已回滚到 v0001" in str(p10.msg.cget("text")) for _ in [0]):
+            print("PANEL SMOKE FAIL(10) 回滚报告没显示: %s" % p10.msg.cget("text"))
+            return 1
+        # 定型(合并改动): 确认框已打桩 → 旧版归档, 纪元重开只剩新基线
+        p10._do_finalize()
+        pump10(10)
+        vs10 = vmod10.list_versions()
+        if len(vs10) != 1 or vs10[0]["source"] != "定型" or vs10[0]["id"] != "v0001":
+            print("PANEL SMOKE FAIL(10) 定型没重开纪元: %r"
+                  % [(x["id"], x["source"]) for x in vs10])
+            return 1
+        if "已定型" not in str(p10.msg.cget("text")):
+            print("PANEL SMOKE FAIL(10) 定型报告没显示: %s" % p10.msg.cget("text"))
+            return 1
+        shell10.shutdown()
+    finally:
+        vmod10.WATCH_BASE, vmod10.VERSION_DIR = old_base10, old_dir10
+        root10.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚)")
     return 0
 
 

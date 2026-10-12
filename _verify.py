@@ -783,6 +783,225 @@ def factory_selfcheck() -> list:
     return checks
 
 
+# ------ Factory gen self-check (M11.1 试车场 prompt→产线) ------
+def factory_gen_selfcheck() -> list:
+    """生成器纯逻辑: 消息对/JSON 抠取(围栏+平衡块)/spec 自愈(补缺丢坏截超破环)/
+    布局分层/一次反馈重试/无 agent 块拒绝."""
+    import json as _json
+    import factory as fac
+    from provider import ChatResult
+    checks = []
+
+    msgs = fac.build_gen_messages("三步流水线", ["glm/glm-5.2", "deepseek/deepseek-chat"])
+    m2 = fac.build_gen_messages("x", ["a"], feedback="JSON 没闭合")
+    checks.append(("gen:消息对含schema与agent清单",
+                   "流水线生成器" in msgs[0]["content"]
+                   and "glm/glm-5.2" in msgs[0]["content"]
+                   and msgs[1]["content"] == "三步流水线"
+                   and "解析不了" in m2[1]["content"], ""))
+
+    ok_js = '{"name":"t","nodes":[{"kind":"input"}]}'
+    tricky = '{"name":"含}花括号","nodes":[{"kind":"input"}],"edges":[]}'
+    p = fac.parse_flow_json
+    checks.append(("gen:JSON抠取(围栏/平衡块/字符串内花括号)",
+                   p(ok_js)[0] is not None
+                   and p("前置 ```json\n%s\n``` 后置" % ok_js)[0] is not None
+                   and p("说明 " + tricky)[0] is not None
+                   and p("说明 " + tricky)[0]["name"] == "含}花括号"
+                   and p('{"name":"x"')[0] is None
+                   and p("完全没有")[0] is None
+                   and p('{"name":"t"}')[0] is None, ""))
+
+    spec = {"name": "翻译三步", "nodes": [
+        {"kind": "input", "label": "输入", "text": "你好"},
+        {"kind": "agent", "agent": "glm/glm-5.2", "label": "翻译", "in_p": "译成英文"},
+        {"kind": "agent", "agent": "deepseek/deepseek-chat", "label": "润色"},
+        {"kind": "output", "label": "输出"}],
+        "edges": [{"from": "0", "to": "1"}, {"from": "1", "to": "2"},
+                  {"from": "2", "to": "3"}]}
+    fm, notes = fac.flow_from_spec(spec, ["glm/glm-5.2", "deepseek/deepseek-chat"],
+                                   "glm/glm-5.2")
+    xs = [n["x"] for n in fm.nodes]
+    checks.append(("gen:干净spec→4节点3线+布局左→右",
+                   not notes and len(fm.nodes) == 4 and len(fm.edges) == 3
+                   and xs[0] < xs[1] < xs[2] < xs[3], str(notes)))
+
+    spec2 = {"name": "", "nodes": [
+        {"kind": "input", "label": "a"}, {"kind": "input", "label": "多"},
+        {"kind": "agent", "agent": "不存在的模型"},
+        {"kind": "agent", "agent": "glm/glm-5.2"},
+        {"kind": "output", "label": "o"}, {"kind": "output", "label": "多2"}],
+        "edges": [{"from": "1", "to": "2"}, {"from": "2", "to": "3"},
+                  {"from": "3", "to": "9"}, {"from": "3", "to": "4"}]}
+    fm2, notes2 = fac.flow_from_spec(spec2, ["glm/glm-5.2"], "glm/glm-5.2")
+    kinds = [n["kind"] for n in fm2.nodes]
+    # 恰好一进一出 + 边全落在存活节点 + 原 spec 下标(丢弃块)不串线:
+    # 丢掉的 input(下标1) 的边(1→2)必须失效, 3→2 仍应接上
+    ag_nodes = [n for n in fm2.nodes if n["kind"] == "agent"]
+    got_pairs = sorted((e["from"], e["to"]) for e in fm2.edges)
+    checks.append(("gen:自愈(一进一出/坏agent换默认/丢坏边)",
+                   kinds.count("input") == 1 and kinds.count("output") == 1
+                   and any("agent 名无效" in n for n in notes2)
+                   and any("无效连线" in n for n in notes2)
+                   and fm2.node(ag_nodes[0]["id"])["agent"] == "glm/glm-5.2"
+                   and len(got_pairs) == 2, str(notes2)))
+
+    cyc = {"name": "环", "nodes": [{"kind": "input"}, {"kind": "agent", "agent": "a/m"},
+                                    {"kind": "agent", "agent": "a/m"},
+                                    {"kind": "output"}],
+           "edges": [{"from": "0", "to": "1"}, {"from": "1", "to": "2"},
+                     {"from": "2", "to": "1"}, {"from": "2", "to": "3"}]}
+    fmc, nc = fac.flow_from_spec(cyc, ["a/m"], "a/m")
+    outs = [n for n in fmc.nodes if n["kind"] == "output"]
+    checks.append(("gen:破环丢回边不伤输出线",
+                   not fmc.find_cycle() and any("环" in n for n in nc)
+                   and any(e["to"] == outs[0]["id"] for e in fmc.edges), str(nc)))
+
+    spec3 = {"name": "x", "nodes": [{"kind": "input"}]
+             + [{"kind": "agent", "agent": "a/m"} for _ in range(20)]
+             + [{"kind": "output"}], "edges": []}
+    fm3, notes3 = fac.flow_from_spec(spec3, ["a/m"], "a/m")
+    checks.append(("gen:节点上限截断",
+                   len(fm3.nodes) <= fac.GEN_MAX_NODES + 2
+                   and any("上限" in n for n in notes3),
+                   "%d nodes" % len(fm3.nodes)))
+
+    class _P:                                   # 打桩 provider: 脚本化回复
+        def __init__(self, outs):
+            self.outs = list(outs)
+            self.last_error = ""
+
+        def build_payload(self, msgs):
+            return {"model": "m", "messages": msgs}
+
+        def send(self, payload):
+            return ChatResult(message={"role": "assistant",
+                                       "content": self.outs.pop(0)},
+                              usage={}, finish_reason="stop", latency_ms=1, raw={})
+
+    labs = ["glm/glm-5.2", "deepseek/deepseek-chat"]
+    good = _json.dumps(spec, ensure_ascii=False)
+    fm4, _, err4 = fac.generate_flow(_P([good]), "三步", labs, "glm/glm-5.2")
+    fm5, _, err5 = fac.generate_flow(_P(["垃圾", "还是垃圾"]), "x", ["a"], "a")
+    fm6, _, err6 = fac.generate_flow(_P(["坏了一次", good]), "三步", labs,
+                                     "glm/glm-5.2")
+    fm7, _, err7 = fac.generate_flow(
+        _P([_json.dumps({"name": "x", "nodes": [{"kind": "input"},
+                                                 {"kind": "output"}],
+                         "edges": [{"from": "0", "to": "1"}]})]), "x", ["a"], "a")
+    checks.append(("gen:generate_flow(成/败/重试成/无agent拒)",
+                   fm4 is not None and not err4
+                   and fm5 is None and "JSON" in err5
+                   and fm6 is not None
+                   and fm7 is None and "agent 块" in err7,
+                   "%r %r" % (err5, err7)))
+    return checks
+
+
+# ------ Version self-check (M12a 客制化与回滚) ------
+def version_selfcheck() -> list:
+    """快照/日志/回滚全语义: 首版建立, 无变化拒建, +/−统计, diff 文本,
+    回滚只覆盖不删除, 回滚前自动快照(无新变化时免建), manifest 事无巨细."""
+    import version as vm
+    checks = []
+    old_base, old_dir = vm.WATCH_BASE, vm.VERSION_DIR
+    base = tempfile.mkdtemp(prefix="at_v_base_")
+    vdir = tempfile.mkdtemp(prefix="at_v_dir_")
+
+    def W(n, s):
+        with open(os.path.join(base, n), "w", encoding="utf-8",
+                  newline="") as f:
+            f.write(s)
+
+    def R(n):
+        with open(os.path.join(base, n), encoding="utf-8") as f:
+            return f.read()
+
+    try:
+        vm.WATCH_BASE, vm.VERSION_DIR = base, vdir
+        W("a.py", "x = 1\n")
+        W("b.py", "print(2)\n")
+        W("README.md", "hi\n")
+        W("noise.txt", "junk\n")                       # 不该入档
+        checks.append(("version:跟踪范围(根一层, 杂物不入)",
+                       vm.watched_files() == ["README.md", "a.py", "b.py"],
+                       str(vm.watched_files())))
+        v1, why = vm.create_version("手动", "首版")
+        checks.append(("version:首版建立", v1 == "v0001" and why == "", why))
+        snap = sorted(os.listdir(os.path.join(vdir, "v0001")))
+        checks.append(("version:快照=文件+meta", snap == ["README.md", "a.py",
+                                                          "b.py", "meta.json"],
+                       str(snap)))
+        checks.append(("version:无变化且无备注拒建",
+                       vm.create_version() == (None, "内容与 v0001 完全一致, 没有变化"),
+                       ""))
+        W("a.py", "x = 2\ny = 3\n")                    # 改 a + 新增 c
+        W("c.py", "new = 1\n")
+        v2, _ = vm.create_version("手动", "二版")
+        m2 = vm._read_meta("v0002")
+        checks.append(("version:+/−统计", v2 == "v0002"
+                       and m2["changes"] == {"a.py": [2, 1], "c.py": [1, 0]},
+                       str(m2.get("changes"))))
+        d = vm.diff_text("v0002", "a.py")
+        checks.append(("version:diff文本含增删行",
+                       "+x = 2" in d and "-x = 1" in d, d[:80]))
+        v3, _ = vm.create_version("手动", "稳定测试", force=True)   # 标记版
+        m3 = vm._read_meta("v0003")
+        checks.append(("version:有备注时内容没变也建标记版",
+                       v3 == "v0003" and m3["changes"] == {}
+                       and m3["files"] == m2["files"], str(m3.get("changes"))))
+        rep = vm.rollback_to("v0001")                  # 现场=v0002 已入档
+        checks.append(("version:回滚只覆盖不删除",
+                       R("a.py") == "x = 1\n"
+                       and os.path.exists(os.path.join(base, "c.py"))
+                       and rep["pre_id"] is None
+                       and set(rep["untouched"]) == {"c.py"}, str(rep)[:120]))
+        checks.append(("version:无新变化时免建快照",
+                       [x["id"] for x in vm.list_versions()] ==
+                       ["v0003", "v0002", "v0001"],
+                       str([x["id"] for x in vm.list_versions()])))
+        W("a.py", "x = 99\n")                          # 未入档改动 → 真建快照
+        rep2 = vm.rollback_to("v0001")
+        checks.append(("version:回滚前自动快照(有新变化时)",
+                       rep2["pre_id"] == "v0004" and R("a.py") == "x = 1\n"
+                       and [x["id"] for x in vm.list_versions()][0] == "v0004",
+                       str(rep2.get("pre_id"))))
+        os.remove(os.path.join(base, "c.py"))
+        v4, _ = vm.create_version("手动", "删文件")
+        checks.append(("version:删除文件记特标",
+                       v4 == "v0005"
+                       and vm._read_meta("v0005")["changes"].get("c.py") == [0, None],
+                       ""))
+        with open(os.path.join(vdir, "manifest.md"), encoding="utf-8") as f:
+            md = f.read()
+        checks.append(("version:manifest事无巨细",
+                       "初始快照" in md and "已删除" in md and "+++" in md
+                       and "标记版" in md and "v0005" in md and "-x = 1" in md, ""))
+        nf, arch, err = vm.finalize()                  # 定型: 归档旧版+重开纪元
+        lv = vm.list_versions()
+        checks.append(("version:定型=归档旧版+重开纪元",
+                       nf == "v0001" and err == ""
+                       and [x["id"] for x in lv] == ["v0001"]
+                       and lv[0]["source"] == "定型" and not lv[0]["parent"]
+                       and os.path.isdir(arch)
+                       and os.path.exists(os.path.join(arch, "v0005"))
+                       and os.path.exists(os.path.join(arch, "manifest.md")),
+                       "%s %s" % (nf, err)))
+        with open(os.path.join(vdir, "manifest.md"), encoding="utf-8") as f:
+            md2 = f.read()
+        checks.append(("version:定型后日志重开(旧diff不残留)",
+                       "定型" in md2 and "已删除" not in md2
+                       and "-x = 1" not in md2, ""))
+        nf2, _, err2 = vm.finalize()                   # 纯基线再定型 = 拒
+        checks.append(("version:纯基线时定型被拒",
+                       nf2 is None and "没有改动可合并" in err2, err2))
+    finally:
+        vm.WATCH_BASE, vm.VERSION_DIR = old_base, old_dir
+        shutil.rmtree(base, ignore_errors=True)
+        shutil.rmtree(vdir, ignore_errors=True)
+    return checks
+
+
 # ------ Runlab self-check (M7) ------
 def runlab_selfcheck() -> list:
     """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
@@ -978,6 +1197,18 @@ def main(argv):
 
     print("== 组装厂数据模型自检 (M10) ==")
     for name, ok, detail in factory_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 智能组装厂生成器自检 (M11.1) ==")
+    for name, ok, detail in factory_gen_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 客制化与回滚自检 (M12a) ==")
+    for name, ok, detail in version_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

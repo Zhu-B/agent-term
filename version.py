@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""version.py — M12a 客制化与回滚: 软件自身的版本快照 / 事无巨细日志 / 一键回滚.
+
+定位: 未来「客制化」(agent 改软件/自进化)的保险 —— 先建保险再上刀枪.
+被跟踪对象 = agent-term 仓库根的源码文件(全量二进制备份, ~780KB/版, 不做增量:
+简单=可靠). 记录对标 GitHub: 每版逐文件 +新增行/−删除行 + 完整 diff, 落在
+manifest.md(人读, 事无巨细).
+
+安全底线(结构性保证, 不是规则约定):
+  - 回滚**只覆盖、永不删除** —— 快照里没有的新文件原样保留(关键系统不能被删);
+  - 回滚前强制自动快照 → 回滚本身可再回滚;
+  - 快照与还原全走二进制复制, 编码/换行零损耗.
+
+存储: ~/.agent-term/versions/ (AT_VERSIONS_DIR 测试缝)
+  manifest.md   版本日志(每版一节)
+  vNNNN/        快照(扁平镜像) + meta.json
+WATCH_BASE 是模块变量(默认=仓库根), 测试指到临时目录 —— 冒烟绝不碰真仓库.
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import shutil
+import time
+
+WATCH_BASE = os.path.dirname(os.path.abspath(__file__))   # 测试缝: 指向临时目录
+VERSION_DIR = os.environ.get("AT_VERSIONS_DIR") or os.path.join(
+    os.path.expanduser("~"), ".agent-term", "versions")
+# 跟踪范围: 仓库根一层(非递归). providers.json/mcp.json(本地配置)、run/tmp/
+# wechat-eye(子模块) 天然不在内.
+_EXTRA = ("README.md", "start.bat", "providers.example.json", "mcp.example.json")
+
+
+def watched_files() -> list:
+    """被跟踪的文件名(仓库根一层, 排序稳定)."""
+    try:
+        names = os.listdir(WATCH_BASE)
+    except OSError:
+        return []
+    out = [n for n in names
+           if os.path.isfile(os.path.join(WATCH_BASE, n))
+           and (n.endswith(".py") or n in _EXTRA)]
+    return sorted(out)
+
+
+def _sha(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_text(path: str) -> str:
+    """快照文件 → 文本(diff/显示用; 解码失败替换, 原件永不动)."""
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _diff_stats(old: str, new: str):
+    """行级 (+新增, −删除) 计数(replace 拆两头)."""
+    sm = difflib.SequenceMatcher(a=old.splitlines(), b=new.splitlines(),
+                                 autojunk=False)
+    add = rem = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        rem += i2 - i1
+        add += j2 - j1
+    return add, rem
+
+
+def _unified(old: str, new: str, name: str) -> str:
+    lines = list(difflib.unified_diff(
+        old.splitlines(), new.splitlines(), fromfile="旧/" + name,
+        tofile="新/" + name, lineterm=""))
+    return "\n".join(lines)
+
+
+def _read_meta(vid: str):
+    try:
+        with open(os.path.join(VERSION_DIR, vid, "meta.json"),
+                  encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def list_versions() -> list:
+    """全部版本, 新→旧: [{id, ts, source, note, nfiles, add, del, parent, nchg}]."""
+    out = []
+    try:
+        names = os.listdir(VERSION_DIR)
+    except OSError:
+        return out
+    for n in names:
+        if not (n.startswith("v") and n[1:].isdigit()):
+            continue
+        meta = _read_meta(n)
+        if meta is None:
+            continue
+        chg = meta.get("changes") or {}
+        out.append({"id": n, "ts": meta.get("ts") or 0,
+                    "source": meta.get("source") or "", "note": meta.get("note") or "",
+                    "parent": meta.get("parent") or "",
+                    "nfiles": len(meta.get("files") or {}),
+                    "add": sum(v[0] for v in chg.values() if v and v[1] is not None),
+                    "del": sum(v[1] for v in chg.values() if v and v[1] is not None),
+                    "nchg": len(chg)})
+    out.sort(key=lambda x: (x["ts"], x["id"]), reverse=True)
+    return out
+
+
+def create_version(source: str = "手动", note: str = "", force: bool = False):
+    """把当前被跟踪文件全量入档. 与上一版完全一致且非 force → (None, 原因)不落空版.
+
+    force=True = 用户明确要标记当前状态(起了名字), 内容没变也照建 —— 空版
+    噪音防的是误点, 防不了也不该防有意标记."""
+    files = watched_files()
+    if not files:
+        return None, "没有可跟踪的文件"
+    hashes = {}
+    for n in files:
+        try:
+            hashes[n] = _sha(os.path.join(WATCH_BASE, n))
+        except OSError:
+            pass                            # 读不了的文件不入档(不炸)
+    versions = list_versions()
+    last_meta = _read_meta(versions[0]["id"]) if versions else None
+    if last_meta is not None and last_meta.get("files") == hashes and not force:
+        return None, "内容与 %s 完全一致, 没有变化" % last_meta["id"]
+    vid = "v%04d" % ((int(versions[0]["id"][1:]) if versions else 0) + 1)
+    vdir = os.path.join(VERSION_DIR, vid)
+    os.makedirs(vdir, exist_ok=True)
+    for n in hashes:
+        shutil.copyfile(os.path.join(WATCH_BASE, n), os.path.join(vdir, n))
+    # 与父版的逐文件 +/− (含"父版有、现在没有"=已删除, 记 [0, None] 特标)
+    changes = {}
+    if last_meta is not None:
+        pdir = os.path.join(VERSION_DIR, last_meta["id"])
+        for n, h in hashes.items():
+            if last_meta["files"].get(n) == h:
+                continue
+            old = _read_text(os.path.join(pdir, n)) if n in last_meta["files"] else ""
+            a, r = _diff_stats(old, _read_text(os.path.join(vdir, n)))
+            changes[n] = [a, r]
+        for n in last_meta["files"]:
+            if n not in hashes:
+                changes[n] = [0, None]      # None = 文件已不在(回滚也不会删它)
+    meta = {"id": vid, "ts": time.time(), "source": source, "note": note,
+            "parent": last_meta["id"] if last_meta else "",
+            "files": hashes, "changes": changes}
+    with open(os.path.join(vdir, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+    _append_manifest(meta, vdir,
+                     os.path.join(VERSION_DIR, last_meta["id"])
+                     if last_meta else "")
+    return vid, ""
+
+
+def diff_text(vid: str, name: str) -> str:
+    """某版本某文件对父版的 unified diff(从两份快照现算, 随时可复现)."""
+    meta = _read_meta(vid)
+    if meta is None:
+        return ""
+    new = _read_text(os.path.join(VERSION_DIR, vid, name))
+    if not meta.get("parent"):
+        return "(初始版本, 无对比基准)"
+    old = _read_text(os.path.join(VERSION_DIR, meta["parent"], name))
+    return _unified(old, new, name)
+
+
+def rollback_to(vid: str) -> dict:
+    """一键回滚: 先存"回滚前自动快照"(可再滚回), 再把该版文件逐个覆盖回去.
+
+    只覆盖、永不删除 —— 该版之后新增的文件原样保留."""
+    meta = _read_meta(vid)
+    if meta is None:
+        return {"error": "没有这个版本"}
+    pre_id, _why = create_version(source="回滚前自动快照",
+                                   note="回滚到 %s 前的现场" % vid)
+    vdir = os.path.join(VERSION_DIR, vid)
+    restored = []
+    for n in meta.get("files") or {}:
+        src = os.path.join(vdir, n)
+        if os.path.exists(src):
+            try:
+                shutil.copyfile(src, os.path.join(WATCH_BASE, n))
+                restored.append(n)
+            except OSError:
+                pass
+    untouched = sorted(set(watched_files()) - set(meta.get("files") or {}))
+    return {"restored": restored, "untouched": untouched, "pre_id": pre_id}
+
+
+def finalize(note: str = ""):
+    """合并改动(定型): 当前版本视为最终版 —— 旧版本与日志整体**归档**(挪进
+    archive/<时间戳>/, 不删除), 纪元重开: 当前状态建成新基线 v0001.
+
+    定型后旧版本不再出现在列表、不可再回退(这正是定型的含义); 归档目录
+    留了后悔药(手工可救). 返回 (新基线id, 归档路径, err)."""
+    versions = list_versions()
+    if not versions:
+        return None, "", "还没有任何版本, 无从定型"
+    if len(versions) == 1 and not versions[0]["parent"]:
+        return None, "", "只有一个基线版本, 没有改动可合并"
+    arch = os.path.join(VERSION_DIR, "archive",
+                        time.strftime("%Y%m%d-%H%M%S"))
+    os.makedirs(arch, exist_ok=True)
+    for v in versions:
+        src = os.path.join(VERSION_DIR, v["id"])
+        if os.path.isdir(src):
+            try:
+                shutil.move(src, os.path.join(arch, v["id"]))
+            except OSError:
+                pass
+    mp = os.path.join(VERSION_DIR, "manifest.md")
+    if os.path.exists(mp):
+        try:
+            shutil.move(mp, os.path.join(arch, "manifest.md"))
+        except OSError:
+            pass
+    vid, why = create_version("定型", note or "当前版本定型", force=True)
+    return vid, arch, "" if vid else why
+
+
+def _append_manifest(meta: dict, vdir: str, parent_dir: str) -> None:
+    """版本日志(人读, 事无巨细): 每版一节, 逐文件统计 + 完整 diff."""
+    os.makedirs(VERSION_DIR, exist_ok=True)
+    path = os.path.join(VERSION_DIR, "manifest.md")
+    head = ""
+    if not os.path.exists(path):
+        head = ("# agent-term 版本日志(客制化与回滚)\n\n"
+                "由「客制化与回滚」模块维护 —— 事无细记每版改了什么, 是一键回滚的依据.\n"
+                "快照在同目录 vNNNN/ 下; 回滚只覆盖、永不删除; 回滚前自动存快照.\n\n")
+    lines = [head] if head else []
+    ts = time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["ts"]))
+    chg = meta.get("changes") or {}
+    if not meta.get("parent"):
+        lines.append("## %s · %s · %s%s\n" % (
+            meta["id"], ts, meta["source"],
+            (" · " + meta["note"]) if meta["note"] else ""))
+        lines.append("初始快照: %d 个文件入档(无对比基准). 清单:\n"
+                     % len(meta["files"]))
+        lines.append("\n".join("- " + n for n in sorted(meta["files"])) + "\n")
+    else:
+        tot_a = sum(v[0] for v in chg.values() if v and v[1] is not None)
+        tot_d = sum(v[1] for v in chg.values() if v and v[1] is not None)
+        lines.append("## %s · %s · %s%s\n" % (
+            meta["id"], ts, meta["source"],
+            (" · " + meta["note"]) if meta["note"] else ""))
+        if not chg:
+            lines.append("基于 %s · 跟踪 %d 文件 · 内容与上版完全一致(标记版)\n"
+                         % (meta["parent"], len(meta["files"])))
+        else:
+            lines.append("基于 %s · 跟踪 %d 文件 · 变更 %d (+%d −%d)\n"
+                         % (meta["parent"], len(meta["files"]), len(chg),
+                            tot_a, tot_d))
+        for n in sorted(chg):
+            a, r = chg[n]
+            if r is None:
+                lines.append("### %s —— 已删除(回滚不会删文件)\n" % n)
+                continue
+            lines.append("### %s (+%d −%d)\n" % (n, a, r))
+            lines.append("```diff")
+            lines.append(_unified(_read_text(os.path.join(parent_dir, n)),
+                                  _read_text(os.path.join(vdir, n)), n))
+            lines.append("```\n")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")

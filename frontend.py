@@ -36,6 +36,7 @@ sys.path.insert(0, BASE)
 import at as at_mod                       # 复用 pick_provider / _collect_knobs
 import memory as mem_mod
 import provider as provider_mod
+import voice as voice_mod                 # M11 语音转文字底座
 from driver import AgentApp
 
 # 配色: 白蓝黑(用户 2026-10-09 拍板) —— 白底为主, 蓝只做点睛(按钮/焦点), 黑字.
@@ -321,11 +322,25 @@ class SessionPanel:
         # 粘贴文件(路线⑤): 资源管理器 Ctrl+C 复制文件 → 这里 Ctrl+V 插路径;
         # 剪贴板没有 CF_HDROP 时返回 None 放行普通文本粘贴
         self.input.bind("<<Paste>>", self._on_paste)
+        # 语音输入(M11, 仅 Windows): 点击开始/再点结束; 引擎在「语音转文字」页配
+        self._mic = None
+        self._mic_state = "idle"          # idle | rec | asr | sys
+        self._mic_cfg = None
+        self._mic_t0 = 0.0
+        self._mic_flash_after = None
+        self.btn_mic = None
+        if sys.platform == "win32":
+            self.btn_mic = mk_btn(inputrow, "🎤", self.on_mic)
+            self.btn_mic.configure(font=F(12), padx=14, pady=10)
+            self.btn_mic.pack(side="left", fill="y", padx=(10, 0))
         self.btn_send = mk_btn(inputrow, "发 送", self.on_send, "accent")
         self.btn_send.configure(font=F(11, "bold"), padx=22, pady=10)
         self.btn_send.pack(side="left", fill="y", padx=(10, 0))
-        tk.Label(foot, text="Enter 发送(忙时自动排队) · Ctrl+Enter 换行 · 文件复制(Ctrl+C)后 Ctrl+V 插入路径 · 写 / 执行类工具会弹确认框 · 中断在当前请求返回后生效",
-                 bg=C["bg"], fg=C["dim"], font=F(9)).pack(anchor="w", pady=(7, 0))
+        self.hint = tk.Label(foot, text="Enter 发送(忙时自动排队) · Ctrl+Enter 换行 · 文件复制(Ctrl+C)后 Ctrl+V 插入路径 · 🎤 语音输入(配置在「语音转文字」页) · 写 / 执行类工具会弹确认框",
+                             bg=C["bg"], fg=C["dim"], font=F(9))
+        self.hint.pack(anchor="w", pady=(7, 0))
+        self.mic_msg = tk.Label(foot, text="", bg=C["bg"], fg=C["red"],
+                                font=F(9), justify="left")
 
         body.pack(fill="both", expand=True, padx=10, pady=(2, 2))   # 收尾: 填中间剩余
 
@@ -364,6 +379,126 @@ class SessionPanel:
                                 lambda e: self.btn_allow.configure(bg="#e4e7ec"))
             self.btn_allow.bind("<Leave>",
                                 lambda e: self.btn_allow.configure(bg=C["toggle_off"]))
+
+    # ---- 语音输入(M11): 引擎配置在「语音转文字」页; 状态机 idle/rec/asr/sys ----
+    def on_mic(self):
+        if self._mic_state == "sys":           # 系统语音聆听中 → 收起(Win+H 开关)
+            voice_mod.dismiss_system_voice()
+            self._mic_set("idle")
+            return
+        if self._mic_state == "rec":           # 录音中 → 收工转写
+            self._mic_finish()
+            return
+        if self._mic_state == "asr":
+            return                             # 转写进行中, 不接受新动作
+        cfg = voice_mod.load_voice_cfg()
+        if cfg.get("engine") == "system":      # 默认引擎: 系统语音输入, 免 key
+            voice_mod.launch_system_voice(self.input)
+            self._mic_set("sys")
+            return
+        if not voice_mod.cfg_ready(cfg):
+            self._mic_flash("语音没配置 —— 去「语音转文字」页选引擎/填 key")
+            if self.shell is not None:
+                try:
+                    self.shell.show("voice")
+                    self.shell.root.deiconify()
+                    self.shell.root.lift()
+                except Exception:
+                    pass
+            return
+        self._mic_cfg = cfg
+        try:
+            self._mic = voice_mod.MicRecorder(
+                max_secs=60,
+                on_done=lambda w, c=cfg: self.q.put(
+                    {"type": "_voice_auto", "wav": w, "cfg": c}))
+            self._mic.start()
+        except voice_mod.VoiceError as ex:
+            self._mic = None
+            self._mic_flash(str(ex))
+            return
+        self._mic_t0 = time.time()
+        self._mic_set("rec")
+        self.root.bind("<Escape>", self._mic_cancel_ev)   # 录音中 Esc=丢弃
+
+    def _mic_finish(self):
+        """录音收工: wav 交转写线程. stop() 返 None = 60 秒 cap 已自动交付,
+        _voice_auto 事件在路上, 状态挂 asr 等它即可."""
+        rec, self._mic = self._mic, None
+        try:
+            self.root.unbind("<Escape>")
+        except Exception:
+            pass
+        if rec is None:
+            self._mic_set("idle")
+            return
+        wav = rec.stop()
+        self._mic_set("asr")
+        if wav is not None:
+            self._mic_transcribe(wav, self._mic_cfg)
+
+    def _mic_cancel_ev(self, _e=None):
+        """录音中 Esc: 丢弃本次录音, 不转写."""
+        rec, self._mic = self._mic, None
+        if rec is not None:
+            rec.cancel()
+        try:
+            self.root.unbind("<Escape>")
+        except Exception:
+            pass
+        self._mic_set("idle")
+        self._mic_flash("已取消录音", C["dim"])
+
+    def _mic_transcribe(self, wav, cfg):
+        """转写线程(后台): 结果走队列回 UI —— 跨线程绝不碰控件."""
+
+        def run():
+            try:
+                text = voice_mod.transcribe(wav, cfg)
+                self.q.put({"type": "_voice_done", "text": text,
+                            "auto_send": bool(cfg.get("auto_send"))})
+            except Exception as ex:
+                self.q.put({"type": "_voice_err", "err": str(ex)})
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _mic_set(self, state):
+        self._mic_state = state
+        b = self.btn_mic
+        if b is None:
+            return
+        if state == "rec":
+            for tag in ("<Enter>", "<Leave>"):   # 红底保持, hover 不闪灰
+                b.unbind(tag)
+            b.configure(text="● 0:00", bg=C["red"], fg="#ffffff",
+                        activebackground="#b91c1c", activeforeground="#ffffff")
+        elif state == "sys":
+            for tag in ("<Enter>", "<Leave>"):
+                b.unbind(tag)
+            b.configure(text="🎧 再点收起", bg=C["red"], fg="#ffffff",
+                        activebackground="#b91c1c", activeforeground="#ffffff")
+        elif state == "asr":
+            b.configure(text="识别中…", bg=C["toggle_off"],
+                        fg=C["toggle_off_fg"], activebackground="#e4e7ec",
+                        activeforeground=C["toggle_off_fg"])
+        else:
+            b.configure(text="🎤", bg=C["panel2"], fg=C["text"],
+                        activebackground="#e4e7ec", activeforeground=C["text"])
+            b.bind("<Enter>", lambda e: b.configure(bg="#e4e7ec"))
+            b.bind("<Leave>", lambda e: b.configure(bg=C["panel2"]))
+
+    def _mic_flash(self, msg, color=None):
+        """输入框下的临时提示(有话才占一行, 4 秒自动收起)."""
+        self.mic_msg.configure(text=msg, fg=color or C["red"])
+        self.mic_msg.pack(anchor="w", pady=(5, 0), before=self.hint)
+        if self._mic_flash_after is not None:
+            try:
+                self.root.after_cancel(self._mic_flash_after)
+            except Exception:
+                pass
+        self._mic_flash_after = self.root.after(
+            4000, lambda: (self.mic_msg.pack_forget(),
+                           self.mic_msg.configure(text="")))
 
     # ---- M9 记忆卡列(左侧): 共享库 ~/.agent-term/memory/, 已读状态按会话记 ----
     def _build_memcol(self):
@@ -549,10 +684,19 @@ class SessionPanel:
                     pass
         if self.busy:
             self._tick_status()
+        if self._mic_state == "rec" and self.btn_mic is not None:
+            secs = int(time.time() - self._mic_t0)
+            self.btn_mic.configure(text="● %d:%02d" % (secs // 60, secs % 60))
         self._after = self.root.after(120, self._drain)
 
     def stop(self):
         """关窗前停掉 UI 轮询与拖放子类化(取消 after; 其余收敛由 AppShell._close_chat 负责)."""
+        if self._mic is not None:            # 还在录: 丢弃本次录音
+            try:
+                self._mic.cancel()
+            except Exception:
+                pass
+            self._mic = None
         d = getattr(self, "_disable_drop", None)
         if d is not None:
             try:
@@ -605,6 +749,29 @@ class SessionPanel:
     def _render(self, ev):
         if ev.get("type") == "_busy_off":   # 内部信号: worker 收工(经队列=不跨线程碰控件)
             return self._render_busy_off()
+        if ev.get("type") == "_voice_auto":   # M11: 60 秒 cap 到点, 录音线程交付
+            if self._mic_state == "rec":
+                self._mic_set("asr")
+            self._mic_transcribe(ev["wav"], ev["cfg"])
+            return
+        if ev.get("type") == "_voice_done":   # M11: 转写完成 → 文字进输入框
+            self._mic_set("idle")
+            text = (ev.get("text") or "").strip()
+            if text:
+                self.input.insert("insert", text + " ")
+                self.input.see("insert")
+            if ev.get("auto_send"):
+                self.on_send()
+            else:
+                try:
+                    self.input.focus_set()
+                except Exception:
+                    pass
+            return
+        if ev.get("type") == "_voice_err":    # M11: 转写失败(带人话原因)
+            self._mic_set("idle")
+            self._mic_flash(ev.get("err") or "语音识别失败")
+            return
         if ev.get("type") == "_perm_ask":   # 控制消息: UI 线程弹框, 答案回传 worker
             try:
                 ev["answer"]["v"] = self._perm_dialog(ev["tool"], ev["args"])
@@ -877,7 +1044,7 @@ class ModelPanel:
                       "官方家 key 环境变量优先; 中转站自带 base_url 与 key."
                  ).pack(anchor="w", pady=(4, 8))
         self._default_msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
-                                     font=F(9), justify="left")
+                                     font=F(9), justify="left", wraplength=660)
         self._default_msg.pack(anchor="w", padx=30)
         self._sec("我的模型")
         entries = self._entries()
@@ -1116,8 +1283,9 @@ class ModelPanel:
             mk_btn(row, "删除", lambda n=name: self._del_key(n), "danger"
                    ).pack(side="left", padx=(5, 0))
         mk_btn(row, "测试", lambda n=name: self._test(n)).pack(side="left", padx=(5, 0))
-        lab = tk.Label(row, text="", bg=C["asstbg"], fg=C["dim"], font=F(9))
-        lab.pack(side="left", padx=(8, 0))
+        lab = tk.Label(card, text="", bg=C["asstbg"], fg=C["dim"], font=F(9),
+                       wraplength=520, justify="left", anchor="w")
+        lab.pack(anchor="w", fill="x", padx=14, pady=(0, 6))
         self.tests[name] = lab
         holder = tk.Frame(card, bg=C["bg"])    # 该家的"真实可调模型"chips 容器
         holder.pack(fill="x", padx=14, pady=(0, 6))
@@ -1292,6 +1460,7 @@ class MemoryLibPanel:
         tk.Label(head, text="忆库", bg=C["bg"], fg=C["text"],
                  font=F(15, "bold")).pack(anchor="w")
         tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 wraplength=660,
                  text="记忆卡两区: 留档区的卡所有会话可读(聊天窗点卡 / agent 的 memory 工具); "
                       "拖到遗忘区 = 移出读取, 每周末自动清理; ✕ = 彻底删除, 直接消失不进遗忘区."
                  ).pack(anchor="w", pady=(4, 8))
@@ -1513,6 +1682,450 @@ class MemoryLibPanel:
         return result["v"]
 
 
+class SettingsPanel:
+    """设置页(M11): 通用偏好, 点选即存(settings.json, 仓库外, 不动 providers.json).
+
+    语音转文字的引擎/key 配置在「语音转文字」页 —— 那是功能页; 这里只放跨模块
+    偏好, 以后新设置项往这里加节."""
+
+    START_PAGES = (("chat", "会话"), ("models", "模型"),
+                   ("voice", "语音转文字"), ("memlib", "忆库"))
+    ON_OFF = (("on", "开"), ("off", "关"))
+
+    def __init__(self, parent):
+        self.parent = parent
+        self._build()
+
+    # ---- 布局(章节线同 ModelPanel._sec) ----
+    def _sec(self, text):
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(16, 4))
+        tk.Label(bar, text=text, bg=C["bg"], fg=C["text"],
+                 font=F(11, "bold")).pack(side="left")
+        tk.Frame(bar, bg=C["border"], height=1
+                 ).pack(fill="x", side="bottom", pady=(7, 0))
+
+    def _pills(self, row, options, cur, on_pick):
+        """单选 pills: 选中=蓝底白字. 点选即时回调(即存)."""
+        btns = {}
+
+        def pick(k):
+            self._style(btns, k)
+            on_pick(k)
+
+        for i, (key, label) in enumerate(options):
+            b = tk.Button(row, text=label, command=lambda k=key: pick(k),
+                          relief="flat", borderwidth=0, highlightthickness=0,
+                          font=F(10), padx=14, pady=4, cursor="hand2")
+            b.pack(side="left", padx=(0 if i == 0 else 6, 0))
+            btns[key] = b
+        self._style(btns, cur)
+        return btns
+
+    @staticmethod
+    def _style(btns, cur):
+        for key, b in btns.items():
+            on = key == cur
+            b.configure(bg=C["accent"] if on else C["panel2"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
+
+    def _build(self):
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="设置", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 text="所有配置保存在本机 ~/.agent-term/(仓库外, 不进 trace); "
+                      "API key 只进 keys.json. 点选即存, 不用另点保存."
+                 ).pack(anchor="w", pady=(4, 8))
+        s = provider_mod.load_settings()
+
+        self._sec("启动")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=10)
+        tk.Label(row, text="默认启动页", bg=C["asstbg"], fg=C["text"],
+                 font=F(10)).pack(side="left")
+        cur = (s.get("ui") or {}).get("start_page") or "chat"
+        self._pills(row, self.START_PAGES, cur, self._set_start_page)
+        tk.Label(row, text="下次启动进哪页(--page 参数优先)", bg=C["asstbg"],
+                 fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
+
+        self._sec("记忆")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=10)
+        tk.Label(row, text="新聊天窗口轮末自动记忆", bg=C["asstbg"],
+                 fg=C["text"], font=F(10)).pack(side="left")
+        am = (s.get("chat") or {}).get("auto_memory", True)
+        self._pills(row, self.ON_OFF, "on" if am else "off", self._set_auto_memory)
+        tk.Label(row, text="关=新开的窗不做轮末记忆整理(已开窗不变; M9.3)",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
+
+        self._msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
+                             font=F(9), justify="left")
+        self._msg.pack(anchor="w", padx=30, pady=(10, 0))
+
+    # ---- 即存 ----
+    def _set_start_page(self, key):
+        s = provider_mod.load_settings()
+        s.setdefault("ui", {})["start_page"] = key
+        provider_mod.save_settings(s)
+        name = dict(self.START_PAGES).get(key, key)
+        self._msg.configure(text="✓ 默认启动页: %s —— 下次启动生效" % name)
+
+    def _set_auto_memory(self, on_off):
+        s = provider_mod.load_settings()
+        s.setdefault("chat", {})["auto_memory"] = (on_off == "on")
+        provider_mod.save_settings(s)
+        self._msg.configure(text="✓ 新窗口轮末自动记忆: %s —— 新开的聊天窗生效"
+                             % ("开" if on_off == "on" else "关"))
+
+
+class VoicePanel:
+    """语音转文字页(M11): 引擎配置 + 独立转写台. 聊天窗的 🎤 也吃这里的配置.
+
+    引擎三选: 系统语音输入(Win+H, 免 key, 字直接打进聚焦输入框) / 智谱 glm-asr /
+    自定义(OpenAI 兼容 /audio/transcriptions, whisper 类中转站通用).
+    key 只进本地 key 库(语音专用槽, 留空=智谱域名时用「模型」页导入的智谱 key)."""
+
+    ENGINES = (("system", "系统语音输入"), ("zhipu", "智谱 glm-asr"),
+               ("custom", "自定义接口"))
+    ON_OFF = (("off", "进输入框"), ("on", "直接发送"))
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.q = queue.Queue()        # 后台线程(录音/转写) → UI, 同一条铁律
+        self._rec = None              # 转写台的 MicRecorder
+        self._t0 = 0.0
+        self._build()
+        parent.after(200, self._drain)
+
+    # ---- 布局 ----
+    def _sec(self, text):
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(16, 4))
+        tk.Label(bar, text=text, bg=C["bg"], fg=C["text"],
+                 font=F(11, "bold")).pack(side="left")
+        tk.Frame(bar, bg=C["border"], height=1
+                 ).pack(fill="x", side="bottom", pady=(7, 0))
+
+    def _hint(self, ent, hint):
+        ent.insert(0, hint)
+        ent._hint = hint
+        ent.configure(fg=C["dim"])
+        ent.bind("<FocusIn>", lambda e: self._clear_hint(e.widget))
+
+    def _clear_hint(self, ent):
+        if getattr(ent, "_hint", "") and ent.get() == ent._hint:
+            ent.delete(0, "end")
+            ent.configure(fg=C["text"])
+
+    def _val(self, ent):
+        v = ent.get().strip()
+        return "" if v == getattr(ent, "_hint", "") else v
+
+    def _build(self):
+        import voice as v
+        cfg = v.load_voice_cfg()
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="语音转文字", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 wraplength=660,
+                 text="这里配置的引擎同时服务聊天窗的 🎤 和下方转写台. "
+                      "系统语音输入免 key(Windows 自带, 说话字直接打进聚焦的输入框); "
+                      "接口引擎走 OpenAI 兼容 /audio/transcriptions."
+                 ).pack(anchor="w", pady=(4, 8))
+
+        # ---- 引擎 ----
+        self._sec("引擎")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        r1 = tk.Frame(card, bg=C["asstbg"])
+        r1.pack(fill="x", padx=14, pady=(10, 2))
+        tk.Label(r1, text="引擎", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left")
+        self._eng_btns = {}
+        for i, (key, label) in enumerate(self.ENGINES):
+            b = tk.Button(r1, text=label, command=lambda k=key: self._sel_engine(k),
+                          relief="flat", borderwidth=0, highlightthickness=0,
+                          font=F(10), padx=12, pady=4, cursor="hand2")
+            b.pack(side="left", padx=(8 if i else 0, 0))
+            self._eng_btns[key] = b
+        r15 = tk.Frame(card, bg=C["asstbg"])          # api 系的连接表单
+        r15.pack(fill="x", padx=14, pady=2)
+        self.ent_base = self._mk_ent(r15, 46)
+        self._hint(self.ent_base, "Base URL, 如 https://open.bigmodel.cn/api/paas/v4")
+        self.ent_model = self._mk_ent(r15, 18)
+        self._hint(self.ent_model, "型号, 如 glm-asr / whisper-1")
+        r16 = tk.Frame(card, bg=C["asstbg"])
+        r16.pack(fill="x", padx=14, pady=2)
+        self.ent_key = self._mk_ent(r16, 34, secret=True)
+        self._hint(self.ent_key, "API key(留空 = 语音槽不用, 智谱域名自动用「模型」页导入的智谱 key)")
+        self._auto_send = (cfg.get("auto_send") and "on") or "off"
+        tk.Label(r16, text="聊天窗识别后", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left", padx=(12, 0))
+        self._as_btns = {}
+        for i, (key, label) in enumerate(self.ON_OFF):
+            b = tk.Button(r16, text=label, command=lambda k=key: self._sel_as(k),
+                          relief="flat", borderwidth=0, highlightthickness=0,
+                          font=F(9), padx=10, pady=3, cursor="hand2")
+            b.pack(side="left", padx=(6 if i else 0, 0))
+            self._as_btns[key] = b
+        self._style_as(self._auto_send)
+        self.eng_note = tk.Label(card, text="", bg=C["asstbg"], fg=C["dim"],
+                                 font=F(9), justify="left", wraplength=560)
+        self.eng_note.pack(anchor="w", fill="x", padx=14, pady=(2, 0))
+        r2 = tk.Frame(card, bg=C["asstbg"])
+        r2.pack(fill="x", padx=14, pady=(6, 10))
+        mk_btn(r2, "保存引擎配置", self._save_cfg, "accent").pack(side="left")
+        mk_btn(r2, "测试(录3秒→转写)", self._test_engine).pack(side="left", padx=(8, 0))
+        self.cfg_msg = tk.Label(r2, text="", bg=C["asstbg"], fg=C["dim"],
+                                font=F(9), wraplength=420, justify="left")
+        self.cfg_msg.pack(side="left", padx=(10, 0))
+        # 按已存配置点亮引擎并预填表单
+        eng = "system" if cfg.get("engine") == "system" else (
+            "zhipu" if v.ZHIPU_ASR_BASE == (cfg.get("base_url") or "") else "custom")
+        self._sel_engine(eng, prefill=cfg)
+
+        # ---- 转写台 ----
+        self._sec("转写台")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        r3 = tk.Frame(card, bg=C["asstbg"])
+        r3.pack(fill="x", padx=14, pady=(10, 2))
+        self.btn_rec = mk_btn(r3, "🎤 开始录音", self.on_rec, "accent")
+        self.btn_rec.configure(font=F(11, "bold"), padx=24, pady=8)
+        self.btn_rec.pack(side="left")
+        self.rec_stat = tk.Label(r3, text="", bg=C["asstbg"], fg=C["dim"],
+                                 font=F(9))
+        self.rec_stat.pack(side="left", padx=(12, 0))
+        self.pad = tk.Text(card, bg=C["input"], fg=C["text"], wrap="word",
+                           relief="flat", font=F(11), padx=12, pady=10, height=9,
+                           insertbackground=C["text"], highlightthickness=1,
+                           highlightbackground=C["border"],
+                           highlightcolor=C["accent"])
+        self.pad.pack(fill="x", padx=14, pady=(6, 4))
+        self.pad.bind("<KeyRelease>", lambda e: self._count())
+        r4 = tk.Frame(card, bg=C["asstbg"])
+        r4.pack(fill="x", padx=14, pady=(0, 10))
+        self.pad_cnt = tk.Label(r4, text="0 字", bg=C["asstbg"], fg=C["dim"],
+                                font=F(9))
+        self.pad_cnt.pack(side="left")
+        mk_btn(r4, "复制", self._copy_pad).pack(side="left", padx=(10, 0))
+        mk_btn(r4, "清空", self._clear_pad, "danger").pack(side="left", padx=(5, 0))
+        tk.Label(r4, text="系统语音输入引擎: 点上方按钮唤起, 说话的字直接进这个文本框",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
+
+    def _mk_ent(self, row, width, secret=False):
+        return tk.Entry(row, show="•" if secret else None, bg=C["input"],
+                        fg=C["text"], insertbackground=C["text"], relief="flat",
+                        font=(MONO, 10), width=width, highlightthickness=1,
+                        highlightbackground=C["border"], highlightcolor=C["accent"])
+
+    # ---- 引擎选择/保存/测试 ----
+    def _sel_engine(self, eng, prefill=None):
+        self._eng = eng
+        for key, b in self._eng_btns.items():
+            on = key == eng
+            b.configure(bg=C["accent"] if on else C["input"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
+        if eng == "system":
+            self.ent_base.master.pack_forget()
+            self.ent_key.master.pack_forget()
+            self.eng_note.configure(
+                text="免 key 免配置: 唤起 Windows 语音输入(Win+H), 听到的字直接打进"
+                     "聚焦的输入框 —— 需 Win11 语音输入(部分老系统/个别应用不适用, "
+                     "不灵就换接口引擎).")
+        else:
+            # 表单行回位(before=说明行): 裸 pack 会掉到按钮行下面
+            self.ent_base.master.pack(fill="x", padx=14, pady=2,
+                                      before=self.eng_note)
+            self.ent_key.master.pack(fill="x", padx=14, pady=2,
+                                     before=self.eng_note)
+            if prefill is not None:
+                for ent, key in ((self.ent_base, "base_url"),
+                                 (self.ent_model, "model")):
+                    self._clear_hint(ent)
+                    ent.delete(0, "end")
+                    val = prefill.get(key) or ""
+                    ent.insert(0, val)
+                    ent.configure(fg=C["text"])
+                    if not val:
+                        self._hint(ent, ent._hint)   # 空值回占位
+            if eng == "zhipu" and not self._val(self.ent_base):
+                self._clear_hint(self.ent_base)
+                self.ent_base.insert(0, voice_mod.ZHIPU_ASR_BASE)
+                self.ent_base.configure(fg=C["text"])
+                if not self._val(self.ent_model):
+                    self._clear_hint(self.ent_model)
+                    self.ent_model.insert(0, voice_mod.ZHIPU_ASR_MODEL)
+                    self.ent_model.configure(fg=C["text"])
+            self.eng_note.configure(
+                text=("智谱语音识别, 与「模型」页 glm 家同一端点; key 留空 = 自动用"
+                      "已导入的智谱 key(环境变量优先)." if eng == "zhipu" else
+                      "OpenAI 兼容 /audio/transcriptions —— whisper 类中转站通用, "
+                      "base_url 填到 /v1 这一级."))
+
+    def _sel_as(self, key):
+        self._auto_send = key
+        self._style_as(key)
+
+    def _style_as(self, cur):
+        for key, b in self._as_btns.items():
+            on = key == cur
+            b.configure(bg=C["accent"] if on else C["panel2"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
+
+    def _cfg_from_form(self):
+        engine = "system" if self._eng == "system" else "api"
+        return {"engine": engine,
+                "base_url": self._val(self.ent_base) or voice_mod.ZHIPU_ASR_BASE,
+                "model": self._val(self.ent_model) or voice_mod.ZHIPU_ASR_MODEL,
+                "auto_send": self._auto_send == "on"}
+
+    def _save_cfg(self):
+        cfg = self._cfg_from_form()
+        voice_mod.save_voice_cfg(cfg)
+        key = self._val(self.ent_key)
+        if key:
+            provider_mod.save_key(voice_mod.VOICE_KEY, key)
+        else:
+            provider_mod.delete_key(voice_mod.VOICE_KEY)   # 空语音槽=回落智谱key
+        self.cfg_msg.configure(fg=C["green"],
+                               text="✓ 已保存(聊天窗 🎤 与转写台即刻生效)")
+
+    def _test_engine(self):
+        if self._eng == "system":
+            self.pad.focus_set()
+            voice_mod.launch_system_voice(self.pad)
+            self.cfg_msg.configure(fg=C["dim"],
+                                   text="已唤起系统语音输入 —— 对着麦说话, 字会进下方文本框")
+            return
+        cfg = self._cfg_from_form()
+        if not voice_mod.cfg_ready(cfg):
+            self.cfg_msg.configure(fg=C["yellow"], text="引擎没配全(base_url/型号/key)")
+            return
+        self.cfg_msg.configure(fg=C["dim"], text="录音 3 秒…请说话")
+        self._start_rec(3, cfg, "test")
+
+    # ---- 转写台录音(点击开始/再点结束; api 引擎才走我们的录音) ----
+    def on_rec(self):
+        if self._eng == "system":
+            self.pad.focus_set()
+            voice_mod.launch_system_voice(self.pad)
+            self.rec_stat.configure(text="系统语音输入聆听中(Win+H)…")
+            return
+        if self._rec is not None and self._rec.running:
+            wav = self._rec.stop()
+            if wav is not None:
+                self._transcribe(wav, self._rec_cfg, "pad")
+            return
+        cfg = self._cfg_from_form()
+        if not voice_mod.cfg_ready(cfg):
+            self.rec_stat.configure(text="引擎没配全 —— 先在上面选引擎/存 key")
+            return
+        self._start_rec(60, cfg, "pad")
+
+    def _start_rec(self, max_secs, cfg, target):
+        try:
+            self._rec = voice_mod.MicRecorder(
+                max_secs=max_secs,
+                on_done=lambda w, c=cfg, t=target: self.q.put(
+                    {"kind": "asr_auto", "wav": w, "cfg": c, "target": t}))
+            self._rec_cfg = cfg
+            self._rec.start()
+        except voice_mod.VoiceError as ex:
+            self.rec_stat.configure(text=str(ex))
+            self._rec = None
+            return
+        self._t0 = time.time()
+        self._rec_target = target
+        self.btn_rec.configure(text="■ 结束录音", bg=C["red"], fg="#ffffff",
+                               activebackground="#b91c1c",
+                               activeforeground="#ffffff")
+
+    def _transcribe(self, wav, cfg, target):
+        """转写线程(后台): 结果走队列回 UI, 绝不碰控件."""
+
+        def run():
+            try:
+                text = voice_mod.transcribe(wav, cfg)
+                self.q.put({"kind": "asr", "text": text, "target": target})
+            except Exception as ex:
+                self.q.put({"kind": "asr_err", "err": str(ex)})
+
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---- UI 线程 ----
+    def _drain(self):
+        try:
+            if not self.parent.winfo_exists():
+                return                  # 页已销毁: 停表, 不留僵尸定时器
+        except tk.TclError:
+            return
+        try:
+            while True:
+                msg = self.q.get_nowait()
+                if msg.get("kind") == "asr":
+                    text = msg.get("text") or ""
+                    if msg.get("target") == "test":
+                        self.cfg_msg.configure(fg=C["green"],
+                                               text="✓ 识别: %s" % text[:60])
+                    else:
+                        self.pad.insert("end", ("\n" if self.pad.index("end-1c")
+                                                != "1.0" else "") + text)
+                        self.pad.see("end")
+                        self._count()
+                        self.rec_stat.configure(text="")
+                    self._rec_idle()
+                elif msg.get("kind") == "asr_err":
+                    self.rec_stat.configure(text="✗ %s" % msg.get("err"))
+                    self.cfg_msg.configure(fg=C["red"], text="✗ %s" % msg.get("err"))
+                    self._rec_idle()
+                elif msg.get("kind") == "asr_auto":     # 到点自动收工(cap)
+                    self._transcribe(msg["wav"], msg["cfg"], msg.get("target"))
+                    self.rec_stat.configure(text="转写中…")
+        except queue.Empty:
+            pass
+        if self._rec is not None and self._rec.running:
+            secs = int(time.time() - self._t0)
+            self.rec_stat.configure(text="● 录音中 %d:%02d(到 %d 秒自动截断)"
+                                    % (secs // 60, secs % 60, self._rec.max_secs))
+        self.parent.after(200, self._drain)
+
+    def _rec_idle(self):
+        self.btn_rec.configure(text="🎤 开始录音", bg=C["accent"], fg="#ffffff",
+                               activebackground=C["accent2"],
+                               activeforeground="#ffffff")
+
+    def _count(self):
+        n = len(self.pad.get("1.0", "end").strip())
+        self.pad_cnt.configure(text="%d 字" % n)
+
+    def _copy_pad(self):
+        text = self.pad.get("1.0", "end").rstrip("\n")
+        if not text:
+            return
+        self.parent.clipboard_clear()
+        self.parent.clipboard_append(text)
+        self.rec_stat.configure(text="已复制 %d 字" % len(text))
+
+    def _clear_pad(self):
+        self.pad.delete("1.0", "end")
+        self._count()
+
+
 class AppShell:
     """容器页(M8.1): 左侧模块导航 + 右侧内容区; 聊天=独立窗口(Toplevel, M8.5).
 
@@ -1520,7 +2133,10 @@ class AppShell:
     窗口名带 (1)(2) 区分, 只剩一扇回裸名. 启动不自动弹窗(--resume 例外);
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
-    MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"))
+    MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"),
+               ("factory", "组装厂"), ("track", "试车场"))
+    # 底部组(M11): 贴导航列底边 —— 语音转文字在上, 设置最贴底(用户拍板).
+    BOTTOM_MODULES = (("voice", "语音转文字"), ("settings", "设  置"))
 
     def __init__(self, root: tk.Tk, providers, args):
         self.root = root
@@ -1536,7 +2152,11 @@ class AppShell:
         except Exception:
             pass
         self._build()
-        want = getattr(args, "page", None) or ("chat" if self._pick() else "models")
+        # 启动页链: --page > 设置页的默认启动页 > 有可用家进会话, 没key进模型
+        want = getattr(args, "page", None) or (self.settings.get("ui") or {}).get(
+            "start_page") or ("chat" if self._pick() else "models")
+        if want not in [k for k, _ in self.MODULES + self.BOTTOM_MODULES]:
+            want = "chat" if self._pick() else "models"
         self.show(want)
 
     # ---- 布局 ----
@@ -1557,9 +2177,17 @@ class AppShell:
                           padx=16, pady=8, cursor="hand2")
             b.pack(fill="x", padx=10, pady=3)
             self.nav_btns[key] = b
+        # 底部组: 同一 side="bottom" 里先 pack 者最贴底 → 逆序 pack(设置打底).
+        for key, label in reversed(self.BOTTOM_MODULES):
+            b = tk.Button(nav, text=label, command=lambda k=key: self.show(k),
+                          anchor="w", relief="flat", borderwidth=0,
+                          highlightthickness=0, font=F(11),
+                          padx=16, pady=8, cursor="hand2")
+            b.pack(side="bottom", fill="x", padx=10, pady=3)
+            self.nav_btns[key] = b
         self.nav_foot = tk.Label(nav, text="", bg=C["panel2"], fg=C["dim"],
                                  font=F(9), justify="left", anchor="w", wraplength=150)
-        self.nav_foot.pack(side="bottom", anchor="w", padx=16, pady=(0, 16))
+        self.nav_foot.pack(side="bottom", anchor="w", padx=16, pady=(0, 10))
         self.content = tk.Frame(self.root, bg=C["bg"])
         self.content.pack(side="left", fill="both", expand=True)
         # chat 页(M8.5): 「可调用 agent」条(每项 = 模型名 + ＋按钮) + 引导.
@@ -1568,9 +2196,15 @@ class AppShell:
         # (2026-10-09 修的坑).
         chat_frame = tk.Frame(self.content, bg=C["bg"])
         self.frames["chat"] = chat_frame
-        self.bar_row = tk.Frame(chat_frame, bg=C["bg"])
-        self.bar_row.pack(fill="x", padx=22, pady=(10, 2))
-        self._refresh_bar()                    # 初始就渲染(修: 首屏曾空, 切页才被触发)
+        # 「可调用 agent」条 = AgentBar 通用件(组装厂同款: 按窗宽换行/超行
+        # 悬停展开; 10-10 前是固定每行 4 个, 窄窗被裁)
+        from factory import AgentBar           # 局部 import 免循环
+        self.agentbar = AgentBar(chat_frame, self.available_models,
+                                 self.open_chat, C, F, lab_size=10)
+        self.agentbar.pack(fill="x", padx=22, pady=(10, 2))
+        tk.Label(self.agentbar, text="可调用 agent", bg=C["bg"], fg=C["dim"],
+                 font=F(9)).pack(side="left", padx=(0, 10))
+        self.agentbar.reflow()                 # lead 摆完再排一遍
         self.open_row = tk.Frame(chat_frame, bg=C["bg"])     # 已开窗口列表(点击=置顶)
         self.open_row.pack(fill="x", padx=22, pady=(12, 0))
         self._refresh_open_windows()
@@ -1583,7 +2217,7 @@ class AppShell:
         self._refresh_nav()
 
     def _refresh_nav(self):
-        for key, _ in self.MODULES:
+        for key in self.nav_btns:                 # 顶部组+底部组一起点亮
             on = self.current == key
             self.nav_btns[key].configure(
                 bg=C["accent"] if on else C["panel2"],
@@ -1594,33 +2228,14 @@ class AppShell:
         self.nav_foot.configure(
             text=("未配置模型\n去\"模型\"导入 key" if p is None else ""))
 
-    # ---- 「可调用 agent」条: 模型名(text) + ＋按钮(点击=开一个聊天窗口) ----
+    # ---- 「可调用 agent」条(AgentBar 通用件): 名单变了重排即重建格子 ----
+    @property
+    def _bar_btns(self):
+        """活引用: 重排会重建按钮, 快照会变僵尸(实测 invoke 报 invalid command)."""
+        return self.agentbar.btns
+
     def _refresh_bar(self):
-        for w in self.bar_row.winfo_children():
-            w.destroy()
-        self._bar_btns = {}
-        row = tk.Frame(self.bar_row, bg=C["bg"])
-        row.pack(anchor="w", pady=(2, 0))
-        tk.Label(row, text="可调用 agent", bg=C["bg"], fg=C["dim"],
-                 font=F(9)).pack(side="left", padx=(0, 10))
-        n = 0
-        for m in self.available_models():
-            if n and n % 4 == 0:               # 每行 4 个(模型多时自动折行)
-                row = tk.Frame(self.bar_row, bg=C["bg"])
-                row.pack(anchor="w", pady=(2, 0))
-            n += 1
-            cell = tk.Frame(row, bg=C["bg"])
-            cell.pack(side="left", padx=(0, 14))
-            tk.Label(cell, text=m["label"], bg=C["bg"], fg=C["text"],
-                     font=F(10)).pack(side="left")
-            b = tk.Button(cell, text="＋", relief="flat", borderwidth=0,
-                          highlightthickness=0, font=F(10, "bold"),
-                          padx=7, pady=0, cursor="hand2",
-                          bg=C["accent"], fg="#ffffff",
-                          activebackground=C["accent2"], activeforeground="#ffffff",
-                          command=lambda l=m["label"]: self.open_chat(l))
-            b.pack(side="left", padx=(5, 0))
-            self._bar_btns[m["label"]] = b
+        self.agentbar.reflow()
 
     # ---- 模块切换 ----
     def show(self, mod):
@@ -1646,6 +2261,35 @@ class AppShell:
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.panel = MemoryLibPanel(fr, on_change=self.refresh_memcols)
             self.frames["memlib"] = fr
+        if mod == "voice":      # 语音转文字页(M11): 每次进重建(引擎/表单随配置刷)
+            old = self.frames.pop("voice", None)
+            if old is not None:
+                old.destroy()
+            sf = ScrollFrame(self.content)
+            sf.panel = VoicePanel(sf.inner)
+            self.frames["voice"] = sf
+        if mod == "settings":   # 设置页(M11): 每次进重建
+            old = self.frames.pop("settings", None)
+            if old is not None:
+                old.destroy()
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.panel = SettingsPanel(fr)
+            self.frames["settings"] = fr
+        if mod == "factory":    # 组装厂(M10): agent 可视化拼接编辑器(节点/连线/prompt)
+            old = self.frames.pop("factory", None)
+            if old is not None:
+                old.destroy()
+            import factory as factory_mod
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.editor = factory_mod.FactoryEditor(fr, agents_fn=self.available_models,
+                                                  theme={"C": C, "F": F})
+            self.frames["factory"] = fr
+        if mod == "track":      # 试车场: 规格未定, 占位
+            old = self.frames.pop("track", None)
+            if old is not None:
+                old.destroy()
+            fr = self._stub_page(mod)
+            self.frames["track"] = fr
         fr = self.frames[mod]
         fr.pack(fill="both", expand=True)
         self._refresh_nav()
@@ -1735,7 +2379,9 @@ class AppShell:
                        perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
                        knobs=at_mod._collect_knobs(self.args),
                        resume=resume, mode="frontend", stream=True,
-                       auto_memory=True)   # M9.3: 轮末自动记忆(用户拍板默认开)
+                       # M9.3 轮末自动记忆默认开; 设置页可关(settings.json chat 节)
+                       auto_memory=(provider_mod.load_settings()
+                                    .get("chat") or {}).get("auto_memory", True))
         app.attach_mcp()
         key = (label, self._next_chat_no(label))
         top = tk.Toplevel(self.root)
@@ -1803,6 +2449,18 @@ class AppShell:
             except Exception:
                 pass
 
+    def _stub_page(self, mod):
+        """占位页(试车场): 只挂导航+牌子, 内容等规格."""
+        titles = {"factory": "组装厂", "track": "试车场"}
+        fr = tk.Frame(self.content, bg=C["bg"])
+        head = tk.Frame(fr, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text=titles[mod], bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(fr, text="本模块规划中 —— 内容待定, 什么时候有规格什么时候动工.",
+                 bg=C["bg"], fg=C["dim"], font=F(10)).pack(anchor="w", padx=30)
+        return fr
+
     # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):
         """可调用 agent = 官方家(有 key: 默认档+自增档) + 中转站条目. label = 家/型号.
@@ -1869,7 +2527,9 @@ def main(argv=None):
     ap.add_argument("--model", help="覆盖默认型号")
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
-    ap.add_argument("--page", choices=["chat", "models", "memlib"],
+    ap.add_argument("--page",
+                    choices=["chat", "models", "memlib", "factory", "track",
+                             "voice", "settings"],
                     help="启动进哪页(默认: 有可用家进会话, 没 key 进模型页)")
     ap.add_argument("--yes", action="store_true", help="默认放行写/执行")
     ap.add_argument("--effort")

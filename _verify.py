@@ -701,6 +701,88 @@ def memory_digest_selfcheck() -> list:
     return checks
 
 
+# ------ Factory self-check (M10 组装厂数据模型) ------
+def factory_selfcheck() -> list:
+    """节点/连线模型: id 自增, 自环与重复边拒绝, 环检测, dict 往返+_键剥落,
+    落盘/读回/名字清洗/覆写留 bak."""
+    import factory as fac
+    checks = []
+    fm = fac.FlowModel("测试流")
+    a = fm.add_node("glm/glm-5.2", 10, 20, label="规划", in_p="入指令", out_p="出指令")
+    b = fm.add_node("deepseek/deepseek-chat", 200, 20)
+    c = fm.add_node("qwen/qwen-max", 400, 20)
+    checks.append(("factory:节点id自增", [a["id"], b["id"], c["id"]] == ["n1", "n2", "n3"], ""))
+    e1 = fm.add_edge(a["id"], b["id"], prompt="翻译成英文")
+    checks.append(("factory:连线prompt+自环/重复拒绝",
+                   e1 is not None and fm.add_edge(a["id"], a["id"]) is None
+                   and fm.add_edge(a["id"], b["id"]) is None, ""))
+    fm.add_edge(b["id"], c["id"])
+    fm.add_edge(c["id"], a["id"])
+    cyc = fm.find_cycle()
+    checks.append(("factory:环检测", len(cyc) == 3 and set(cyc) == {"n1", "n2", "n3"},
+                   str(cyc)))
+    d = fm.to_dict()
+    a["_items"] = ["画布私有"]                     # 画布键不落盘
+    fm2 = fac.FlowModel()
+    fm2.load_dict(d)
+    fm3 = fac.FlowModel()
+    fm3.load_dict(d)                               # seq 探针用一次性实例, 别污染 fm2
+    checks.append(("factory:dict往返+_键剥落+seq续增",
+                   fm2.name == "测试流" and len(fm2.nodes) == 3 and len(fm2.edges) == 3
+                   and fm2.node("n1")["in_p"] == "入指令"
+                   and "_items" not in fm2.node("n1")
+                   and fm3.add_node("新", 0, 0)["id"] == "n7", ""))  # 计数器节点/边共享: n1-3+e4-6
+    fm.remove_node(b["id"])                        # 删节点级联删边(剩 c→a)
+    checks.append(("factory:删节点级联删边",
+                   len(fm.nodes) == 2 and len(fm.edges) == 1
+                   and fm.edges[0]["from"] == c["id"]
+                   and fm.edges[0]["to"] == a["id"], ""))
+    old = fac.FLOW_DIR
+    dtemp = tempfile.mkdtemp(prefix="at_v_fac_")
+    try:
+        fi = fm3.add_node("", 0, 0, kind="input", label="输入1")
+        fo = fm3.add_node("", 0, 0, kind="output", label="输出1")
+        ag = fm3.node("n1")
+        checks.append(("factory:输入块只出/输出块只进",
+                       fm3.add_edge(fo["id"], ag["id"]) is None
+                       and fm3.add_edge(ag["id"], fi["id"]) is None
+                       and fm3.add_edge(fi["id"], ag["id"]) is not None
+                       and fm3.add_edge(ag["id"], fo["id"]) is not None, ""))
+        d2 = fm3.to_dict()
+        d2["settings"] = {"rounds": 7}
+        fm4 = fac.FlowModel()
+        fm4.load_dict(d2)
+        fm5 = fac.FlowModel()
+        fm5.load_dict({"name": "旧档", "nodes": [{"id": "n1", "agent": "a",
+                                                 "x": 0, "y": 0}]})
+        checks.append(("factory:设置默认合并+旧档kind补全",
+                       fm4.settings["rounds"] == 7
+                       and fm4.settings["time_limit_s"] == 300
+                       and fm4.settings["node_max_iters"] == 8
+                       and fm4.settings["parallel"] is False
+                       and fm5.nodes[0].get("kind") == "agent"
+                       and fm5.settings == fac.DEFAULT_SETTINGS,
+                       str(fm4.settings)))
+        fac.FLOW_DIR = dtemp
+        t = fac.save_flow(fm2)
+        r = fac.load_flow("测试流")
+        bad = fac.save_flow(fac.FlowModel("坏/名:字"))
+        import glob as _g
+        checks.append(("factory:落盘读回+名字清洗+清单",
+                       t == "测试流" and r is not None and len(r.nodes) == 3
+                       and r.node("n2")["agent"] == "deepseek/deepseek-chat"
+                       and bad == "坏名字"
+                       and [f["name"] for f in fac.list_flows()] == ["坏名字", "测试流"],
+                       str([f["name"] for f in fac.list_flows()])))
+        fac.save_flow(fm2)
+        checks.append(("factory:覆写留bak",
+                       bool(_g.glob(os.path.join(dtemp, "测试流.json.bak*"))), ""))
+    finally:
+        fac.FLOW_DIR = old
+        shutil.rmtree(dtemp, ignore_errors=True)
+    return checks
+
+
 # ------ Runlab self-check (M7) ------
 def runlab_selfcheck() -> list:
     """批跑器: 格数=任务×reps, 每格独立沙箱/trace, summary 字段齐, 单格崩不烧批."""
@@ -890,6 +972,12 @@ def main(argv):
 
     print("== 轮末自动记忆自检 (M9.3) ==")
     for name, ok, detail in memory_digest_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 组装厂数据模型自检 (M10) ==")
+    for name, ok, detail in factory_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

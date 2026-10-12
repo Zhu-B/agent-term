@@ -10,6 +10,8 @@ FakeProvider(/models 打桩) 驱动五段:
      序号 (1)(2) 追踪)→备注/专用 key(同模型多 api)→设默认(全程备份/恢复
      models.json 与 settings.json)
   6. 记忆卡(M9): 新建→列显→点卡注入(打桩确认)→已读样式→memory_read 事件同源
+  8. M11 语音/设置: 导航底部组(设置贴底)+两页配置往返+聊天窗🎤
+     (录音/转写/Win+H 全打桩 —— 冒烟不真录不联网不弹系统键)
 """
 from __future__ import annotations
 
@@ -286,11 +288,14 @@ def main():
     args = ap_mod.Namespace(cwd=BASE, yes=False, provider=None, model=None,
                             effort=None, temperature=None, top_p=None,
                             max_tokens=None, knob=None, resume=False, page=None)
-    models_before = pm.load_models()
+    models_before = [m for m in pm.load_models()
+                     if m.get("provider") != "fake"]   # 自愈: 上次被杀泄漏的假条目
+    pm.save_models(models_before)
     s_path = pm.SETTINGS_STORE
     s_existed = os.path.exists(s_path)
     s_before = open(s_path, encoding="utf-8").read() if s_existed else None
     root5 = tk.Tk()
+    root5.geometry("1160x800")   # 固定窗宽(自动定尺寸根+折行条=宽度自激振荡温床)
     try:
         shell = fe.AppShell(root5, prov, args)
 
@@ -302,6 +307,64 @@ def main():
 
         pump5()
         assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
+        # 导航五模块+底部组(M11 语音转文字/设置): 可切换不崩
+        if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "track",
+                                   "voice", "settings"}:
+            print("PANEL SMOKE FAIL(5) 导航模块缺失: %r" % sorted(shell.nav_btns))
+            return 1
+        shell.show("factory")
+        pump5(10)
+        ed = getattr(shell.frames["factory"], "editor", None)
+        if ed is None or not shell.frames["factory"].winfo_ismapped():
+            print("PANEL SMOKE FAIL(5) 组装厂编辑器未显示")
+            return 1
+        import factory as fac_mod
+        fac_old = fac_mod.FLOW_DIR
+        fac_mod.FLOW_DIR = tempfile.mkdtemp(prefix="at_smoke_fac_")
+        try:
+            ed._add_agent_node("fake/m0")
+            ed._add_agent_node("fake/m1")
+            ed.fm.nodes[1]["in_p"] = "进这个agent前先改写"
+            e = ed.fm.add_edge(ed.fm.nodes[0]["id"], ed.fm.nodes[1]["id"],
+                               prompt="过线指令")
+            ed._render_all()
+            pump5(5)
+            if e is None or len(ed.cv.find_all()) < 8:
+                print("PANEL SMOKE FAIL(5) 画布上没有节点/连线")
+                return 1
+            ed.name_var.set("冒烟流水线")
+            ed._save()
+            r = fac_mod.load_flow("冒烟流水线")
+            if (r is None or len(r.nodes) != 2 or len(r.edges) != 1
+                    or r.edges[0]["prompt"] != "过线指令"
+                    or r.nodes[1]["in_p"] != "进这个agent前先改写"):
+                print("PANEL SMOKE FAIL(5) 组装厂保存/读回往返失败")
+                return 1
+            # 输入/输出接口块 + 全局设置(M10.1)
+            ed._add_input_node()
+            ed._add_output_node()
+            ag1 = ed.fm.nodes[0]
+            fin = next(x for x in ed.fm.nodes if x.get("kind") == "input")
+            fout = next(x for x in ed.fm.nodes if x.get("kind") == "output")
+            fin["text"] = "起点文本"
+            ed.fm.settings["rounds"] = 5
+            ok_chain = (ed.fm.add_edge(fout["id"], ag1["id"]) is None
+                        and ed.fm.add_edge(ag1["id"], fin["id"]) is None
+                        and ed.fm.add_edge(fin["id"], ag1["id"]) is not None
+                        and ed.fm.add_edge(ag1["id"], fout["id"]) is not None)
+            ed._select(("node", fin["id"]))
+            pump5(5)
+            side_txt = " ".join(str(w.cget("text")) for w in ed.side.winfo_children()
+                                if isinstance(w, tk.Label))
+            if not ok_chain or "输入内容" not in side_txt:
+                print("PANEL SMOKE FAIL(5) 输入/输出块或属性面板异常: %r" % side_txt[:80])
+                return 1
+        finally:
+            fac_mod.FLOW_DIR = fac_old
+        shell.show("track")
+        pump5(10)
+        shell.show("chat")
+        pump5(10)
         assert shell._bar_btns, "初始「可调用 agent」条未渲染"
         shell._bar_btns["fake/m0"].invoke()    # 点 ＋ 开窗(完整链路)
         pump5(10)
@@ -653,7 +716,207 @@ def main():
         mem7.MEM_DIR = mem_old
         root7.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡)")
+    # ---- 8) M11 语音/设置: 导航底部组(设置贴底) + 两页配置往返 + 聊天窗🎤 ----
+    #         录音/转写/Win+H 全打桩: 冒烟只验 UI 线路, 不真录不真发系统键不联网 ----
+    import argparse as ap8
+    import voice as v8
+    root8 = tk.Tk()
+    root8.geometry("1160x800")
+    s_path8, k_path8 = pm.SETTINGS_STORE, pm.KEY_STORE
+    s_ex8 = os.path.exists(s_path8)
+    s_bak8 = open(s_path8, encoding="utf-8").read() if s_ex8 else None
+    k_ex8 = os.path.exists(k_path8)
+    k_bak8 = open(k_path8, encoding="utf-8").read() if k_ex8 else None
+    real_rec8, real_asr8 = v8.MicRecorder, v8.transcribe
+    real_launch8, real_dismiss8 = v8.launch_system_voice, v8.dismiss_system_voice
+
+    class FakeRec8:
+        def __init__(self, rate=16000, max_secs=60, on_done=None):
+            self.max_secs, self.on_done, self._run = max_secs, on_done, False
+
+        def start(self):
+            self._run = True
+
+        def stop(self):
+            self._run = False
+            return b"RIFFfake-wav-bytes"
+
+        def cancel(self):
+            self._run = False
+
+        @property
+        def running(self):
+            return self._run
+
+    try:
+        # 启动页偏好(M11): settings ui.start_page 在建壳前生效
+        pm.save_settings({"ui": {"start_page": "memlib"}})
+        prov8 = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
+                "model": "m0", "key_env": "FAKE_API_KEY_8"})}
+        prov8["fake"].key = "sk-test"
+        prov8["fake"].available = True
+        args8 = ap8.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                              effort=None, temperature=None, top_p=None,
+                              max_tokens=None, knob=None, resume=False, page=None)
+        shell8 = fe.AppShell(root8, prov8, args8)
+
+        def pump8(n=25):
+            for _ in range(n):
+                root8.update_idletasks()
+                root8.update()
+                time.sleep(0.03)
+
+        pump8()
+        if shell8.current != "memlib":
+            print("PANEL SMOKE FAIL(8) 启动页偏好未生效: %s" % shell8.current)
+            return 1
+        # 8a) 底部组贴底: 设置 = 全导航最下, 语音转文字 = 倒数第二
+        ys8 = {k: b.winfo_rooty() for k, b in shell8.nav_btns.items()}
+        if ys8["settings"] != max(ys8.values()) or \
+                ys8["voice"] != sorted(ys8.values())[-2]:
+            print("PANEL SMOKE FAIL(8) 底部组没贴底: %r" % ys8)
+            return 1
+        # 8b) 设置页: 点选即存(启动页/自动记忆两节)
+        shell8.show("settings")
+        pump8(10)
+        p8s = shell8.frames["settings"].panel
+        if not isinstance(p8s, fe.SettingsPanel):
+            print("PANEL SMOKE FAIL(8) 设置页未挂 Panel")
+            return 1
+
+        def click8(root_w, text):
+            for ch in root_w.winfo_children():
+                try:
+                    if ch.cget("text") == text:
+                        return ch
+                except Exception:
+                    pass
+                deep = click8(ch, text)
+                if deep is not None:
+                    return deep
+            return None
+
+        b8 = click8(shell8.frames["settings"], "忆库")   # 启动页 pill: 预置=忆库
+        if b8 is None or str(b8.cget("bg")) != fe.C["accent"]:
+            print("PANEL SMOKE FAIL(8) 启动页当前项没点亮")
+            return 1
+        click8(shell8.frames["settings"], "模型").invoke()
+        pump8(5)
+        if (pm.load_settings().get("ui") or {}).get("start_page") != "models":
+            print("PANEL SMOKE FAIL(8) 启动页选择未落盘: %r" % pm.load_settings())
+            return 1
+        click8(shell8.frames["settings"], "关").invoke()      # 自动记忆 pill
+        pump8(5)
+        if (pm.load_settings().get("chat") or {}).get("auto_memory") is not False:
+            print("PANEL SMOKE FAIL(8) 自动记忆开关未落盘")
+            return 1
+        # 8c) 语音页: 引擎 pills + 表单 + 保存往返(engine/base/model/语音 key 槽)
+        shell8.show("voice")
+        pump8(10)
+        vp = shell8.frames["voice"].panel
+        if not isinstance(vp, fe.VoicePanel) or vp._eng != "system":
+            print("PANEL SMOKE FAIL(8) 语音页/默认引擎异常: %r" % getattr(vp, "_eng", None))
+            return 1
+        click8(shell8.frames["voice"], "自定义接口").invoke()
+        pump8(5)
+        if vp._eng != "custom" or vp.ent_base.master.winfo_manager() != "pack":
+            print("PANEL SMOKE FAIL(8) 自定义引擎表单未现身")
+            return 1
+        vp._clear_hint(vp.ent_base)
+        vp.ent_base.delete(0, "end")
+        vp.ent_base.insert(0, "https://relay.example/v1")
+        vp._clear_hint(vp.ent_model)
+        vp.ent_model.delete(0, "end")
+        vp.ent_model.insert(0, "whisper-1")
+        vp._clear_hint(vp.ent_key)
+        vp.ent_key.delete(0, "end")
+        vp.ent_key.insert(0, "sk-voice-test")
+        click8(shell8.frames["voice"], "保存引擎配置").invoke()
+        pump8(5)
+        cfg8 = v8.load_voice_cfg()
+        if (cfg8.get("engine") != "api"
+                or cfg8.get("base_url") != "https://relay.example/v1"
+                or cfg8.get("model") != "whisper-1"
+                or pm.load_key_store().get(v8.VOICE_KEY) != "sk-voice-test"):
+            print("PANEL SMOKE FAIL(8) 引擎/key 保存往返失败: %r" % cfg8)
+            return 1
+        vp._clear_hint(vp.ent_key)                             # 清 key 再存 = 删槽
+        vp.ent_key.delete(0, "end")
+        click8(shell8.frames["voice"], "保存引擎配置").invoke()
+        pump8(5)
+        if v8.VOICE_KEY in pm.load_key_store():
+            print("PANEL SMOKE FAIL(8) 空 key 未清语音槽")
+            return 1
+        # 8d) 聊天窗🎤: api 引擎全流(打桩) + Esc 取消 + auto_send + 系统引擎开关
+        v8.MicRecorder = FakeRec8                               # 打桩: 不真录
+        v8.transcribe = lambda w, c, timeout=90: "冒烟转写文本"
+        v8.launch_system_voice = lambda w: True                 # 打桩: 不真发 Win+H
+        v8.dismiss_system_voice = lambda: True
+        shell8.open_chat("fake/m0")
+        pump8(10)
+        pan8 = shell8.chats.get(("fake/m0", 1))
+        if pan8 is None:
+            print("PANEL SMOKE FAIL(8) 未开聊天窗")
+            return 1
+        if sys.platform == "win32" and pan8.btn_mic is None:
+            print("PANEL SMOKE FAIL(8) 聊天窗没有 🎤 按钮")
+            return 1
+        pm.save_key(v8.VOICE_KEY, "sk-voice-test")              # api 引擎就绪态
+        pan8.on_mic()                                           # 起"录"
+        if pan8._mic_state != "rec" or not pan8._mic.running:
+            print("PANEL SMOKE FAIL(8) 🎤 未进入录音态: %s" % pan8._mic_state)
+            return 1
+        pan8.on_mic()                                           # 收工 → 转写(打桩)
+        pump8(15)
+        if pan8._mic_state != "idle" or "冒烟转写文本" not in pan8.input.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(8) 转写文本没进输入框: state=%s" % pan8._mic_state)
+            return 1
+        pan8._mic_cancel_ev()                                   # Esc 丢弃路径
+        pan8.on_mic()
+        pan8._mic_cancel_ev()
+        pump8(10)
+        if pan8._mic_state != "idle" or pan8.input.get("1.0", "end").count("冒烟") != 1:
+            print("PANEL SMOKE FAIL(8) Esc 取消后仍交付: %s" % pan8._mic_state)
+            return 1
+        sent8 = []
+        real_send8 = pan8.on_send
+        pan8.on_send = lambda: sent8.append(1)                  # auto_send 断言
+        cfg8["auto_send"] = True
+        v8.save_voice_cfg(cfg8)
+        pan8.on_mic()
+        pan8.on_mic()
+        pump8(15)
+        pan8.on_send = real_send8
+        if pan8._mic_state != "idle" or len(sent8) != 1:
+            print("PANEL SMOKE FAIL(8) auto_send 未直发: %d" % len(sent8))
+            return 1
+        v8.save_voice_cfg({"engine": "system"})                 # 系统引擎: 开/收
+        pan8.on_mic()
+        pump8(5)
+        if pan8._mic_state != "sys":
+            print("PANEL SMOKE FAIL(8) 系统引擎未入 sys 态: %s" % pan8._mic_state)
+            return 1
+        pan8.on_mic()
+        pump8(5)
+        if pan8._mic_state != "idle":
+            print("PANEL SMOKE FAIL(8) 系统引擎未收起: %s" % pan8._mic_state)
+            return 1
+        shell8._close_chat(("fake/m0", 1))
+        pump8(5)
+    finally:
+        v8.MicRecorder, v8.transcribe = real_rec8, real_asr8
+        v8.launch_system_voice, v8.dismiss_system_voice = real_launch8, real_dismiss8
+        if s_bak8 is not None:
+            open(s_path8, "w", encoding="utf-8").write(s_bak8)
+        elif os.path.exists(s_path8):
+            os.remove(s_path8)
+        if k_bak8 is not None:
+            open(k_path8, "w", encoding="utf-8").write(k_bak8)
+        elif os.path.exists(k_path8):
+            os.remove(k_path8)
+        root8.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置)")
     return 0
 
 

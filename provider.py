@@ -96,12 +96,17 @@ def load_settings() -> dict:
 
 def set_default_model(provider: str, model: str) -> None:
     """把 (家, 型号) 设为用户默认: 家成为优先选家, 型号为该家默认档."""
-    os.makedirs(os.path.dirname(SETTINGS_STORE), exist_ok=True)
     s = load_settings()
     s["preferred_provider"] = provider
     s.setdefault("defaults", {})[provider] = model
+    save_settings(s)
+
+
+def save_settings(data: dict) -> None:
+    """整份 settings.json 落盘(M8.4 起设置项渐多, 统一出口; 只写仓库外)."""
+    os.makedirs(os.path.dirname(SETTINGS_STORE), exist_ok=True)
     with open(SETTINGS_STORE, "w", encoding="utf-8") as f:
-        json.dump(s, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
 
 def load_models() -> list:

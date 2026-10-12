@@ -809,6 +809,15 @@ def main():
         if (pm.load_settings().get("ui") or {}).get("start_page") != "models":
             print("PANEL SMOKE FAIL(8) 启动页选择未落盘: %r" % pm.load_settings())
             return 1
+        b8f = click8(shell8.frames["settings"], "组装厂")   # 启动页清单含组装厂
+        if b8f is None:
+            print("PANEL SMOKE FAIL(8) 启动页缺「组装厂」pill")
+            return 1
+        b8f.invoke()
+        pump8(5)
+        if (pm.load_settings().get("ui") or {}).get("start_page") != "factory":
+            print("PANEL SMOKE FAIL(8) 组装厂启动页未落盘: %r" % pm.load_settings())
+            return 1
         click8(shell8.frames["settings"], "关").invoke()      # 自动记忆 pill
         pump8(5)
         if (pm.load_settings().get("chat") or {}).get("auto_memory") is not False:

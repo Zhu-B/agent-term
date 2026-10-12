@@ -1689,8 +1689,9 @@ class SettingsPanel:
     语音转文字的引擎/key 配置在「语音转文字」页 —— 那是功能页; 这里只放跨模块
     偏好, 以后新设置项往这里加节."""
 
-    START_PAGES = (("chat", "会话"), ("models", "模型"),
-                   ("voice", "语音转文字"), ("memlib", "忆库"))
+    # 顺序=导航列顺序(会话/模型/忆库/组装厂, 底部组语音...) —— 与左栏所见一致
+    START_PAGES = (("chat", "会话"), ("models", "模型"), ("memlib", "忆库"),
+                   ("factory", "组装厂"), ("voice", "语音转文字"))
     ON_OFF = (("on", "开"), ("off", "关"))
 
     def __init__(self, parent):

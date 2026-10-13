@@ -17,6 +17,7 @@ AGENT.md 约定(三级, 对齐 CLAUDE.md 的加载语义):
 from __future__ import annotations
 
 import os
+import sys
 import time
 
 AGENT_MD_NAME = "agent.md"            # 比较用小写(Windows 文件系统大小写不敏感)
@@ -27,7 +28,7 @@ TOTAL_CAP = 32000                    # 全部 AGENT.md 合计上限
 # 通用行为准则: 承袭 M2 极简版里经真 key E2E 验证过的规则(工具核实/报错换姿势/
 # 权限拒绝不重试/OCR噪声提炼/信息不足明说), 补 todo 约定与路径写法。
 BASE_RULES = """\
-你是 agent-term — 运行在 Windows 终端里的 agent, 帮用户完成真实任务.
+你是 agent-term — 在用户机器上运行的终端 agent, 帮用户完成真实任务.
 
 行为准则:
 - 事实用工具核实, 不凭记忆猜; 工具报错就按报错说明换姿势重试.
@@ -118,18 +119,23 @@ def tool_inventory(registry) -> str:
 
 
 def build_sysprompt(cwd, registry=None, provider="", model="",
-                    agent_md=None, today=None) -> str:
-    """装配完整系统提示词. 纯参数: 环境与时间由调用方喂(可测性)."""
+                    agent_md=None, today=None, os_name=None) -> str:
+    """装配完整系统提示词. 纯参数: 环境与时间由调用方喂(可测性);
+    os_name 不喂 = 按本机判定(windows/macos/linux, Mac 同事机实测引出)."""
     parts = [BASE_RULES]
 
+    win = (os_name == "windows") if os_name else (sys.platform == "win32")
+    mac = (os_name == "macos") if os_name else (sys.platform == "darwin")
     cwd_fwd = os.path.abspath(cwd).replace("\\", "/")
     parts.append("\n".join([
         "# 环境",
-        "- 操作系统: Windows (bash 工具走 Git Bash, POSIX 语法)",
+        "- 操作系统: Windows (bash 工具走 Git Bash, POSIX 语法)" if win
+        else "- 操作系统: %s (POSIX)" % ("macOS" if mac else "Linux"),
         "- 工作目录: %s" % cwd_fwd,
         "- 日期: %s" % (today or time.strftime("%Y-%m-%d")),
         "- 本次模型: %s/%s" % (provider or "?", model or "?"),
-        "- Windows 路径在 bash 里必须写正斜杠: C:/Users/... 或 /c/Users/...",
+        "- Windows 路径在 bash 里必须写正斜杠: C:/Users/... 或 /c/Users/..." if win
+        else "- 路径用正斜杠 /; shell 是 POSIX(macOS 自带 bash 3.2 够用)",
     ]))
 
     if agent_md:

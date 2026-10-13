@@ -212,7 +212,10 @@ class SessionPanel:
         self.primary_label = "%s/%s" % (app.provider.name, app.provider.model)
         self._disable_drop = None
         self._platform_gen = None   # M13.2: 挂起中的 platform 生成({"ev","dr","fr","no_place"})
-        if isinstance(parent, tk.Toplevel):     # 聊天窗: 文件拖放(M9.2, 仅 Windows)
+        if isinstance(parent, tk.Toplevel) and sys.platform == "win32":
+            # 聊天窗: 文件拖放 + OS 层回车兜底(M9.2/M9.4) —— 全是 Windows ctypes,
+            # dropfiles 模块顶层就摸 windll/wintypes, Mac/Linux 上根本 import 不了;
+            # 非 Windows 走 Tk 原生 <<Paste>>/Enter 绑定, 零损失
             import dropfiles
             self._disable_drop = dropfiles.enable_drop(parent, self._on_drop_files)
             self._disable_enter = dropfiles.watch_enter(parent, self._os_enter_cb)
@@ -762,6 +765,8 @@ class SessionPanel:
     def _on_paste(self, event):
         """Ctrl+V: 剪贴板里是复制的文件(CF_HDROP) → 插入路径(与拖放同款处理);
         是普通文本 → 返回 None 走 Tk 默认粘贴."""
+        if sys.platform != "win32":
+            return None          # CF_HDROP 是 Windows 剪贴板格式; Mac/Linux 走默认粘贴
         import dropfiles
         files = dropfiles.clipboard_files()
         if not files:

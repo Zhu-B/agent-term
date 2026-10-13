@@ -334,6 +334,7 @@ wechat-eye 环境要求：Windows 自带 PowerShell；OCR 走系统引擎**需�
 ## 环境备注
 
 - Windows 11 + Python 3.13 首要测试环境；代码保持 POSIX 可移植。
+- **macOS**：用 [python.org](https://www.python.org/downloads/) 的 Python 3.13（自带 tkinter；Homebrew 装的 python 多数没带 Tk，会起不来窗口）。入口把 `python` 换成 `python3`：`python3 frontend.py` 开图形界面、`python3 at.py` 进终端；key 照常（界面「模型」页导入，或 `export DEEPSEEK_API_KEY=...`）。Mac 上**自动跳过、不影响其余功能**的：微信 MCP（清单里声明仅 Windows，启动时会打一行"跳过"）、聊天窗文件拖放与 IME 回车兜底（Windows 专属处理，Mac 走系统原生，Enter 发送照常）、🎤 语音（引擎是 Windows 的 Win+H，录音组件在非 Windows 下是桩）。回归 golden 以 Windows 输出为基线，在 Mac 上跑 `_verify.py` 若有平台差异属预期。
 - bash 工具选型：PATH 里的**真 bash**（Git Bash 优先）→ cmd.exe；**跳过 WSL 启动器**（Store 版 WSL 的 bash.exe 会让工具跑进 /mnt 世界）。
 - 子进程一律 `stdin=DEVNULL`；控制台输出 utf-8 严格解码失败回退 gb18030，行尾统一 LF。
 - 仓库为私有库；国内直连 github.com 间歇性 reset，clone/push 失败重试几次即可（顽固时 `git config http.version HTTP/1.1`）。

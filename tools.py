@@ -160,6 +160,8 @@ def _find_bash():
     ②同目录躺着 wsl.exe(Store 版 WSL 装在 Program Files\\WSL, 目录名不一定在
     名单里). 同事机实测漏网后果: bash 工具整个跑进 /mnt 世界, 与 Windows 侧的
     cwd/路径互相不可达, powershell 也不在 WSL PATH —— 宁可退 cmd.exe 也不用它."""
+    if os.name != "nt":     # macOS/Linux: PATH 里的 bash 就是真 bash(无 .exe 后缀)
+        return shutil.which("bash") or shutil.which("sh")
     for dir_ in os.environ.get("PATH", "").split(os.pathsep):
         if not dir_:
             continue

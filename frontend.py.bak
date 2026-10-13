@@ -294,6 +294,8 @@ class SessionPanel:
         self.shell = shell          # AppShell(多模型工厂); None=单模型模式(测试)
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self._auto_streak = 0     # M15.1: 自动继续连发计数(用户发话即清零)
+        self._awaiting_card = False   # M15.1: 卡在等确认(状态栏换"等你确认")
         self._streamed = False    # M6: 本响应的增量已渲染过(llm_response 不重打正文)
         # M9.4 OS 层回车兜底: 本机 IME+Tk Text 会把 Enter 在 Tk 内部整个吞掉
         # (绑定零触发), wndproc 只入队 → _drain 消费; 与 <Return> 绑定 250ms 去重
@@ -327,7 +329,7 @@ class SessionPanel:
         head.pack(fill="x", padx=22, pady=(14, 4))
         tk.Label(head, text="◆", bg=C["bg"], fg=C["accent"],
                  font=F(13, "bold")).pack(side="left")
-        tk.Label(head, text=" agent-term", bg=C["bg"], fg=C["text"],
+        tk.Label(head, text=" 忒修斯", bg=C["bg"], fg=C["text"],
                  font=F(13, "bold")).pack(side="left")
         self.meta = tk.Label(head, text="…", bg=C["bg"], fg=C["dim"], font=F(9))
         self.meta.pack(side="left", padx=(10, 0), pady=(4, 0))
@@ -890,7 +892,7 @@ class SessionPanel:
 
     def _render(self, ev):
         if ev.get("type") == "_busy_off":   # 内部信号: worker 收工(经队列=不跨线程碰控件)
-            return self._render_busy_off()
+            return self._render_busy_off(ev)
         if ev.get("type") == "_voice_auto":   # M11: 60 秒 cap 到点, 录音线程交付
             if self._mic_state == "rec":
                 self._mic_set("asr")
@@ -1034,6 +1036,9 @@ class SessionPanel:
                                  % "」「".join(ev["near"]), "dim")
                 if ev.get("overwritten"):     # M13.6: 覆盖附可撤回操作条(用户拍板)
                     self._overwrite_undo_row(ev["title"])
+                # M15.1(用户反馈): 本窗里生成的卡 = agent 显然已知道内容 —— 直接
+                # 标已读, 左栏以"✓ 已插入"样式呈现(事件只到生成它的这条会话总线)
+                self._read_cards.add(ev["title"])
                 if self.shell is not None:    # 广播: 所有窗的卡列都看得见新卡
                     self.shell.refresh_memcols()
                 else:
@@ -1102,8 +1107,12 @@ class SessionPanel:
 
     def _tick_status(self):
         if self.busy:
-            secs = int(time.time() - getattr(self, "_busy_t0", time.time()))
-            self.status.configure(text="● 工作中 %ds" % secs, fg=C["accent"])
+            if getattr(self, "_awaiting_card", False):   # M15.1: 有卡在等你, 说清楚
+                self.status.configure(text="● 等你确认", fg=C["accent"])
+            else:
+                secs = int(time.time() - getattr(self, "_busy_t0", time.time()))
+                self.status.configure(text="● 工作中 %ds" % secs,
+                                      fg=C["accent"])
         else:
             self.status.configure(text="● 空闲", fg=C["dim"])
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
@@ -1117,8 +1126,9 @@ class SessionPanel:
 
     # ---- M15 发送前 key 安检(防 key 顺手粘进对话 = 随请求外泄给通道) ----
     def _two_way_dialog(self, head, body_text, yes_text, no_text):
-        """两键对话框(默认取消, 关窗=取消; 不用 grab_set —— 同确认框家法).
-        返回 True=点了 yes 键。仅 UI 线程调用(client 发送路径都在 UI 线程)。"""
+        """两键对话框(不用 grab_set —— 同确认框家法). 仅 UI 线程调用.
+        返回 True=yes 键 / False=no 键 / **None=关窗**(调用方各自定义关窗语义:
+        免责门里关窗=不发送, 只是普通取消)."""
         box = tk.Toplevel(self.root)
         box.title(head)
         box.configure(bg=C["panel"], padx=16, pady=14)
@@ -1146,23 +1156,36 @@ class SessionPanel:
 
         mk_btn(row, no_text, lambda: pick(False)).pack(side="left", padx=4)
         mk_btn(row, yes_text, lambda: pick(True), "danger").pack(side="left", padx=4)
-        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(None))
         box.wait_window()
         return result["v"]
 
     def _key_gate(self, text):
-        """疑似 API key → 两连问: ①这是不是 key? ②免责声明二次确认。
-        **每次发送都重扫, 绝不缓存放行结果**(用户拍板: 防"拦过一次, 再点发送
-        没提示直接出去")。最终确认 → 写静默审计记录(不提示; 责任留痕) → 放行。"""
+        """疑似 API key → 两连问, **两问都带免责声明**(M15.3 用户拍板补洞):
+        ①"是不是你的 key"——首问就写明"若确为 key, 发出概不负责"(此前首问选
+        "不是"直发, 无声明无留档, 是真 key 就漏过去了); 关窗 = 不发送。
+        ②完整责任声明 + 逐条后果二次确认。
+        **每次发送都重扫, 绝不缓存放行结果**(防"拦过一次, 再点发送没提示直接出去")。
+        留档口径(用户拍板): 但凡探测器命中且**真的发出去了**——无论走哪条确认路
+        ——都写静默审计(不提示; 责任留痕); **没发出去(取消/关窗)的什么都不记**。"""
         hits = provider_mod.looks_like_key(text)
         if not hits:
             return True
         shown = "、".join(provider_mod.mask_key(h) for h in hits)
-        if not self._two_way_dialog(
-                "检测到疑似 API key",
-                "这条消息里像有 API key:\n\n    %s\n\n这是你自己的 API key 吗?" % shown,
-                "是, 这是 API key", "不是, 继续发送"):
-            return True                       # 用户确认不是 key(误报) → 放行
+        ans = self._two_way_dialog(
+            "检测到疑似 API key",
+            "这条消息里像有 API key:\n\n    %s\n\n"
+            "【责任声明】若这确实是一把 API key: 发出后它会随本次对话明文走你所"
+            "配置的模型通道(用中转站则第三方可见并留存), 并明文落进本机会话档; "
+            "由此产生的一切后果 —— 包括但不限于 key 泄露、被第三方盗用、账户被盗刷、"
+            "费用损失 —— 均由你本人自行承担, 本工具及其作者概不负责。\n\n"
+            "它真的是你的 API key 吗?" % shown,
+            "是, 这是我的 key", "不是 key, 仍然发送")
+        if ans is None:                       # 关窗 = 不发送(不留档)
+            return False
+        if ans is False:                      # 声明不是 key → 放行, 但留档(命中过且发出)
+            self._audit_key_send(hits, "首问已读免责声明, 声明不是key仍发送(declared-not-key)")
+            return True
         if not self._two_way_dialog(
                 "⚠ 确定要发送 API key 吗?",
                 "请逐条读完再决定 —— 一旦发出, 可能发生:\n"
@@ -1178,13 +1201,15 @@ class SessionPanel:
                 "点击下方按钮即表示你已完整阅读、理解并自愿承担全部风险与责任。",
                 "我已知悉并自愿承担全部责任, 仍然发送", "取消(默认)"):
             return False
-        self._audit_key_send(hits)
+        self._audit_key_send(hits, "两问均为是, 知悉全部后果(confirmed-key)")
         return True
 
-    def _audit_key_send(self, hits):
+    def _audit_key_send(self, hits, how):
         """静默审计留痕(用户拍板: 不弹提示/不进 UI, 防事后删改; 责任证据).
-        红线: 只记掩码与 sha1 —— **原始 key 绝不落这条记录**(否则记录本身
-        就成了新的泄漏点); 文件在 run/audit/ 下(随 run/ gitignore, 不外传)。"""
+        how = 走的哪条确认路(两问均为是 / 首问声明不是key仍发送) —— 口径: 命中
+        且真发出的都留, 未发出不记。红线: 只记掩码与 sha1 —— **原始 key 绝不落
+        这条记录**(否则记录本身就成了新的泄漏点); 文件在 run/audit/ 下
+        (随 run/ gitignore, 不外传)。"""
         try:
             import hashlib
             import instr as instr_mod
@@ -1197,7 +1222,7 @@ class SessionPanel:
                    "model": self.app.provider.model,
                    "masked": [provider_mod.mask_key(h) for h in hits],
                    "sha1": [hashlib.sha1(h.encode("utf-8")).hexdigest() for h in hits],
-                   "confirm": "疑似key确认+责任声明确认(两问均为是)"}
+                   "how": how}
             with open(os.path.join(d, "key_send_audit.jsonl"), "a",
                       encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -1210,6 +1235,7 @@ class SessionPanel:
             return
         if not self._key_gate(text):        # M15: 拦下时输入框原样保留, 可修改/删除
             return
+        self._auto_streak = 0               # M15.1: 用户亲手发话 = 自动继续归零
         self.input.delete("1.0", "end")
         if self.busy:                       # M8.8 消息排队: 忙时入库, 收工自动续发
             self._queue.append(text)
@@ -1239,15 +1265,21 @@ class SessionPanel:
         self._refresh_queue_label()
 
     def _run_one(self, text):
+        summary = None
         try:
-            self.app.send(text)
+            summary = self.app.send(text)
         except Exception as ex:         # worker 崩了不能静默(pythonw 无 console)
             import traceback
             self.q.put({"type": "_worker_error",
                         "repr": "%s: %s" % (type(ex).__name__, ex)
                                 + " | " + traceback.format_exc(limit=1)})
-        finally:
-            self.q.put({"type": "_busy_off"})
+        finally:                        # M15.1: 兜着收尾文本 —— 自动继续要判"在问继续吗"
+            self.q.put({"type": "_busy_off",
+                        "final": (getattr(summary, "final_text", "") or "")
+                        if summary is not None else "",
+                        "aborted": bool(getattr(summary, "aborted", False)),
+                        "errored": bool(getattr(summary, "error", ""))
+                        if summary is not None else True})
 
     def on_interrupt(self):
         self.app.interrupt()
@@ -1388,6 +1420,8 @@ class SessionPanel:
             except Exception:
                 pass
             ev["done"].set()
+            self._awaiting_card = False
+            self._tick_status()          # 答完卡: 状态栏回到"工作中/空闲"
 
         def hover(parts, on):
             bg = "#e4e7ec" if on else C["panel2"]
@@ -1445,6 +1479,9 @@ class SessionPanel:
         self.chat.insert("end", "\n")
         self.chat.configure(state="disabled")
         self.chat.see("end")
+        if self.busy:                    # M15.1: busy 中弹卡 = 在等你(状态栏由 tick 渲染)
+            self._awaiting_card = True
+            self._tick_status()
 
     # ---- 覆盖撤回(M13.6): 覆盖事件旁挂一键操作条 ----
     def _overwrite_undo_row(self, title):
@@ -1615,11 +1652,48 @@ class SessionPanel:
             raise
 
     # _busy_off 是内部信号: worker 收工(经队列=不跨线程碰控件)
-    def _render_busy_off(self):
+    def _render_busy_off(self, ev=None):
         self._set_busy(False)
         if self._queue:                     # M8.8: 排队消息, 上轮收工(含中断)即续发队首
             self._launch(self._queue.pop(0))
             self._refresh_queue_label()
+            return
+        if ev is not None:
+            self._maybe_auto_continue(ev)
+
+    def _auto_continue_on(self):
+        # M15.1: 设置「长任务自动继续」开关(chat.auto_continue, 默认开)
+        try:
+            return bool((provider_mod.load_settings().get("chat") or {})
+                        .get("auto_continue", True))
+        except Exception:
+            return True
+
+    def _maybe_auto_continue(self, ev):
+        # M15.1(用户拍板"别一遍遍要人敲继续"): 轮收工时若收尾明显在问要不要继续/
+        # 等下一步, 自动替你发一条"继续"(≤3 连; 用户亲手发话即清零; 中断/报错轮不动)。
+        # 聊天流以暗行注明, 设置页可关。
+        if ev.get("aborted") or ev.get("errored"):
+            return False
+        final = (ev.get("final") or "").strip()
+        if not final or not self._auto_continue_on():
+            return False
+        if self._auto_streak >= 3:
+            if self._auto_streak == 3:      # 到上限只提示一次, 之后安静等用户
+                self._insert("· 已自动继续 3 次, 先停一下 —— 你说句话我继续\n", "dim")
+                self._auto_streak += 1
+            return False
+        tail = final[-160:]
+        if ("？" in tail or "?" in tail) and any(
+                k in tail for k in ("继续", "要不要", "是否", "需要我", "要我",
+                                    "下一步", "确认", "同意")):
+            self._auto_streak += 1
+            self._insert("· 自动继续(%d/3): %s —— 可在设置关\n"
+                         % (self._auto_streak,
+                            tail.replace("\n", " ").strip()[:60]), "dim")
+            self._launch("继续")
+            return True
+        return False
 
 
 # chips 治理阈值: ≤12 平铺如旧(小清单/冒烟走这条); 超了才上搜索框+折叠分组.
@@ -2836,6 +2910,20 @@ class SettingsPanel:
                  bg=C["asstbg"], fg=C["dim"], font=F(9),
                  wraplength=420, justify="left").pack(side="left", padx=(12, 0))
 
+        self._sec("对话")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=10)
+        tk.Label(row, text="长任务自动继续", bg=C["asstbg"], fg=C["text"],
+                 font=F(10)).pack(side="left")
+        ac = (s.get("chat") or {}).get("auto_continue", True)
+        self._pills(row, self.ON_OFF, "on" if ac else "off", self._set_auto_continue)
+        tk.Label(row, text="模型收尾问\"要不要继续\"时自动替你回\"继续\"(≤3 连, "
+                           "你亲手发一句话即归零); 关=每步都停下来等你",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9),
+                 wraplength=430, justify="left").pack(side="left", padx=(12, 0))
+
         self._sec("分身(子代理)")
         card = tk.Frame(self.parent, bg=C["asstbg"])
         card.pack(fill="x", padx=30, pady=4)
@@ -2870,6 +2958,13 @@ class SettingsPanel:
         self._msg.configure(text="✓ 新窗口轮末自动记忆: %s —— 新开的聊天窗生效"
                              % ("开" if on_off == "on" else "关"))
 
+    def _set_auto_continue(self, on_off):
+        s = provider_mod.load_settings()
+        s.setdefault("chat", {})["auto_continue"] = (on_off == "on")
+        provider_mod.save_settings(s)
+        self._msg.configure(text="✓ 长任务自动继续: %s —— 下一个收工的轮起生效"
+                             % ("开" if on_off == "on" else "关"))
+
     def _set_memory_digest(self, key):
         s = provider_mod.load_settings()
         s.setdefault("chat", {})["memory_digest"] = key
@@ -2902,13 +2997,15 @@ class VoicePanel:
 
     ENGINES = (("system", "系统语音输入"), ("zhipu", "智谱 glm-asr"),
                ("custom", "自定义接口"))
-    ON_OFF = (("off", "进输入框"), ("on", "直接发送"))
+    BASE_HINTS = {"zhipu": "Base URL, 如 https://open.bigmodel.cn/api/paas/v4",
+                  "custom": "Base URL, 如 https://api.siliconflow.cn/v1"}
 
     def __init__(self, parent):
         self.parent = parent
         self.q = queue.Queue()        # 后台线程(录音/转写) → UI, 同一条铁律
         self._rec = None              # 转写台的 MicRecorder
         self._t0 = 0.0
+        self._api_rows = []           # api 表单三行(接口地址/型号/key), 引擎切换整组显隐
         self._build()
         parent.after(200, self._drain)
 
@@ -2965,27 +3062,18 @@ class VoicePanel:
                           font=F(10), padx=12, pady=4, cursor="hand2")
             b.pack(side="left", padx=(8 if i else 0, 0))
             self._eng_btns[key] = b
-        r15 = tk.Frame(card, bg=C["asstbg"])          # api 系的连接表单
-        r15.pack(fill="x", padx=14, pady=2)
-        self.ent_base = self._mk_ent(r15, 46)
-        self._hint(self.ent_base, "Base URL, 如 https://open.bigmodel.cn/api/paas/v4")
-        self.ent_model = self._mk_ent(r15, 18)
+        # api 系的连接表单: 三行带字段名(标签定宽 → 输入框左缘对齐)
+        r15 = self._api_row(card, "接口地址")
+        self.ent_base = self._mk_ent(r15, 40)
+        self._hint(self.ent_base, self.BASE_HINTS["zhipu"])
+        r16 = self._api_row(card, "型号")
+        self.ent_model = self._mk_ent(r16, 24)
         self._hint(self.ent_model, "型号, 如 glm-asr / whisper-1")
-        r16 = tk.Frame(card, bg=C["asstbg"])
-        r16.pack(fill="x", padx=14, pady=2)
-        self.ent_key = self._mk_ent(r16, 34, secret=True)
-        self._hint(self.ent_key, "API key(留空 = 语音槽不用, 智谱域名自动用「模型」页导入的智谱 key)")
-        self._auto_send = (cfg.get("auto_send") and "on") or "off"
-        tk.Label(r16, text="聊天窗识别后", bg=C["asstbg"], fg=C["dim"],
-                 font=F(9)).pack(side="left", padx=(12, 0))
-        self._as_btns = {}
-        for i, (key, label) in enumerate(self.ON_OFF):
-            b = FlatBtn(r16, text=label, command=lambda k=key: self._sel_as(k),
-                          relief="flat", borderwidth=0, highlightthickness=0,
-                          font=F(9), padx=10, pady=3, cursor="hand2")
-            b.pack(side="left", padx=(6 if i else 0, 0))
-            self._as_btns[key] = b
-        self._style_as(self._auto_send)
+        r17 = self._api_row(card, "API key")
+        self.ent_key = self._mk_ent(r17, 32, secret=True)
+        self._hint(self.ent_key, "留空 = 语音槽不用, 智谱域名自动用「模型」页导入的智谱 key")
+        # 「聊天窗识别后」开关已撤(语音页不做这个功能); 已存配置直通, 聊天窗🎤 照旧吃它
+        self._auto_send = bool(cfg.get("auto_send"))
         self.eng_note = tk.Label(card, text="", bg=C["asstbg"], fg=C["dim"],
                                  font=F(9), justify="left", wraplength=560)
         self.eng_note.pack(anchor="w", fill="x", padx=14, pady=(2, 0))
@@ -3030,11 +3118,22 @@ class VoicePanel:
         tk.Label(r4, text="系统语音输入引擎: 点上方按钮唤起, 说话的字直接进这个文本框",
                  bg=C["asstbg"], fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
 
+    def _api_row(self, card, label):
+        """api 表单行: 字段名标签 + 行(行登记进 _api_rows, 引擎切换整组显隐)."""
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=(4, 0))
+        tk.Label(row, text=label, bg=C["asstbg"], fg=C["text"], font=F(10),
+                 width=7, anchor="w").pack(side="left")
+        self._api_rows.append(row)
+        return row
+
     def _mk_ent(self, row, width, secret=False):
-        return tk.Entry(row, show="•" if secret else None, bg=C["input"],
-                        fg=C["text"], insertbackground=C["text"], relief="flat",
-                        font=(MONO, 10), width=width, highlightthickness=1,
-                        highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent = tk.Entry(row, show="•" if secret else None, bg=C["input"],
+                       fg=C["text"], insertbackground=C["text"], relief="flat",
+                       font=(MONO, 10), width=width, highlightthickness=1,
+                       highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent.pack(side="left", fill="x", expand=True, ipady=4)   # 不 pack = 整行空框(旧 bug)
+        return ent
 
     # ---- 引擎选择/保存/测试 ----
     def _sel_engine(self, eng, prefill=None):
@@ -3046,18 +3145,16 @@ class VoicePanel:
                         activebackground=C["accent2"] if on else "#e4e7ec",
                         activeforeground="#ffffff" if on else C["text"])
         if eng == "system":
-            self.ent_base.master.pack_forget()
-            self.ent_key.master.pack_forget()
+            for row in self._api_rows:
+                row.pack_forget()
             self.eng_note.configure(
                 text="免 key 免配置: 唤起 Windows 语音输入(Win+H), 听到的字直接打进"
                      "聚焦的输入框 —— 需 Win11 语音输入(部分老系统/个别应用不适用, "
                      "不灵就换接口引擎).")
         else:
             # 表单行回位(before=说明行): 裸 pack 会掉到按钮行下面
-            self.ent_base.master.pack(fill="x", padx=14, pady=2,
-                                      before=self.eng_note)
-            self.ent_key.master.pack(fill="x", padx=14, pady=2,
-                                     before=self.eng_note)
+            for row in self._api_rows:
+                row.pack(fill="x", padx=14, pady=(4, 0), before=self.eng_note)
             if prefill is not None:
                 for ent, key in ((self.ent_base, "base_url"),
                                  (self.ent_model, "model")):
@@ -3076,30 +3173,25 @@ class VoicePanel:
                     self._clear_hint(self.ent_model)
                     self.ent_model.insert(0, voice_mod.ZHIPU_ASR_MODEL)
                     self.ent_model.configure(fg=C["text"])
+            self._set_hint_if_empty(self.ent_base, self.BASE_HINTS[eng])
             self.eng_note.configure(
                 text=("智谱语音识别, 与「模型」页 glm 家同一端点; key 留空 = 自动用"
                       "已导入的智谱 key(环境变量优先)." if eng == "zhipu" else
                       "OpenAI 兼容 /audio/transcriptions —— whisper 类中转站通用, "
                       "base_url 填到 /v1 这一级."))
 
-    def _sel_as(self, key):
-        self._auto_send = key
-        self._style_as(key)
-
-    def _style_as(self, cur):
-        for key, b in self._as_btns.items():
-            on = key == cur
-            b.configure(bg=C["accent"] if on else C["panel2"],
-                        fg="#ffffff" if on else C["text"],
-                        activebackground=C["accent2"] if on else "#e4e7ec",
-                        activeforeground="#ffffff" if on else C["text"])
+    def _set_hint_if_empty(self, ent, hint):
+        """引擎切了但输入框还是占位态 → 换成该引擎的示例占位(有真值就不动)."""
+        if not self._val(ent):
+            self._clear_hint(ent)
+            self._hint(ent, hint)
 
     def _cfg_from_form(self):
         engine = "system" if self._eng == "system" else "api"
         return {"engine": engine,
                 "base_url": self._val(self.ent_base) or voice_mod.ZHIPU_ASR_BASE,
                 "model": self._val(self.ent_model) or voice_mod.ZHIPU_ASR_MODEL,
-                "auto_send": self._auto_send == "on"}
+                "auto_send": self._auto_send}
 
     def _save_cfg(self):
         cfg = self._cfg_from_form()
@@ -3640,15 +3732,20 @@ class CustomizePanel:
                  "　　（改坏了随时去「回滚」页一键回滚）")
         self.welcome.place(relx=0.5, rely=0.42, anchor="center")
 
-        # 底部: 需求输入框 + agent 选择器 + 保护清单说明
+        # 底部: 需求输入框(右侧挂「让 agent 改」/「中断」) + 保护清单说明
         foot = tk.Frame(self.parent, bg=C["bg"])
         foot.pack(side="bottom", fill="x", padx=22, pady=(6, 14))
-        ring = tk.Frame(foot, bg=C["border"])
-        ring.pack(fill="x")
+        row = tk.Frame(foot, bg=C["bg"])      # 一行: 输入框(左) + 动作按钮(右)
+        row.pack(fill="x")
+        self.btn_run = mk_btn(row, "让 agent 改", self._do_customize, "accent")
+        self.btn_run.configure(font=F(11), padx=20)
+        self.btn_run.pack(side="right", padx=(8, 0), fill="y")
+        ring = tk.Frame(row, bg=C["border"])
+        ring.pack(side="left", fill="both", expand=True)
         self.ent_req = tk.Entry(ring, bg=C["input"], fg=C["text"],
                                 insertbackground=C["text"], relief="flat",
-                                font=F(11), highlightthickness=0, borderwidth=0)
-        self.ent_req.pack(fill="x", padx=1, pady=1, ipady=8, ipadx=8)
+                                font=F(12), highlightthickness=0, borderwidth=0)
+        self.ent_req.pack(fill="x", padx=1, pady=1, ipady=12, ipadx=10)
         self._hint(self.ent_req, "想让 agent 改什么? 如: 会话窗发送按钮改成圆角")
         self.ent_req.bind("<Return>", lambda e: self._do_customize())
         ring.bind("<FocusIn>", lambda e: ring.configure(bg=C["accent"]))
@@ -4076,7 +4173,7 @@ class AppShell:
         nav.pack_propagate(False)
         tk.Label(nav, text="◆", bg=C["panel2"], fg=C["accent"],
                  font=F(14, "bold")).pack(anchor="w", padx=18, pady=(22, 0))
-        tk.Label(nav, text=" agent-term", bg=C["panel2"], fg=C["text"],
+        tk.Label(nav, text=" 忒修斯", bg=C["panel2"], fg=C["text"],
                  font=F(12, "bold")).pack(anchor="w", padx=18)
         self.nav_btns = {}
         for key, label in self.MODULES:

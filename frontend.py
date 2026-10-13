@@ -329,7 +329,7 @@ class SessionPanel:
         head.pack(fill="x", padx=22, pady=(14, 4))
         tk.Label(head, text="◆", bg=C["bg"], fg=C["accent"],
                  font=F(13, "bold")).pack(side="left")
-        tk.Label(head, text=" agent-term", bg=C["bg"], fg=C["text"],
+        tk.Label(head, text=" 忒修斯", bg=C["bg"], fg=C["text"],
                  font=F(13, "bold")).pack(side="left")
         self.meta = tk.Label(head, text="…", bg=C["bg"], fg=C["dim"], font=F(9))
         self.meta.pack(side="left", padx=(10, 0), pady=(4, 0))
@@ -3693,7 +3693,7 @@ class CustomizePanel:
         head.pack(fill="x", padx=22, pady=(14, 4))
         tk.Label(head, text="◆", bg=C["bg"], fg=C["accent"],
                  font=F(13, "bold")).pack(side="left")
-        tk.Label(head, text=" agent-term", bg=C["bg"], fg=C["text"],
+        tk.Label(head, text=" 忒修斯", bg=C["bg"], fg=C["text"],
                  font=F(13, "bold")).pack(side="left")
         tk.Label(head, text="客制化", bg=C["bg"], fg=C["dim"],
                  font=F(9)).pack(side="left", padx=(10, 0), pady=(4, 0))
@@ -4173,7 +4173,7 @@ class AppShell:
         nav.pack_propagate(False)
         tk.Label(nav, text="◆", bg=C["panel2"], fg=C["accent"],
                  font=F(14, "bold")).pack(anchor="w", padx=18, pady=(22, 0))
-        tk.Label(nav, text=" agent-term", bg=C["panel2"], fg=C["text"],
+        tk.Label(nav, text=" 忒修斯", bg=C["panel2"], fg=C["text"],
                  font=F(12, "bold")).pack(anchor="w", padx=18)
         self.nav_btns = {}
         for key, label in self.MODULES:

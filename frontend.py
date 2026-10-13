@@ -1126,8 +1126,9 @@ class SessionPanel:
 
     # ---- M15 发送前 key 安检(防 key 顺手粘进对话 = 随请求外泄给通道) ----
     def _two_way_dialog(self, head, body_text, yes_text, no_text):
-        """两键对话框(默认取消, 关窗=取消; 不用 grab_set —— 同确认框家法).
-        返回 True=点了 yes 键。仅 UI 线程调用(client 发送路径都在 UI 线程)。"""
+        """两键对话框(不用 grab_set —— 同确认框家法). 仅 UI 线程调用.
+        返回 True=yes 键 / False=no 键 / **None=关窗**(调用方各自定义关窗语义:
+        免责门里关窗=不发送, 只是普通取消)."""
         box = tk.Toplevel(self.root)
         box.title(head)
         box.configure(bg=C["panel"], padx=16, pady=14)
@@ -1155,23 +1156,36 @@ class SessionPanel:
 
         mk_btn(row, no_text, lambda: pick(False)).pack(side="left", padx=4)
         mk_btn(row, yes_text, lambda: pick(True), "danger").pack(side="left", padx=4)
-        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(None))
         box.wait_window()
         return result["v"]
 
     def _key_gate(self, text):
-        """疑似 API key → 两连问: ①这是不是 key? ②免责声明二次确认。
-        **每次发送都重扫, 绝不缓存放行结果**(用户拍板: 防"拦过一次, 再点发送
-        没提示直接出去")。最终确认 → 写静默审计记录(不提示; 责任留痕) → 放行。"""
+        """疑似 API key → 两连问, **两问都带免责声明**(M15.3 用户拍板补洞):
+        ①"是不是你的 key"——首问就写明"若确为 key, 发出概不负责"(此前首问选
+        "不是"直发, 无声明无留档, 是真 key 就漏过去了); 关窗 = 不发送。
+        ②完整责任声明 + 逐条后果二次确认。
+        **每次发送都重扫, 绝不缓存放行结果**(防"拦过一次, 再点发送没提示直接出去")。
+        留档口径(用户拍板): 但凡探测器命中且**真的发出去了**——无论走哪条确认路
+        ——都写静默审计(不提示; 责任留痕); **没发出去(取消/关窗)的什么都不记**。"""
         hits = provider_mod.looks_like_key(text)
         if not hits:
             return True
         shown = "、".join(provider_mod.mask_key(h) for h in hits)
-        if not self._two_way_dialog(
-                "检测到疑似 API key",
-                "这条消息里像有 API key:\n\n    %s\n\n这是你自己的 API key 吗?" % shown,
-                "是, 这是 API key", "不是, 继续发送"):
-            return True                       # 用户确认不是 key(误报) → 放行
+        ans = self._two_way_dialog(
+            "检测到疑似 API key",
+            "这条消息里像有 API key:\n\n    %s\n\n"
+            "【责任声明】若这确实是一把 API key: 发出后它会随本次对话明文走你所"
+            "配置的模型通道(用中转站则第三方可见并留存), 并明文落进本机会话档; "
+            "由此产生的一切后果 —— 包括但不限于 key 泄露、被第三方盗用、账户被盗刷、"
+            "费用损失 —— 均由你本人自行承担, 本工具及其作者概不负责。\n\n"
+            "它真的是你的 API key 吗?" % shown,
+            "是, 这是我的 key", "不是 key, 仍然发送")
+        if ans is None:                       # 关窗 = 不发送(不留档)
+            return False
+        if ans is False:                      # 声明不是 key → 放行, 但留档(命中过且发出)
+            self._audit_key_send(hits, "首问已读免责声明, 声明不是key仍发送(declared-not-key)")
+            return True
         if not self._two_way_dialog(
                 "⚠ 确定要发送 API key 吗?",
                 "请逐条读完再决定 —— 一旦发出, 可能发生:\n"
@@ -1187,13 +1201,15 @@ class SessionPanel:
                 "点击下方按钮即表示你已完整阅读、理解并自愿承担全部风险与责任。",
                 "我已知悉并自愿承担全部责任, 仍然发送", "取消(默认)"):
             return False
-        self._audit_key_send(hits)
+        self._audit_key_send(hits, "两问均为是, 知悉全部后果(confirmed-key)")
         return True
 
-    def _audit_key_send(self, hits):
+    def _audit_key_send(self, hits, how):
         """静默审计留痕(用户拍板: 不弹提示/不进 UI, 防事后删改; 责任证据).
-        红线: 只记掩码与 sha1 —— **原始 key 绝不落这条记录**(否则记录本身
-        就成了新的泄漏点); 文件在 run/audit/ 下(随 run/ gitignore, 不外传)。"""
+        how = 走的哪条确认路(两问均为是 / 首问声明不是key仍发送) —— 口径: 命中
+        且真发出的都留, 未发出不记。红线: 只记掩码与 sha1 —— **原始 key 绝不落
+        这条记录**(否则记录本身就成了新的泄漏点); 文件在 run/audit/ 下
+        (随 run/ gitignore, 不外传)。"""
         try:
             import hashlib
             import instr as instr_mod
@@ -1206,7 +1222,7 @@ class SessionPanel:
                    "model": self.app.provider.model,
                    "masked": [provider_mod.mask_key(h) for h in hits],
                    "sha1": [hashlib.sha1(h.encode("utf-8")).hexdigest() for h in hits],
-                   "confirm": "疑似key确认+责任声明确认(两问均为是)"}
+                   "how": how}
             with open(os.path.join(d, "key_send_audit.jsonl"), "a",
                       encoding="utf-8", newline="\n") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")

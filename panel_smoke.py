@@ -2053,14 +2053,15 @@ def main():
                   % (len(pan14._img_refs), w_before, len(pan14.chat.window_names())))
             return 1
 
-        # ③ 发送前 key 门: 误报放行 / 取消保留+反复查 / 双确认发出+静默留痕 / 普通零打扰
+        # ③ 发送前 key 门: 误报放行 / 取消保留+反复查 / 双确认发出+静默留痕 /
+        #    首问"不是"仍留档 / 关窗不发送不留档 / 首问带免责声明 / 普通零打扰
         audit14 = os.path.join(instr14.RUN_DIR, "audit", "key_send_audit.jsonl")
         keytext14 = "记一下 sk-" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
         scripted14 = []
         calls14 = []
 
         def rec_gate(head, body, yes, no):
-            calls14.append(head)
+            calls14.append((head, body))
             return scripted14.pop(0)
         pan14._two_way_dialog = rec_gate
         size_before = os.path.getsize(audit14) if os.path.exists(audit14) else 0
@@ -2093,6 +2094,50 @@ def main():
                 or full14 in raw_audit                     # 原始 key 绝不落痕(全文件)
                 or pm14.mask_key(full14) not in last_line):  # 掩码形态落痕(末行)
             print("PANEL SMOKE FAIL(14) key门留痕: %s" % last_line[-200:])
+            return 1
+        # ③b 首问选"不是": 仍发送 + 静默留档(how=declared-not-key) —— M15.3 补洞:
+        #     此前这条路径无声明无留档, 真 key 选了"不是"就漏过去
+        size_b14 = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        scripted14[:] = [False]
+        pan14.input.delete("1.0", "end"); pan14.input.insert("1.0", keytext14)
+        pan14.on_send()
+        t0 = time.time()
+        while pan14.busy and time.time() - t0 < 10:
+            root14.update(); time.sleep(0.03)
+        raw_b14 = open(audit14, encoding="utf-8").read() if os.path.exists(audit14) else ""
+        last_b14 = raw_b14.strip().splitlines()[-1] if raw_b14.strip() else ""
+        try:
+            rec_b14 = json.loads(last_b14)
+        except Exception:
+            rec_b14 = {}
+        size_b2 = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        if (size_b2 <= size_b14 or "declared-not-key" not in str(rec_b14.get("how"))
+                or keytext14 in raw_b14):
+            print("PANEL SMOKE FAIL(14) 首问不是→仍留档: %s" % last_b14[-160:])
+            return 1
+        # ③c 关窗(=None): 不发送、不留档、输入保留
+        t0 = time.time()
+        while pan14.busy and time.time() - t0 < 5:    # 等上一条彻底收工再测
+            root14.update(); time.sleep(0.03)
+        size_c14 = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        scripted14[:] = [None]
+        pan14.input.delete("1.0", "end"); pan14.input.insert("1.0", keytext14)
+        pan14.on_send()
+        root14.update()
+        kept_c14 = pan14.input.get("1.0", "end").strip() == keytext14
+        size_c2 = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        if pan14.busy or not kept_c14 or size_c2 != size_c14:
+            print("PANEL SMOKE FAIL(14) 关窗未拦(busy=%s kept=%s 留档=%s)"
+                  % (pan14.busy, kept_c14, size_c2 != size_c14))
+            return 1
+        # ③d 首问文案必须带免责声明(概不负责), 二问保留完整条款
+        first_bodies = [b for h, b in calls14 if h == "检测到疑似 API key"]
+        second_bodies = [b for h, b in calls14 if "确定要发送" in str(h)]
+        if (not first_bodies or not all("概不负责" in b and "责任声明" in b
+                                        for b in first_bodies)
+                or not any("逐条读完" in b for b in second_bodies)):
+            print("PANEL SMOKE FAIL(14) 首问缺免责声明: n1=%d n2=%d"
+                  % (len(first_bodies), len(second_bodies)))
             return 1
         scripted14[:] = []
         n_calls_before = len(calls14)

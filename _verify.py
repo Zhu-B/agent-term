@@ -1061,6 +1061,22 @@ def version_selfcheck() -> list:
         checks.append(("version:manifest事无巨细",
                        "初始快照" in md and "已删除" in md and "+++" in md
                        and "标记版" in md and "v0005" in md and "-x = 1" in md, ""))
+        # 删版本(M14 追加): 挪 trash 不真删 / 列表清出 + manifest 注记 / 号不回收
+        okd, whyd = vm.delete_version("v0002")
+        lvd = [x["id"] for x in vm.list_versions()]
+        trashd = os.path.join(vdir, "trash")
+        in_trash = [n for n in os.listdir(trashd)] if os.path.isdir(trashd) else []
+        with open(os.path.join(vdir, "manifest.md"), encoding="utf-8") as f:
+            md_del = f.read()
+        checks.append(("version:删版=挪trash不真删+列表清出+manifest注记",
+                       okd and lvd == ["v0005", "v0004", "v0003", "v0001"]
+                       and len(in_trash) == 1 and in_trash[0].startswith("v0002_")
+                       and os.path.isfile(os.path.join(trashd, in_trash[0], "meta.json"))
+                       and "已删除" in md_del, "%s %s" % (whyd, in_trash)))
+        W("a.py", "x = 7\n")                           # 改一下再建: 内容变化才能建
+        v6, _ = vm.create_version("手动", "删后再建")
+        checks.append(("version:删过的号不回收(新号跳过 trash 高水位)",
+                       v6 == "v0006", str(v6)))
         nf, arch, err = vm.finalize()                  # 定型: 归档旧版+重开纪元
         lv = vm.list_versions()
         checks.append(("version:定型=归档旧版+重开纪元",
@@ -1069,7 +1085,8 @@ def version_selfcheck() -> list:
                        and lv[0]["source"] == "定型" and not lv[0]["parent"]
                        and os.path.isdir(arch)
                        and os.path.exists(os.path.join(arch, "v0005"))
-                       and os.path.exists(os.path.join(arch, "manifest.md")),
+                       and os.path.exists(os.path.join(arch, "manifest.md"))
+                       and os.path.isdir(os.path.join(arch, "trash")),   # 删除记录随纪元归档
                        "%s %s" % (nf, err)))
         with open(os.path.join(vdir, "manifest.md"), encoding="utf-8") as f:
             md2 = f.read()
@@ -1079,6 +1096,11 @@ def version_selfcheck() -> list:
         nf2, _, err2 = vm.finalize()                   # 纯基线再定型 = 拒
         checks.append(("version:纯基线时定型被拒",
                        nf2 is None and "没有改动可合并" in err2, err2))
+        okb, whyb = vm.delete_version("v0001")         # 纪元基线(定型版)拒删
+        checks.append(("version:纪元基线(定型/首版)拒删 — 结构判定不认名字",
+                       (not okb) and "基线" in whyb and "不能删除" in whyb
+                       and [x["id"] for x in vm.list_versions()] == ["v0001"],
+                       whyb))
     finally:
         vm.WATCH_BASE, vm.VERSION_DIR = old_base, old_dir
         shutil.rmtree(base, ignore_errors=True)

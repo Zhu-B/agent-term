@@ -472,10 +472,11 @@ class AgentBar(tk.Frame):
         cell = tk.Frame(parent, bg=C["bg"])
         tk.Label(cell, text=label, bg=C["bg"], fg=C["text"], font=F(self._ls),
                  wraplength=190, justify="left").pack(side="left")
-        b = tk.Button(cell, text="＋", relief="flat", borderwidth=0,
-                      highlightthickness=0, font=F(10, "bold"), padx=7, pady=0,
-                      cursor="hand2", bg=C["accent"], fg="#ffffff",
-                      activebackground=C["accent2"], activeforeground="#ffffff",
+        from frontend import FlatBtn           # Mac 平替按钮同款(局部 import 免循环)
+        b = FlatBtn(cell, text="＋", relief="flat", borderwidth=0,
+                    highlightthickness=0, font=F(10, "bold"), padx=7, pady=0,
+                    cursor="hand2", bg=C["accent"], fg="#ffffff",
+                    activebackground=C["accent2"], activeforeground="#ffffff",
                       command=lambda lab=label: self.on_pick(lab))
         b.pack(side="left", padx=(5, 0))
         return cell, b

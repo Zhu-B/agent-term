@@ -51,7 +51,7 @@ setx DEEPSEEK_API_KEY <你的key>   # 或 ZHIPU_API_KEY / DASHSCOPE_API_KEY…(e
 | **忆 库** | 记忆卡两区（留档 / 遗忘）：点卡 = 注入当前会话（需确认，注入不可撤销）；拖到遗忘区 = 周末自动清理；agent 也会自己读/存卡 |
 | **组装厂** | 画布式流水线编辑器 + 底部**「智能组装」抽屉**：说一句话生成产线，「放进画布」后手工调 |
 | **语音转文字** | 三引擎：系统语音（Win+H，免 key）/ 智谱 glm-asr / 自定义接口；聊天窗输入框旁有 🎤 |
-| **客制化与回滚** | 版本快照 + 一键回滚；**「让 agent 改」**= 用自然语言让 agent 改软件自身（有防护、可回滚） |
+| **客制化与回滚** | 版本快照 + 一键回滚（回滚不删任何记录，动手前自动拍快照）+ **删掉不想要的旧版本**（挪备份区可找回；**定型/首版基线不可删**——它是回滚链的根）；**「让 agent 改」**= 用自然语言让 agent 改软件自身（有防护、可回滚） |
 | **设 置** | 默认启动页 / 轮末记忆（开关·激进度·同名覆盖策略）/ **分身是否允许用非当前模型** / 语音引擎 |
 
 ### 4. 聊天窗速览
@@ -334,7 +334,7 @@ wechat-eye 环境要求：Windows 自带 PowerShell；OCR 走系统引擎**需�
 ## 环境备注
 
 - Windows 11 + Python 3.13 首要测试环境；代码保持 POSIX 可移植。
-- **macOS**：用 [python.org](https://www.python.org/downloads/) 的 Python 3.13（自带 tkinter；Homebrew 装的 python 多数没带 Tk，会起不来窗口）。入口把 `python` 换成 `python3`：`python3 frontend.py` 开图形界面、`python3 at.py` 进终端；key 照常（界面「模型」页导入，或 `export DEEPSEEK_API_KEY=...`）。Mac 上**自动跳过、不影响其余功能**的：微信 MCP（清单里声明仅 Windows，启动时会打一行"跳过"）、聊天窗文件拖放与 IME 回车兜底（Windows 专属处理，Mac 走系统原生，Enter 发送照常）、🎤 语音（引擎是 Windows 的 Win+H，录音组件在非 Windows 下是桩）。回归 golden 以 Windows 输出为基线，在 Mac 上跑 `_verify.py` 若有平台差异属预期。
+- **macOS**：用 [python.org](https://www.python.org/downloads/) 的 Python 3.13（自带 tkinter；Homebrew 装的 python 多数没带 Tk，会起不来窗口）。入口把 `python` 换成 `python3`：`python3 frontend.py` 开图形界面、`python3 at.py` 进终端；key 照常（界面「模型」页导入，或 `export DEEPSEEK_API_KEY=...`）。界面风格已对齐 Windows：macOS 系统主题会无视普通按钮的自定义配色，程序在 Mac 上自动改用标签画的平替按钮（点击/悬停/选中态/置灰全一致）。Mac 上**自动跳过、不影响其余功能**的：微信 MCP（清单里声明仅 Windows，启动时会打一行"跳过"）、聊天窗文件拖放与 IME 回车兜底（Windows 专属处理，Mac 走系统原生，Enter 发送照常）、🎤 语音（引擎是 Windows 的 Win+H，录音组件在非 Windows 下是桩）。回归 golden 以 Windows 输出为基线，在 Mac 上跑 `_verify.py` 若有平台差异属预期。
 - bash 工具选型：PATH 里的**真 bash**（Git Bash 优先）→ cmd.exe；**跳过 WSL 启动器**（Store 版 WSL 的 bash.exe 会让工具跑进 /mnt 世界）。
 - 子进程一律 `stdin=DEVNULL`；控制台输出 utf-8 严格解码失败回退 gb18030，行尾统一 LF。
 - 仓库为私有库；国内直连 github.com 间歇性 reset，clone/push 失败重试几次即可（顽固时 `git config http.version HTTP/1.1`）。

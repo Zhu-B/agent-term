@@ -200,7 +200,9 @@ def create_version(source: str = "手动", note: str = "", force: bool = False):
     last_meta = _read_meta(versions[0]["id"]) if versions else None
     if last_meta is not None and last_meta.get("files") == hashes and not force:
         return None, "内容与 %s 完全一致, 没有变化" % last_meta["id"]
-    vid = "v%04d" % ((int(versions[0]["id"][1:]) if versions else 0) + 1)
+    # 编号高水位(含 trash): 删过的号不回收 —— 与窗口序号"永不回收"同款家法,
+    # 防"删 v0003 后再建又出 v0003"让 manifest 历史里两个 v0003 打架
+    vid = "v%04d" % (max(_used_numbers() or {0}) + 1)
     vdir = os.path.join(VERSION_DIR, vid)
     os.makedirs(vdir, exist_ok=True)
     for n in hashes:
@@ -227,6 +229,63 @@ def create_version(source: str = "手动", note: str = "", force: bool = False):
                      os.path.join(VERSION_DIR, last_meta["id"])
                      if last_meta else "")
     return vid, ""
+
+
+def _used_numbers() -> set:
+    """已在用的版本号(vNNNN): 主目录 + trash/ 一起数 —— 删过的号不回收."""
+    nums = set()
+    for d in (VERSION_DIR, os.path.join(VERSION_DIR, "trash")):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            m = re.match(r"v(\d+)", n)
+            if m:
+                nums.add(int(m.group(1)))
+    return nums
+
+
+def _manifest_note(line: str) -> None:
+    """往 manifest 追加一行流水注记(删除等操作; 不改既有小节)."""
+    try:
+        os.makedirs(VERSION_DIR, exist_ok=True)
+        with open(os.path.join(VERSION_DIR, "manifest.md"), "a",
+                  encoding="utf-8", newline="\n") as f:
+            f.write("\n> %s · %s\n" % (line, time.strftime("%Y-%m-%d %H:%M")))
+    except OSError:
+        pass
+
+
+def delete_version(vid: str):
+    """删除一个版本(挪走不真删, 家法): 回滚后不想要的旧记录从主列表清出去.
+
+    快照整体挪到 versions/trash/<vid>_<时间戳>/ —— 后悔药留在文件系统里,
+    主列表/回滚不再看它; 当前软件文件与 manifest 日志不受影响.
+    **纪元基线(首版/定型版, parent 为空)绝不可删** —— 它是整条回滚链的根,
+    删了要命; 判定看结构(parent 字段)不认名字(source 文本, 用户也能起名"定型").
+    返回 (ok, 说明)."""
+    versions = list_versions()
+    if not any(v["id"] == vid for v in versions):
+        return False, "没有这个版本"
+    meta = _read_meta(vid) or {}
+    if not meta.get("parent"):
+        # 结构判定: 无父版 = 本纪元基线(首版或定型版). 名字别信 —— source/note
+        # 是自由文本, "定型"二字也可能出现在用户自己的备注里.
+        return False, ("%s 是本纪元的基线版本(首版/定型), 整条回滚链的根 —— "
+                       "不能删除; 想清历史请用「定型」重开纪元" % vid)
+    if len(versions) <= 1:
+        return False, "这是仅存的一个版本 —— 删了就没有可回滚的快照了(先建新版本再删)"
+    vdir = os.path.join(VERSION_DIR, vid)
+    trash = os.path.join(VERSION_DIR, "trash")
+    try:
+        os.makedirs(trash, exist_ok=True)
+        dst = os.path.join(trash, "%s_%s" % (vid, time.strftime("%Y%m%d-%H%M%S")))
+        shutil.move(vdir, dst)
+    except OSError as ex:
+        return False, "删除失败: %s" % ex
+    _manifest_note("🗑 %s 已删除(快照挪至 trash/, 手工可找回)" % vid)
+    return True, "已删除 %s(快照挪到 versions/trash/, 以后想找回可手工取)" % vid
 
 
 def diff_text(vid: str, name: str) -> str:
@@ -291,6 +350,12 @@ def finalize(note: str = ""):
             shutil.move(mp, os.path.join(arch, "manifest.md"))
         except OSError:
             pass
+    tp = os.path.join(VERSION_DIR, "trash")        # 删过的版本也随纪元归档 ——
+    if os.path.isdir(tp):                          # 否则高水位跨纪元会顶掉新基线 v0001
+        try:
+            shutil.move(tp, os.path.join(arch, "trash"))
+        except OSError:
+            pass
     vid, why = create_version("定型", note or "当前版本定型", force=True)
     return vid, arch, "" if vid else why
 
@@ -345,7 +410,8 @@ def main(argv=None):
     """命令行逃生口(M12b): 界面被客制化改崩了, 终端也救得回来.
 
         python version.py list                 # 版本清单(新→旧)
-        python version.py rollback v0002       # 回滚(自动存回滚前快照)"""
+        python version.py rollback v0002       # 回滚(自动存回滚前快照)
+        python version.py delete v0003         # 删版本(快照挪 trash/, 可手工找回)"""
     # 管道/重定向下 stdout 是 GBK 严格码(本命令不 import at, 没有它的 utf-8 待遇)
     # —— 显式改 utf-8: 逃生口在任何终端/重定向下都必须能跑(− 这类字符 GBK 编不出).
     try:
@@ -360,6 +426,8 @@ def main(argv=None):
     sub.add_parser("list", help="列出版本: id/时间/来源/备注/变更量")
     rb = sub.add_parser("rollback", help="回滚到指定版本(自动存回滚前快照)")
     rb.add_argument("vid", help="目标版本 id, 如 v0002")
+    dl = sub.add_parser("delete", help="删除一个版本(快照挪到 trash/, 可手工找回)")
+    dl.add_argument("vid", help="要删除的版本 id, 如 v0003")
     args = ap.parse_args(argv)
     if args.cmd == "list":
         versions = list_versions()
@@ -374,7 +442,7 @@ def main(argv=None):
             print("%s · %s · %s%s · %s"
                   % (v["id"], ts, v["source"] or "?",
                      (" · " + v["note"]) if v["note"] else "", chg))
-        print("\n回滚: python version.py rollback vNNNN")
+        print("\n回滚: python version.py rollback vNNNN · 删除: python version.py delete vNNNN")
         return 0
     if args.cmd == "rollback":
         rep = rollback_to(args.vid)
@@ -393,6 +461,10 @@ def main(argv=None):
         if rep.get("pre_id"):
             print("回滚前快照已存: %s(滚错了用它再滚回来)" % rep["pre_id"])
         return 0
+    if args.cmd == "delete":
+        ok, why = delete_version(args.vid)
+        print(("✓ " if ok else "删除失败: ") + why)
+        return 0 if ok else 1
     ap.print_help()
     return 0
 

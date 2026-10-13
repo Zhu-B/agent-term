@@ -62,6 +62,79 @@ def F(size=11, weight="normal"):
     return (UI, size, weight)
 
 
+class _FlatLabelBtn(tk.Label):
+    """macOS 专用的"按钮平替": Aqua 主题**直接无视 tk.Button 的 bg/fg/
+    activebackground**(整个平涂设计全废 —— 2026-10-13 Mac 同事实测"风格非常
+    不对劲"的主案). 用 Label 画按钮, 自己实现点击/悬停(把 activebackground
+    当 hover 色)/禁用态(置灰+不可点)/invoke(), 覆盖代码里用到的 tk.Button 子集。
+    只在 Darwin 启用(见 FlatBtn); Windows 保持原生 tk.Button, 行为零变化."""
+
+    _DIM = "#b3b7bf"
+
+    def __init__(self, parent, command=None, bg=None, fg=None, **kw):
+        self._cmd = command
+        self._bg, self._fg = bg, fg
+        self._hover = kw.pop("activebackground", None)
+        self._state = kw.pop("state", "normal")
+        for dead in ("relief", "borderwidth", "highlightthickness",
+                     "activeforeground", "disabledforeground", "default",
+                     "takefocus", "overrelief"):
+            kw.pop(dead, None)
+        kw.setdefault("cursor", "hand2")
+        super().__init__(parent, bg=bg, fg=fg, **kw)
+        self.bind("<Button-1>", lambda e: self._paint(self._hover))
+        self.bind("<ButtonRelease-1>", self._clicked)
+        self.bind("<Enter>", lambda e: self._paint(self._hover))
+        self.bind("<Leave>", lambda e: self._paint(self._bg))
+
+    def _paint(self, color):
+        if self._state != "disabled" and color:
+            super().configure(bg=color)
+
+    def _clicked(self, e):
+        self._paint(self._bg)
+        if 0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height():
+            self.invoke()               # 松手在按钮外 = 取消(tk.Button 同语义)
+
+    def invoke(self):
+        if self._state != "disabled" and self._cmd is not None:
+            self._cmd()
+
+    def configure(self, cnf=None, **kw):
+        if "command" in kw:
+            self._cmd = kw.pop("command")
+        if "state" in kw:
+            self._state = kw.pop("state")
+        if "bg" in kw or "background" in kw:
+            self._bg = kw.get("bg", kw.get("background"))
+        if "fg" in kw or "foreground" in kw:
+            self._fg = kw.get("fg", kw.get("foreground"))
+        if "activebackground" in kw:    # 选区样式会随状态换 hover 色(如 pills)
+            self._hover = kw.pop("activebackground")
+        kw.pop("activeforeground", None)
+        kw.pop("relief", None)
+        kw.pop("borderwidth", None)
+        if self._state == "disabled":
+            kw.setdefault("fg", self._DIM)
+        elif not ("fg" in kw or "foreground" in kw):
+            kw["fg"] = self._fg           # 从禁用恢复: 还原原色
+        super().configure(cnf, **kw)
+        self._paint(self._bg)
+
+    config = configure
+
+    def cget(self, key):
+        if key == "state":
+            return self._state
+        return super().cget(key)
+
+
+if _DARWIN:
+    FlatBtn = _FlatLabelBtn
+else:
+    FlatBtn = tk.Button   # Windows/Linux: 原生按钮(bg 生效率过, 行为逐像素不变)
+
+
 def mk_btn(parent, text, cmd, kind="ghost"):
     """统一按钮: ghost(浅灰)/accent(实心蓝)/danger(浅红). 带 hover 态(tk 原生无)."""
     if kind == "accent":
@@ -70,10 +143,10 @@ def mk_btn(parent, text, cmd, kind="ghost"):
         bg, fg, hover = "#fdecec", C["red"], "#f8d7d7"
     else:
         bg, fg, hover = C["panel2"], C["text"], "#e4e7ec"
-    b = tk.Button(parent, text=text, command=cmd, bg=bg, fg=fg,
-                  activebackground=hover, activeforeground=fg, relief="flat",
-                  borderwidth=0, highlightthickness=0, padx=13, pady=5,
-                  font=F(10), cursor="hand2", disabledforeground="#b3b7bf")
+    b = FlatBtn(parent, text=text, command=cmd, bg=bg, fg=fg,
+                activebackground=hover, activeforeground=fg, relief="flat",
+                borderwidth=0, highlightthickness=0, padx=13, pady=5,
+                font=F(10), cursor="hand2", disabledforeground="#b3b7bf")
     b.bind("<Enter>", lambda e: b.configure(bg=hover))
     b.bind("<Leave>", lambda e: b.configure(bg=bg))
     return b
@@ -538,7 +611,7 @@ class SessionPanel:
         head.pack(fill="x", padx=10, pady=(12, 4))
         tk.Label(head, text="记忆卡", bg=C["panel2"], fg=C["text"],
                  font=F(10, "bold")).pack(side="left")
-        tk.Button(head, text="＋", relief="flat", borderwidth=0,
+        FlatBtn(head, text="＋", relief="flat", borderwidth=0,
                   highlightthickness=0, font=F(10, "bold"), padx=7, pady=0,
                   cursor="hand2", bg=C["accent"], fg="#ffffff",
                   activebackground=C["accent2"], activeforeground="#ffffff",
@@ -1183,7 +1256,7 @@ class SessionPanel:
                 except tk.TclError:
                     pass
 
-        tk.Button(headrow, text="✕ 跳过", relief="flat", borderwidth=0,
+        FlatBtn(headrow, text="✕ 跳过", relief="flat", borderwidth=0,
                   highlightthickness=0, font=F(8), bg=C["asstbg"], fg=C["dim"],
                   cursor="hand2", command=lambda: finish({"skipped": True})
                   ).pack(side="right")
@@ -1579,7 +1652,7 @@ class ModelPanel:
         names = [n for n, p in self.providers.items() if p.key_env]
         for name in names + ["__custom__"]:
             txt = "中转站" if name == "__custom__" else name
-            b = tk.Button(r1, text=txt, command=lambda n=name: self._sel(n),
+            b = FlatBtn(r1, text=txt, command=lambda n=name: self._sel(n),
                           relief="flat", borderwidth=0, highlightthickness=0,
                           font=F(10), padx=12, pady=4, cursor="hand2")
             b.pack(side="left", padx=(8, 0))
@@ -1672,7 +1745,7 @@ class ModelPanel:
                 + [("slot:" + s["label"], s["label"]) for s in slots if s["label"]]
                 + [("manual", "手动粘贴")])
         for key, txt in opts:
-            b = tk.Button(self._km_holder, text=txt,
+            b = FlatBtn(self._km_holder, text=txt,
                           command=lambda k=key: self._pick_key_mode(k),
                           relief="flat", borderwidth=0, highlightthickness=0,
                           font=F(9), padx=10, pady=2, cursor="hand2")
@@ -2157,7 +2230,7 @@ class ModelPanel:
                 row = tk.Frame(res, bg=C["bg"])
                 row.pack(anchor="w", pady=(1, 0))
                 used = 0
-            b = tk.Button(row, text=txt, relief="flat", borderwidth=0,
+            b = FlatBtn(row, text=txt, relief="flat", borderwidth=0,
                           highlightthickness=0, font=F(9), padx=9, pady=2,
                           cursor="hand2",
                           command=lambda n=name, m=mid: self._toggle_model_pick(n, m))
@@ -2498,7 +2571,7 @@ class SettingsPanel:
             on_pick(k)
 
         for i, (key, label) in enumerate(options):
-            b = tk.Button(row, text=label, command=lambda k=key: pick(k),
+            b = FlatBtn(row, text=label, command=lambda k=key: pick(k),
                           relief="flat", borderwidth=0, highlightthickness=0,
                           font=F(10), padx=14, pady=4, cursor="hand2")
             b.pack(side="left", padx=(0 if i == 0 else 6, 0))
@@ -2694,7 +2767,7 @@ class VoicePanel:
                  font=F(9)).pack(side="left")
         self._eng_btns = {}
         for i, (key, label) in enumerate(self.ENGINES):
-            b = tk.Button(r1, text=label, command=lambda k=key: self._sel_engine(k),
+            b = FlatBtn(r1, text=label, command=lambda k=key: self._sel_engine(k),
                           relief="flat", borderwidth=0, highlightthickness=0,
                           font=F(10), padx=12, pady=4, cursor="hand2")
             b.pack(side="left", padx=(8 if i else 0, 0))
@@ -2714,7 +2787,7 @@ class VoicePanel:
                  font=F(9)).pack(side="left", padx=(12, 0))
         self._as_btns = {}
         for i, (key, label) in enumerate(self.ON_OFF):
-            b = tk.Button(r16, text=label, command=lambda k=key: self._sel_as(k),
+            b = FlatBtn(r16, text=label, command=lambda k=key: self._sel_as(k),
                           relief="flat", borderwidth=0, highlightthickness=0,
                           font=F(9), padx=10, pady=3, cursor="hand2")
             b.pack(side="left", padx=(6 if i else 0, 0))
@@ -3252,6 +3325,9 @@ class VersionPanel:
         mk_btn(head, "⏪ 一键回滚到此版本",
                lambda: self._do_rollback(meta["id"]), "danger"
                ).pack(side="right")
+        mk_btn(head, "🗑 删除此版本",
+               lambda: self._do_delete(meta["id"])
+               ).pack(side="right", padx=(0, 8))     # 回滚左侧: 次要动作不抢主位
         if meta["note"]:
             tk.Label(self.detail, text="备注: %s" % meta["note"], bg=C["bg"],
                      fg=C["dim"], font=F(9), anchor="w").pack(fill="x")
@@ -3321,6 +3397,30 @@ class VersionPanel:
             text="✓ 已回滚到 %s: 还原 %d 个文件, 该版之后新增的 %d 个文件未动%s"
                  % (vid, len(rep["restored"]), len(rep["untouched"]), pre))
         self._sel = vid
+        self.refresh()
+
+    def _do_delete(self, vid):
+        """删除一个版本: 快照挪到 versions/trash/(不真删), 主列表清出去 —— 回滚后
+        不想要的那条改动线可以从这里清掉. 纪元基线(首版/定型)是被保护对象."""
+        meta = version_mod._read_meta(vid) or {}
+        if not meta.get("parent"):        # 结构判定: 无父版 = 纪元根, 不认名字
+            self.msg.configure(fg=C["red"],
+                               text="✗ %s 是本纪元的基线版本(首版/定型), 整条回滚链"
+                                    "的根 —— 不能删除; 想清历史请用「定型」重开纪元"
+                                    % vid)
+            return
+        if not self._confirm(
+                "删除版本 %s" % vid,
+                "「%s」的快照将从版本列表移除(挪到备份区 versions/trash/, 以后想找回"
+                "可手工取)。\n· 当前软件文件不受影响, 回滚照常可用\n"
+                "· 删除后这个版本不再出现在列表里" % vid,
+                ok_text="删除"):
+            return
+        ok, why = version_mod.delete_version(vid)
+        self.msg.configure(fg=C["green"] if ok else C["red"],
+                           text=("✓ " if ok else "✗ ") + why)
+        if ok and self._sel == vid:
+            self._sel = None
         self.refresh()
 
     def _confirm(self, head, body_text, ok_text="确定"):
@@ -3759,7 +3859,7 @@ class AppShell:
                  font=F(12, "bold")).pack(anchor="w", padx=18)
         self.nav_btns = {}
         for key, label in self.MODULES:
-            b = tk.Button(nav, text=label, command=lambda k=key: self.show(k),
+            b = FlatBtn(nav, text=label, command=lambda k=key: self.show(k),
                           anchor="w", relief="flat", borderwidth=0,
                           highlightthickness=0, font=F(11),
                           padx=16, pady=8, cursor="hand2")
@@ -3767,7 +3867,7 @@ class AppShell:
             self.nav_btns[key] = b
         # 底部组: 同一 side="bottom" 里先 pack 者最贴底 → 逆序 pack(设置打底).
         for key, label in reversed(self.BOTTOM_MODULES):
-            b = tk.Button(nav, text=label, command=lambda k=key: self.show(k),
+            b = FlatBtn(nav, text=label, command=lambda k=key: self.show(k),
                           anchor="w", relief="flat", borderwidth=0,
                           highlightthickness=0, font=F(11),
                           padx=16, pady=8, cursor="hand2")
@@ -3946,7 +4046,7 @@ class AppShell:
                 row = tk.Frame(self.open_row, bg=C["bg"])
                 row.pack(anchor="w", pady=(2, 0))
             n += 1
-            b = tk.Button(row, text=self._chat_display(key), relief="flat",
+            b = FlatBtn(row, text=self._chat_display(key), relief="flat",
                           borderwidth=0, highlightthickness=0, font=F(10),
                           padx=10, pady=3, cursor="hand2", bg=C["panel2"],
                           fg=C["text"], activebackground="#e4e7ec",

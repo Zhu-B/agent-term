@@ -40,6 +40,7 @@ import perms as perms_mod  # noqa: E402
 from driver import AgentApp  # noqa: E402
 
 mcpclient.boot_mcp = lambda reg=None, *a, **k: []   # 打桩: 冒烟不挂真 MCP 子进程
+_BTNS = (tk.Button, fe.FlatBtn)   # Mac 上按钮是 Label 平替, 断言两吃
 
 
 def pump(root, seconds):
@@ -398,7 +399,7 @@ def main():
         pump5(10)
         assert ("fake/m0", 1) in shell.chats, "点＋未开窗: %r" % list(shell.chats)
         ows = [b.cget("text") for b in shell.open_row.winfo_children()
-               if isinstance(b, tk.Button)]
+               if isinstance(b, _BTNS)]
         assert ows == ["fake/m0"], "已开窗口列表未追踪: %r" % ows
         # 同模型并发多开(M8.7): 再点 ＋ = 新开第二扇, 名字带 (1)(2)
         shell._bar_btns["fake/m0"].invoke()
@@ -413,7 +414,7 @@ def main():
             print("PANEL SMOKE FAIL(5) 多窗名未带序号: %r" % titles)
             return 1
         ows = [b.cget("text") for b in shell.open_row.winfo_children()
-               if isinstance(b, tk.Button)]
+               if isinstance(b, _BTNS)]
         if sorted(ows) != ["fake/m0(1)", "fake/m0(2)"]:
             print("PANEL SMOKE FAIL(5) 列表未按序号追踪: %r" % ows)
             return 1
@@ -478,7 +479,7 @@ def main():
             print("PANEL SMOKE FAIL(5) 关窗未从名册移除")
             return 1
         ows = [b.cget("text") for b in shell.open_row.winfo_children()
-               if isinstance(b, tk.Button)]
+               if isinstance(b, _BTNS)]
         if "fake/m1" in ows:
             print("PANEL SMOKE FAIL(5) 关窗后列表未移除: %r" % ows)
             return 1
@@ -614,7 +615,7 @@ def main():
                 return []
             return [ch for ch in resf.winfo_children()
                     if ch.winfo_manager() == "pack"
-                    and any(isinstance(k, tk.Button) for k in ch.winfo_children())]
+                    and any(isinstance(k, _BTNS) for k in ch.winfo_children())]
 
         n_wide = len(chip_rows5())
         root5.geometry("740x620")
@@ -1526,7 +1527,7 @@ def main():
                 stack10.extend(w.winfo_children())
                 if isinstance(w, tk.Entry) and ent10 is None:
                     ent10 = w
-                elif isinstance(w, tk.Button) and str(w.cget("text")) == "建立" \
+                elif isinstance(w, _BTNS) and str(w.cget("text")) == "建立" \
                         and btn10 is None:
                     btn10 = w
         if ent10 is None or btn10 is None:
@@ -1594,6 +1595,25 @@ def main():
         if not any("已回滚到 v0001" in str(p10.msg.cget("text")) for _ in [0]):
             print("PANEL SMOKE FAIL(10) 回滚报告没显示: %s" % p10.msg.cget("text"))
             return 1
+        # 删除键(M14 追加): 回滚后不想要的 v0002 从列表清掉(确认框已打桩为真,
+        # 快照挪 trash 不真删; 软件文件不受影响)
+        p10._select("v0001")
+        pump10(6)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if not any("删除此版本" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 删除按钮缺: %r" % texts10[:12])
+            return 1
+        p10._do_delete("v0002")
+        pump10(10)
+        vs10d = [x["id"] for x in vmod10.list_versions()]
+        if (vs10d != ["v0003", "v0001"]
+                or not os.path.isdir(os.path.join(dir10, "trash"))
+                or "已删除 v0002" not in str(p10.msg.cget("text"))
+                or not os.path.exists(os.path.join(base10, "a.py"))):
+            print("PANEL SMOKE FAIL(10) 删除路: %r msg=%s"
+                  % (vs10d, p10.msg.cget("text")))
+            return 1
         # 定型(合并改动): 确认框已打桩 → 旧版归档, 纪元重开只剩新基线
         p10._do_finalize()
         pump10(10)
@@ -1604,6 +1624,19 @@ def main():
             return 1
         if "已定型" not in str(p10.msg.cget("text")):
             print("PANEL SMOKE FAIL(10) 定型报告没显示: %s" % p10.msg.cget("text"))
+            return 1
+        # 定型基线拒删(结构判定: 无父版=纪元根): UI 与后端两层都拦
+        # (放定型报告断言之后: 拒删会覆写 msg, 别让前一条断言吃坏)
+        p10._select("v0001")
+        pump10(6)
+        p10._do_delete("v0001")
+        pump10(4)
+        okb10, whyb10 = vmod10.delete_version("v0001")
+        if ([x["id"] for x in vmod10.list_versions()] != ["v0001"]
+                or "基线" not in str(p10.msg.cget("text"))
+                or okb10 or "基线" not in whyb10):
+            print("PANEL SMOKE FAIL(10) 定型基线未拒删: msg=%s why=%r"
+                  % (p10.msg.cget("text"), whyb10))
             return 1
         shell10.shutdown()
     finally:
@@ -1900,7 +1933,36 @@ def main():
         agent_mod.build_sub_sysprompt = old_sp12
         shutil.rmtree(d12, ignore_errors=True)
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡)")
+    # ---- 13) Mac 平替按钮 shim(_FlatLabelBtn): 类本身与平台无关, 在 Windows 直接测
+    #      —— 点击/禁用态(点不动+灰)/恢复/换底/hover 往返(2026-10-13 Mac 风格修复) ----
+    root13 = tk.Tk()
+    root13.withdraw()
+    hits13 = []
+    fb13 = fe._FlatLabelBtn(root13, command=lambda: hits13.append(1), text="按钮",
+                            bg="#123456", fg="#ffffff", activebackground="#654321",
+                            padx=8, pady=4, font=fe.F(10))
+    fb13.pack()
+    root13.update_idletasks()
+    fb13.invoke()
+    ok13 = hits13 == [1] and fb13.cget("text") == "按钮" and fb13.cget("state") == "normal"
+    fb13.configure(state="disabled")
+    fb13.invoke()
+    ok13 = ok13 and hits13 == [1] and fb13.cget("state") == "disabled" \
+        and str(fb13.cget("fg")) == "#b3b7bf"          # 禁用=置灰
+    fb13.configure(state="normal", bg="#224466")
+    fb13.invoke()
+    ok13 = ok13 and hits13 == [1, 1] and str(fb13.cget("fg")) == "#ffffff"
+    fb13._paint(fb13._hover)
+    hv13 = str(fb13.cget("bg")) == "#654321"           # hover 用 activebackground 色
+    fb13._paint(fb13._bg)
+    bg13, fg13, st13 = str(fb13.cget("bg")), str(fb13.cget("fg")), fb13.cget("state")
+    root13.destroy()
+    if not ok13 or not hv13 or bg13 != "#224466":
+        print("PANEL SMOKE FAIL(13) 平替按钮 shim: hits=%r bg=%s fg=%s hv=%s st=%s"
+              % (hits13, bg13, fg13, hv13, st13))
+        return 1
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim)")
     return 0
 
 

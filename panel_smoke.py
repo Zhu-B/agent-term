@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -1739,7 +1740,135 @@ def main():
         vmod10.WATCH_BASE, vmod10.VERSION_DIR = old_base11, old_dir11
         root11.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent)")
+    # ---- 12) M14 分身: 聊天窗 spawn 全链(● spawn/⤷ 行/收工行/结论回填) +
+    #          子代理 ask_user 卡([标签] 归属 + 答案回子线程) ----
+    import agent as agent_mod
+    d12 = tempfile.mkdtemp(prefix="at_smoke_spawn_")
+    with open(os.path.join(d12, "a.txt"), "w", encoding="utf-8") as f:
+        f.write("l1\nl2\nl3\n")
+    old_sp12 = agent_mod.build_sub_sysprompt
+    agent_mod.build_sub_sysprompt = (lambda cwd, registry=None, provider="",
+                                     model="", agent_md=None: _verify._SUB_SP)
+    try:
+        fp12 = _verify.FakeProvider([
+            {"content": "", "tool_calls": [{"id": "sp1", "type": "function",
+                "function": {"name": "spawn", "arguments": json.dumps(
+                    {"prompt": "读 a.txt 数行数", "label": "数行"},
+                    ensure_ascii=False)}}]},
+            {"content": "", "tool_calls": [{"id": "r1", "type": "function",
+                "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]},
+            {"content": "a.txt 共 3 行"},
+            {"content": "分身回报: 3 行"},
+        ])
+        app12 = AgentApp(fp12, cwd=d12, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        root12 = tk.Tk()
+        root12.withdraw()
+        holder12 = tk.Frame(root12)
+        pan12 = fe.SessionPanel(holder12, app12)
+        app12.subscribe(pan12.sink)
+        pan12.input.insert("1.0", "派个分身数行数")
+        pan12.on_send()
+        t0 = time.time()
+        while pan12.busy and time.time() - t0 < 15:
+            root12.update()
+            time.sleep(0.03)
+        pump(root12, 0.3)
+        body12 = pan12.chat.get("1.0", "end")
+        miss12 = [s for s in ("● spawn", "⤷[数行] ● read", "⤷[数行] ⎿ ok",
+                              "⤷[数行] ■ 分身收工", "分身回报: 3 行")
+                  if s not in body12]
+        if miss12 or pan12.busy:
+            print("PANEL SMOKE FAIL(12) 分身流缺: %r busy=%s" % (miss12, pan12.busy))
+            return 1
+        root12.destroy()
+
+        # 12b) 子代理弹 ask_user 卡: 卡头带 [标签] 前缀归属; 点选答案经各自回调
+        # 回到子的线程, 父再收尾(与 5b 同款泵法)
+        fp12b = _verify.FakeProvider([
+            {"content": "", "tool_calls": [{"id": "sp2", "type": "function",
+                "function": {"name": "spawn", "arguments": json.dumps(
+                    {"prompt": "问用户选哪个", "label": "问手"},
+                    ensure_ascii=False)}}]},
+            {"content": "", "tool_calls": [{"id": "q1", "type": "function",
+                "function": {"name": "ask_user", "arguments": json.dumps(
+                    {"question": "分身问: 选哪个?", "header": "选择",
+                     "options": [{"label": "选项A", "description": "甲"},
+                                 {"label": "选项B", "description": "乙"}]},
+                    ensure_ascii=False)}}]},
+            {"content": "用户选了: 选项A"},
+            {"content": "分身带回: 选项A"},
+        ])
+        app12b = AgentApp(fp12b, cwd=d12, quiet=True,
+                          perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        root12b = tk.Tk()
+        root12b.withdraw()
+        holder12b = tk.Frame(root12b)
+        pan12b = fe.SessionPanel(holder12b, app12b)
+        app12b.subscribe(pan12b.sink)
+        app12b.loop.ctx.ask_user = pan12b.ask_user      # open_chat 同款接线
+        pan12b.input.insert("1.0", "让分身问我")
+        pan12b.on_send()
+        card12b = None
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            root12b.update()
+            time.sleep(0.03)
+            card12b = getattr(pan12b, "_last_ask_card", None)
+            if card12b is not None:
+                break
+        if card12b is None:
+            print("PANEL SMOKE FAIL(12b) 子代理 ask_user 卡未出现")
+            return 1
+        texts12b = []
+        walk6(card12b, texts12b)
+        if not any("[问手]" in str(t) for t in texts12b):
+            print("PANEL SMOKE FAIL(12b) 卡头缺 [标签] 归属: %r" % texts12b[:8])
+            return 1
+        card12b._finish({"label": "选项A"})
+        t0 = time.time()
+        while pan12b.busy and time.time() - t0 < 10:
+            root12b.update()
+            time.sleep(0.03)
+        pump(root12b, 0.3)
+        body12b = pan12b.chat.get("1.0", "end")
+        texts12b = []
+        walk6(card12b, texts12b)
+        if ("分身带回: 选项A" not in body12b or pan12b.busy
+                or not any("已选择:选项A" in str(t) for t in texts12b)):
+            print("PANEL SMOKE FAIL(12b) 答案未回子线程: busy=%s texts=%r"
+                  % (pan12b.busy, texts12b[:8]))
+            return 1
+        root12b.destroy()
+
+        # 12c) 设置页「分身是否允许用非当前模型」开关: 开→落盘→关(测后还原)
+        import provider as prov12
+        old12 = (prov12.load_settings().get("chat") or {}).get("sub_allow_other")
+        root12c = tk.Tk()
+        root12c.withdraw()
+        pset12 = fe.SettingsPanel(tk.Frame(root12c))
+        pset12._set_sub_allow("on")
+        ok12c = (prov12.load_settings().get("chat") or {}).get("sub_allow_other") is True
+        pset12._set_sub_allow("off")
+        ok12c = ok12c and ((prov12.load_settings().get("chat") or {})
+                           .get("sub_allow_other")) is False
+        ok12c = ok12c and "生效" in str(pset12._msg.cget("text"))
+        s12 = prov12.load_settings()                 # 还原: 不留测试痕
+        ch12 = s12.setdefault("chat", {})
+        if old12 is None:
+            ch12.pop("sub_allow_other", None)
+        else:
+            ch12["sub_allow_other"] = old12
+        prov12.save_settings(s12)
+        root12c.destroy()
+        if not ok12c:
+            print("PANEL SMOKE FAIL(12c) 分身开关往返失败")
+            return 1
+    finally:
+        agent_mod.build_sub_sysprompt = old_sp12
+        shutil.rmtree(d12, ignore_errors=True)
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡)")
     return 0
 
 

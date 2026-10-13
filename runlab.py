@@ -115,7 +115,10 @@ def run_cell(job, rep, provider_get, out_dir, sb_root):
     bus = instr.EventBus("lab_" + cell,
                          [instr.raw_store_sink(), instr.jsonl_sink(trace_path)])
     perms = perms_mod.Perms(auto="allow" if job.get("yes") else "deny")
-    registry = build_registry() if job.get("tools", True) else build_registry([])
+    # M14: 批跑排除 spawn —— 研究自变量是 model/knobs, 格里的 agent 偷偷派分身换模型
+    # 会毁掉整批数据的可比性(将来想研究跨族委派, 再加 job 字段开的口子).
+    registry = (build_registry(exclude=("spawn",)) if job.get("tools", True)
+                else build_registry([]))
     loop = agent.AgentLoop(p, registry, bus, sysprompt=job.get("sysprompt", ""),
                            cwd=sb, session=sess, perms=perms,
                            knobs=dict(job.get("knobs") or {}))

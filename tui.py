@@ -291,6 +291,9 @@ def render_sink():
         t, d = ev["type"], ev["data"]
         if d.get("internal"):             # 内部机械调用(记忆整理等)不渲染
             return
+        if d.get("sub"):
+            return    # M14: 分身事件不进终端(并行交织会毁掉滚动区); 结论在 spawn 的
+                      # tool_result 摘要里, 信息不丢
         if t == "turn_start":
             st["streamed"] = False
             print("\n" + CYAN + BOLD + "> " + RST + CYAN + d.get("user_text", "") + RST,

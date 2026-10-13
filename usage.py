@@ -91,7 +91,10 @@ def context_level(trace_path):
                 except Exception:
                     continue
                 if ev.get("type") == "llm_response":
-                    pt = (ev.get("data") or {}).get("usage", {}).get("prompt_tokens")
+                    d = ev.get("data") or {}
+                    if d.get("sub"):
+                        continue   # M14: 分身的水位不算父的水位(子是一次性小上下文)
+                    pt = (d.get("usage") or {}).get("prompt_tokens")
                     if pt:
                         last = pt
     except OSError:

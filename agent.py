@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 
 import instr
@@ -33,6 +34,12 @@ BACKOFF = 2.0       # 退避基数: 2s, 4s
 COMPACT_MIN_CHARS = 2000            # 会话小于此规模不压(摘要也花钱, 不做亏本买卖)
 AUTOCOMPACT_ENV = "AT_AUTOCOMPACT_TOK"
 AUTOCOMPACT_DEFAULT = 80000         # 默认水位线(prompt tokens); 0=关闭
+
+SUB_MAX_ITERS = 12      # M14: 分身的迭代熔断(父是 25 —— 子是一次性短任务)
+SUB_PARALLEL_MAX = 4    # M14: 一条消息里连续 spawn 的并发上限
+SUB_RESULT_CAP = 4000   # M14: 分身结论回传字符上限(超出截断, 防结论挤爆父上下文)
+SUB_PROMPT_CAP = 8000   # M14: 派活 prompt 字符上限
+SUB_JOIN_POLL = 0.2     # M14: 并行段等待/中断联动轮询粒度(同 ask_perm 逃生口家法)
 
 SUMMARIZER_PROMPT = (
     "你是会话压缩器. 把给定的 agent 对话历史压缩成一份'接续摘要', 供同一个 agent "
@@ -110,6 +117,38 @@ class AbortFlag:
         self.stop = True
 
 
+class SubBusProxy:
+    """M14: 分身事件打标中转 —— 给子循环的每个事件注入 sub/sub_label, 让它落进父
+    trace 时能归属到哪个分身. 只包 emit(全仓 bus 调用面仅 emit; 无 sink 读 ev
+    ["session"]), add_sink/session 转发只为封死意外用法.
+
+    注意: sub/sub_label 必须是普通键 —— jsonl_sink 会剥掉下划线前缀键, 研究字段
+    一旦写成 _sub 就全丢."""
+
+    def __init__(self, bus, sid, label):
+        self._bus, self._sid, self._label = bus, sid, label
+
+    @property
+    def session(self):
+        return self._bus.session
+
+    def add_sink(self, sink):
+        return self._bus.add_sink(sink)
+
+    def emit(self, type_, **data):
+        self._bus.emit(type_, sub=self._sid, sub_label=self._label, **data)
+
+
+def build_sub_sysprompt(cwd, registry, provider="", model="", agent_md=None):
+    """M14: 子代理系统提示词 = 完整环境提示词(含工具清单/AGENT.md) + SUB_RULES.
+
+    模块级函数 = 测试打桩缝: 真实构建含日期/环境块, golden 会跨天漂移; 场景与自检
+    里替换为常量(先例: version.WATCH_BASE / mcpclient.boot_mcp)."""
+    return (prompts_mod.build_sysprompt(cwd, registry=registry, provider=provider,
+                                        model=model, agent_md=agent_md)
+            + "\n\n" + prompts_mod.SUB_RULES)
+
+
 class TurnSummary:
     def __init__(self, iterations, usage_total, aborted, final_text, error=""):
         self.iterations = iterations
@@ -123,7 +162,8 @@ class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
                  cwd=None, session=None, preload=None, perms=None, knobs=None,
                  todos=None, stream=False, auto_memory=False, ask_user=None,
-                 platform=None, memory_level="standard", memory_overwrite=None):
+                 platform=None, memory_level="standard", memory_overwrite=None,
+                 sub_provider_fn=None, sub_models=None, sub_allow_other=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
@@ -137,7 +177,17 @@ class AgentLoop:
         self.perms = perms
         self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms,
                                  bus=bus, session=session, ask_user=ask_user,
-                                 platform=platform, memory_overwrite=memory_overwrite)
+                                 platform=platform, memory_overwrite=memory_overwrite,
+                                 sub_provider_fn=sub_provider_fn, sub_models=sub_models,
+                                 sub_allow_other=sub_allow_other)
+        self.ctx.spawn = self._spawn_one   # M14: 循环自己实现分身(工具层不知道 loop)
+        # M14 分身状态: seq/children 带锁(并行段多线程写); registry 视图与 AGENT.md 惰性一次
+        self._sub_seq = 0
+        self._sub_lock = threading.Lock()
+        self._sub_children = {}          # sid -> child loop(中断联动 _abort_children)
+        self._sub_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        self._sub_reg = None             # 惰性: 滤掉 spawn 的 registry 视图
+        self._sub_md = None              # 惰性: AGENT.md 发现结果(每父一次, N 个子不重走)
         if todos:
             self.ctx.todos = list(todos)    # M7: resume/compact 恢复任务清单
         self.session = session
@@ -218,6 +268,11 @@ class AgentLoop:
             # Ctrl+C: transcript 结构完整性优先(红线 1), 补齐配对再收工
             aborted = True
             self._fixup_after_interrupt()
+
+        with self._sub_lock:   # M14: 分身消耗并账 —— 缺它 REPL 落款/one-shot 汇总会漏计分身
+            for k in self._sub_usage:
+                usage_total[k] += self._sub_usage.get(k, 0) or 0
+                self._sub_usage[k] = 0
 
         summary = TurnSummary(iterations, usage_total, aborted, final_text, error)
         self.bus.emit("turn_end", iterations=iterations, usage_total=usage_total,
@@ -453,26 +508,243 @@ class AgentLoop:
         return None
 
     def _run_tool_calls(self, calls) -> bool:
-        """逐个执行 tool_call 并回填. 返回 True 表示被中断(红线 1: 配对必须补齐)."""
-        for tc in calls:
-            call_id = tc.get("id") or ""
-            fn = tc.get("function") or {}
-            name = fn.get("name") or ""
-            args_raw = fn.get("arguments") or ""
-            self.bus.emit("tool_call", name=name, args_raw=args_raw, call_id=call_id)
-            t0 = time.time()
-            ret = self._gate_and_dispatch(name, args_raw)
-            duration_ms = int((time.time() - t0) * 1000)
-            self.bus.emit("tool_result", call_id=call_id, ok=ret.ok,
-                          content_len=len(ret.content), content_sha1=sha1_text(ret.content),
-                          duration_ms=duration_ms, truncated=ret.truncated,
-                          _content=ret.content)
-            # 红线 1: 无论 ok/err/中断, 每个 call_id 都配对一条 tool 消息
-            self._append({"role": "tool", "tool_call_id": call_id,
-                          "content": ret.content})
+        """执行并回填 tool_call. 返回 True = 被中断.
+
+        红线 1: 每个 call_id 恒配对一条 tool 消息 —— 中断/未执行的也补 "aborted by
+        user"(旧实现在 abort 落于 calls 中间时留孤儿 id, 下轮请求 400; 2026-10-13 补齐).
+        M14: 连续全 spawn 段(单条也算, 每次至多 SUB_PARALLEL_MAX 条)并发跑; 回填恒按
+        calls 原序; 其余工具照旧顺序执行."""
+        i, n = 0, len(calls)
+        while i < n:
             if self.abort.stop:
+                self._fill_aborted(calls[i:])
                 return True
+            name = ((calls[i].get("function") or {}).get("name") or "")
+            if name == "spawn":
+                j = i
+                while (j < n and j - i < SUB_PARALLEL_MAX and
+                       ((calls[j].get("function") or {}).get("name") or "") == "spawn"):
+                    j += 1
+                if self._run_segment(calls, list(range(i, j))):
+                    self._fill_aborted(calls[j:])
+                    return True
+                i = j
+                continue
+            if self._run_one(calls[i]):
+                self._fill_aborted(calls[i + 1:])
+                return True
+            i += 1
         return False
+
+    def _run_one(self, tc) -> bool:
+        """顺序路单条执行(非 spawn 工具). 返回 True = 被中断."""
+        call_id = tc.get("id") or ""
+        fn = tc.get("function") or {}
+        name = fn.get("name") or ""
+        args_raw = fn.get("arguments") or ""
+        self.bus.emit("tool_call", name=name, args_raw=args_raw, call_id=call_id)
+        t0 = time.time()
+        ret = self._gate_and_dispatch(name, args_raw)
+        duration_ms = int((time.time() - t0) * 1000)
+        self.bus.emit("tool_result", call_id=call_id, ok=ret.ok,
+                      content_len=len(ret.content), content_sha1=sha1_text(ret.content),
+                      duration_ms=duration_ms, truncated=ret.truncated,
+                      _content=ret.content)
+        # 红线 1: 无论 ok/err/中断, 每个 call_id 都配对一条 tool 消息
+        self._append({"role": "tool", "tool_call_id": call_id,
+                      "content": ret.content})
+        return self.abort.stop
+
+    def _fill_aborted(self, rest):
+        """红线 1 兜底: 被中断而没轮到的 tool_call 也要配对, 否则下轮请求 400.
+        同 _fixup_after_interrupt 口径: 只补消息, 不补事件."""
+        for tc in rest:
+            self._append({"role": "tool", "tool_call_id": tc.get("id") or "",
+                          "content": "aborted by user"})
+
+    # ------ M14: spawn 段并行 ------
+    def _run_segment(self, calls, idxs) -> bool:
+        """一段 spawn 并发跑(daemon 线程 + 父轮询中断联动). 返回 True = 被中断.
+
+        父面事件序确定(全段 tool_call 原序先发 → tool_result 原序后发); 子面事件在各自
+        线程交织(带 sub 标记). 中断时短宽限后不再等慢子 —— 已付费的请求在后台收尾,
+        结果如实写"未回". 不用 ThreadPoolExecutor: 池线程非 daemon, 退出/Ctrl+C 会被
+        shutdown(wait=True) 挂到子请求超时(120s), daemon+轮询是本库现成家法."""
+        for k in idxs:                     # ① 全段先发调用块(原序)
+            fn = calls[k].get("function") or {}
+            self.bus.emit("tool_call", name=fn.get("name") or "",
+                          args_raw=fn.get("arguments") or "",
+                          call_id=calls[k].get("id") or "")
+        results, threads = {}, []
+        for k in idxs:                     # ② 每 call 一条 daemon 线程
+            th = threading.Thread(target=self._sub_worker, args=(calls[k], k, results),
+                                  daemon=True, name="at-sub-%d" % k)
+            threads.append(th)
+            th.start()
+        # ③ 等待 + 中断联动: 反复置子 abort —— 盖住"子刚开工, run_turn 头会复位标志"的窗口
+        interrupted = False
+        try:
+            while True:
+                if self.abort.stop:
+                    interrupted = True
+                if interrupted:
+                    self._abort_children()
+                alive = [th for th in threads if th.is_alive()]
+                if not alive:
+                    break
+                for th in alive:
+                    th.join(SUB_JOIN_POLL)
+                if interrupted:
+                    break              # 短宽限已给; 慢子不阻塞收工(后台收尾, 账不丢)
+        except KeyboardInterrupt:      # Ctrl+C 只落主线程: 与中断同口径收口, 不外抛
+            interrupted = True
+            self._abort_children()
+        if interrupted:
+            self._abort_children()     # 最后一发: 盖宽限期内才进 run_turn 的子
+        for k in idxs:                 # ④ 恒按 calls 原序回填(红线 1)
+            ret = results.get(k) or tools.ToolRet(
+                False, "分身被中断, 结果未回(子代理可能仍在后台收尾)")
+            t0 = results.get(("t0", k)) or time.time()
+            self.bus.emit("tool_result", call_id=calls[k].get("id") or "", ok=ret.ok,
+                          content_len=len(ret.content),
+                          content_sha1=sha1_text(ret.content),
+                          duration_ms=int((time.time() - t0) * 1000),
+                          truncated=ret.truncated, _content=ret.content)
+            self._append({"role": "tool", "tool_call_id": calls[k].get("id") or "",
+                          "content": ret.content})
+        return interrupted or self.abort.stop
+
+    def _sub_worker(self, tc, k, results):
+        """段内单条 spawn 的线程体: 只过门+分发(与主路同一条权限门). 异常兜底在
+        gate/dispatch 层, 本层再兜一次 —— 线程体绝不外抛(否则结果永远填不上)."""
+        results[("t0", k)] = time.time()
+        fn = tc.get("function") or {}
+        try:
+            results[k] = self._gate_and_dispatch(fn.get("name") or "",
+                                                 fn.get("arguments") or "")
+        except Exception as ex:
+            results[k] = tools.ToolRet(False, "spawn 线程崩: %s: %s"
+                                       % (type(ex).__name__, ex))
+
+    def _abort_children(self):
+        """把父的中断旗传给所有在跑的子(子各有自己的 AbortFlag —— 不能共享父的:
+        子的 run_turn 头会复位它)."""
+        with self._sub_lock:
+            kids = list(self._sub_children.values())
+        for c in kids:
+            try:
+                c.abort.set()
+            except Exception:
+                pass
+
+    # ------ M14: 分身(子代理) ------
+    def _spawn_one(self, prompt, label="", model=""):
+        """派一个分身子代理跑任务, 结论以 ToolRet 回给父模型. exec 在段线程里
+        (见 _run_segment)—— 单条 spawn 也走线程, 父线程才能轮询中断."""
+        if self.ctx.sub:
+            return tools.ToolRet(False, "分身不能再派分身(深度上限 1 层) —— 自己把活干完.")
+        if self.abort.stop:
+            return tools.ToolRet(False, "父代理已中断, 分身未启动.")
+        prompt = prompt.strip()[:SUB_PROMPT_CAP]
+        prov, who = self.provider, "%s/%s" % (self.provider.name, self.provider.model)
+        if model:
+            fn = self.ctx.sub_provider_fn
+            if fn is None:
+                return tools.ToolRet(
+                    False, "spawn: 本环境不支持指定分身模型(%r) —— 省略 model 用当前"
+                           "模型, 或到前端聊天窗里跑." % model)
+            allow = self.ctx.sub_allow_other      # 设置页开关(live callable); 默认关
+            try:
+                allow = bool(allow() if callable(allow) else allow)
+            except Exception:
+                allow = False
+            if not allow:
+                return tools.ToolRet(
+                    False, "spawn: 分身只允许用当前对话模型(设置→分身「允许用非当前模型」"
+                           "未开) —— 省略 model 用当前模型即可; 想换模型请让用户去设置里开.")
+            try:
+                prov2 = fn(model)
+            except Exception:
+                prov2 = None
+            if prov2 is None:                      # 点名了却解析不到: 回喂候选让模型自纠
+                sm = self.ctx.sub_models
+                try:
+                    names = list(sm() if callable(sm) else sm) if sm else []
+                except Exception:
+                    names = []
+                tail = ("当前可用的: " + ", ".join(names[:20])) if names else \
+                    "先确认该 agent 已加入「我的模型」且 key 可用"
+                return tools.ToolRet(
+                    False, "spawn: 清单里没有可用的 %r(写法=家/型号, 如 "
+                           "deepseek/deepseek-v4-pro) —— %s." % (model, tail))
+            prov, who = prov2, model
+        with self._sub_lock:
+            self._sub_seq += 1
+            sid = "s%d" % self._sub_seq
+        label = label or sid
+        reg = self._sub_registry()
+        # 默认子与父共用同一个 provider 对象(不 copy —— copy 会连 FakeProvider 的剧本
+        # 步进一起复制毁回放; Provider.send 只读配置, 并发无害).
+        child = AgentLoop(
+            prov, reg, SubBusProxy(self.bus, sid, label),
+            sysprompt=build_sub_sysprompt(self.ctx.cwd, reg, prov.name, prov.model,
+                                          self._sub_agent_md()),
+            max_iters=SUB_MAX_ITERS, cwd=self.ctx.cwd, session=None,   # 不落 transcript
+            perms=self.perms,          # 同一道门: 内层写/执行照弹框确认
+            knobs=self.knobs, stream=False, auto_memory=False,
+            ask_user=self._sub_ask(label),   # 头加 [标签] 前缀, 答案回各自线程
+            platform=None)                   # 分身不直控界面(platform 工具优雅降级)
+        child.ctx.sub = True                     # 深度守卫: 子不能再派
+        child.ctx.sub_provider_fn = None         # 子无模型解析器
+        child.autocompact_tokens = 0             # 一次性上下文: 不做隐式摘要(防隐形花费)
+        with self._sub_lock:
+            self._sub_children[sid] = child
+        try:
+            s = child.run_turn(prompt)
+        except Exception as ex:
+            return tools.ToolRet(False, "分身崩了: %s: %s" % (type(ex).__name__, ex))
+        finally:
+            with self._sub_lock:
+                self._sub_children.pop(sid, None)
+        with self._sub_lock:                     # 账目并回父轮(见 run_turn 收尾)
+            for k in self._sub_usage:
+                self._sub_usage[k] += (s.usage_total or {}).get(k, 0) or 0
+        ok = not s.aborted and not s.error
+        body = (s.final_text or "").strip()
+        head = "[分身 %s · %s] 模型=%s · %d 轮 · in %s/out %s tokens" % (
+            sid, label, who, s.iterations,
+            s.usage_total.get("prompt_tokens", 0),
+            s.usage_total.get("completion_tokens", 0))
+        if s.error:
+            head += " · 出错: %s" % str(s.error)[:120]
+        if s.aborted:
+            head += " · 被中断"
+        text = head + "\n—— 分身结论 ——\n" + (body or "(分身没有给出结论)")
+        return tools.ToolRet(ok, text[:SUB_RESULT_CAP], truncated=len(text) > SUB_RESULT_CAP)
+
+    def _sub_registry(self):
+        """子代理的工具视图: 排掉 spawn(深度守卫只在 dispatch 层, schemas()/系统提示词
+        的工具清单也要干净 —— 否则模型白试一轮)."""
+        if self._sub_reg is None:
+            self._sub_reg = self.registry.view_of(exclude=("spawn",))
+        return self._sub_reg
+
+    def _sub_agent_md(self):
+        if self._sub_md is None:
+            try:
+                self._sub_md = prompts_mod.discover_agent_md(self.ctx.cwd)
+            except Exception:
+                self._sub_md = []
+        return self._sub_md
+
+    def _sub_ask(self, label):
+        """子的 ask_user 包一层: 头部 [标签] 前缀 = 界面归属; 答案经各自回调回各自线程."""
+        ask = self.ctx.ask_user
+        if ask is None:
+            return None          # REPL/批跑: 子的 ask_user 工具照旧优雅降级
+        def wrapped(question, header, options):
+            return ask(question, "[%s] %s" % (label, header or "分身提问"), options)
+        return wrapped
 
     def _gate_and_dispatch(self, name, args_raw):
         """M2 权限门: 过门才执行; 拒绝不是异常 —— 拒绝消息作为 error ToolRet 回喂模型自纠."""

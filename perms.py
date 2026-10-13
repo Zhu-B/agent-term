@@ -17,12 +17,17 @@ ask_fn(tool, args) -> "allow" | "always" | "deny" | None(None 当 deny):
 """
 from __future__ import annotations
 
+import threading
+
 
 class Perms:
     def __init__(self, ask_fn=None, auto="deny"):
         self.ask_fn = ask_fn   # (tool: dict, args: dict) -> "allow"|"always"|"deny"|None
         self.auto = auto       # ask_fn 为空时的自动策略: "deny"(默认, 安全) | "allow"(--yes)
         self.always = set()    # 本会话内用户选过"总允许"的工具名
+        # M14: 分身并行时多线程问人必须串行 —— REPL 的 input() 并发会交错提示行
+        # 并串读 stdin 把答案配错(前端弹框本来天然串行, 加锁无副作用).
+        self._ask_lock = threading.Lock()
 
     def decide(self, tool, args):
         """返回 (verdict, allowed_by): verdict ∈ allow/deny,
@@ -35,7 +40,10 @@ class Perms:
             return "allow", "session-always"
         if self.ask_fn is None:
             return ("allow" if self.auto == "allow" else "deny"), "auto:%s" % self.auto
-        ans = self.ask_fn(tool, args or {})
+        with self._ask_lock:               # 快路径(上面三条)不进锁; 只有真问人才串行
+            if name in self.always:        # 等锁期间别的子已选了"总允许": 不再重复问
+                return "allow", "session-always"
+            ans = self.ask_fn(tool, args or {})
         if ans == "always":
             self.always.add(name)
             return "allow", "user-always"

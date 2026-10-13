@@ -160,6 +160,8 @@ def plain_sink():
         d = ev["data"]
         if d.get("internal"):             # 内部机械调用(记忆整理等)不渲染
             return
+        if d.get("sub"):
+            return    # M14: 分身事件不进终端(结论在 spawn 的 tool_result 摘要里)
         if t == "turn_start":
             st["streamed"] = False
             print("\n> %s" % d.get("user_text", ""))

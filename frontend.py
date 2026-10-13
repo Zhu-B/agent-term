@@ -124,6 +124,21 @@ def project(ev):
     t, d = ev["type"], ev["data"]
     if d.get("internal"):                 # 内部机械调用(轮末记忆整理等): 不进 UI
         return None
+    if d.get("sub"):                      # M14: 分身事件只投影子集(子的正文不投影=防冒充主轮)
+        sid, lb = d.get("sub"), d.get("sub_label") or d.get("sub")
+        if t == "llm_request":
+            return {"type": "sub_req", "sid": sid, "label": lb, "model": d.get("model")}
+        if t == "tool_call":
+            return {"type": "sub_tool_call", "sid": sid, "label": lb,
+                    "name": d.get("name"), "args": (d.get("args_raw") or "")[:120]}
+        if t == "tool_result":
+            return {"type": "sub_tool_result", "sid": sid, "label": lb,
+                    "ok": bool(d.get("ok")), "ms": d.get("duration_ms"),
+                    "content": (d.get("_content") or "")[:200]}
+        if t == "turn_end":
+            return {"type": "sub_done", "sid": sid, "label": lb,
+                    "iters": d.get("iterations"), "aborted": bool(d.get("aborted"))}
+        return None                       # 子的 llm_response/正文/turn_start 等全静默
     if t == "llm_request":
         return {"type": t, "model": d.get("model")}
     if t == "llm_chunk":                      # M6 流式增量(小事件, 逐字呈现用)
@@ -170,6 +185,11 @@ def project(ev):
         return {"type": t, "where": d.get("where"),
                 "repr": (d.get("repr_") or "")[:200]}
     return None
+
+
+def _subpre(ev):
+    """M14: 分身行前缀 —— 「[标签]」; 无标签退空(子收工行仍靠缩进可辨)."""
+    return "[%s]" % ev["label"] if ev.get("label") else ""
 
 
 class SessionPanel:
@@ -865,6 +885,22 @@ class SessionPanel:
                 if len(content.splitlines()) > 8:
                     shown += "\n…(截选前8行)"
                 self._insert(shown + "\n", "res" if ev["ok"] else "err")
+        # ---- M14: 分身行(dim; 子代理的请求/工具/收工一眼归属) ----
+        elif t == "sub_req":
+            self._insert("  ⤷%s ◷ %s 请求中…\n" % (_subpre(ev), ev.get("model")), "dim")
+        elif t == "sub_tool_call":
+            self._insert("  ⤷%s ● %s %s\n" % (_subpre(ev), ev["name"], ev["args"]), "dim")
+        elif t == "sub_tool_result":
+            self._insert("  ⤷%s ⎿ %s %.1fs\n"
+                         % (_subpre(ev), "ok" if ev["ok"] else "err",
+                            (ev["ms"] or 0) / 1000.0), "dim")
+            first = (ev.get("content") or "").strip().splitlines()
+            if first:
+                self._insert("  ⤷ %s\n" % first[0][:100], "dim")
+        elif t == "sub_done":
+            self._insert("  ⤷%s ■ 分身收工(%s 轮%s)\n"
+                         % (_subpre(ev), ev["iters"],
+                            " · 已中断" if ev["aborted"] else ""), "dim")
         elif t == "perm_decision":
             if ev["decision"] != "allow":
                 self._insert("⚠ 权限拦截: %s → %s(已回喂模型)\n"
@@ -1021,6 +1057,8 @@ class SessionPanel:
     def ask_perm(self, tool, args):
         if self._allow_all:
             return "allow"
+        if self.app.loop.abort.stop:       # M14: 轮已中断(含收尾中的分身)就不再弹框
+            return "deny"
         answer = {"v": "deny"}
         done = threading.Event()
         self.q.put({"type": "_perm_ask", "tool": tool, "args": args or {},
@@ -2527,6 +2565,21 @@ class SettingsPanel:
                  bg=C["asstbg"], fg=C["dim"], font=F(9),
                  wraplength=420, justify="left").pack(side="left", padx=(12, 0))
 
+        self._sec("分身(子代理)")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=10)
+        tk.Label(row, text="分身是否允许用非当前对话模型", bg=C["asstbg"],
+                 fg=C["text"], font=F(10)).pack(side="left")
+        so = (s.get("chat") or {}).get("sub_allow_other", False)
+        self._pills(row, self.ON_OFF, "on" if so else "off", self._set_sub_allow)
+        tk.Label(row, text="开 = agent 派分身时可按任务自己挑更划算的型号(从「可调用 "
+                           "agent」清单; 一条消息里多个分身可各用各的); 关 = 分身恒用"
+                           "当前对话模型, 点名换模型会被拒; 改后下一个 spawn 生效",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9),
+                 wraplength=430, justify="left").pack(side="left", padx=(12, 0))
+
         self._msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
                              font=F(9), justify="left")
         self._msg.pack(anchor="w", padx=30, pady=(10, 0))
@@ -2559,6 +2612,14 @@ class SettingsPanel:
         provider_mod.save_settings(s)
         name = dict(self.MEM_OVERWRITE).get(key, key)
         self._msg.configure(text="✓ 同名覆盖策略: %s —— 下一轮起对所有聊天窗生效" % name)
+
+    # ---- 分身开关(M14: 是否允许 spawn 用非当前对话模型; 默认关) ----
+    def _set_sub_allow(self, on_off):
+        s = provider_mod.load_settings()
+        s.setdefault("chat", {})["sub_allow_other"] = (on_off == "on")
+        provider_mod.save_settings(s)
+        self._msg.configure(text="✓ 分身允许用非当前模型: %s —— 下一个 spawn 起生效"
+                             % ("开(agent 可自己挑)" if on_off == "on" else "关"))
 
 
 class VoicePanel:
@@ -3414,11 +3475,15 @@ class VersionPanel:
         """worker 线程: agent 跑一轮 → 收工三段(校验还原→入档→报告) → 报告入队.
         全程只入 self.q, 绝不碰控件(线程铁律); 正常/异常/中断同一条收工路."""
         import perms as perms_mod
+        from tools import build_registry
         app = None
         err, aborted = "", False
         try:
             app = AgentApp(pc, cwd=self.cwd, quiet=True,
                            perms=perms_mod.Perms(ask_fn=self._ask),
+                           # M14: 客制化排除 spawn —— 单线改软件任务派分身收益低, 且多路
+                           # 改动+快照收工归属乱; 想留口子时去掉这个 exclude 即可
+                           registry=build_registry(exclude=("spawn",)),
                            sysprompt_extra=CUSTOM_SP, auto_memory=False)
             app.subscribe(self._custom_sink)
             self._app = app
@@ -3466,6 +3531,9 @@ class VersionPanel:
             # 直接拒(不弹框) —— 防 bash 绕道删掉回滚保险本身; deny 回喂模型自纠
             if version_mod.guard_bash_command(args.get("command") or ""):
                 return "deny"
+        app = self._app
+        if app is not None and app.loop.abort.stop:   # M14: 已中断就不再弹新框
+            return "deny"
         answer = {"v": "deny"}
         done = threading.Event()
         self.q.put({"type": "_perm_ask", "tool": tool, "args": args or {},
@@ -3923,6 +3991,17 @@ class AppShell:
         # M13.2: platform 工具的界面直控通道(跳页/生成流水线)
         app.platform = panel.platform
         app.loop.ctx.platform = panel.platform
+        # M14: spawn 指定模型的解析器("家/型号" → Provider 副本); 挂 app+ctx 双份
+        # (app 那份供 resume/clear 重建 loop 时带上, ctx 那份供当前 loop 立即生效)
+        app.sub_provider_fn = self._sub_provider_for
+        app.loop.ctx.sub_provider_fn = self._sub_provider_for
+        app.sub_models = (lambda: [x["label"] for x in self.available_models()])
+        app.loop.ctx.sub_models = app.sub_models   # spawn 报错回喂候选清单用
+        # M14: 分身是否允许用非当前对话模型(设置页开关; 实时读 —— 改后下一个 spawn 即生效)
+        app.sub_allow_other = (lambda: bool((provider_mod.load_settings()
+                                             .get("chat") or {})
+                                            .get("sub_allow_other", False)))
+        app.loop.ctx.sub_allow_other = app.sub_allow_other
         top.protocol("WM_DELETE_WINDOW", lambda k=key: self._close_chat(k))
         self.chats[key] = panel
         self._relabel_chats(label)             # 组内 ≥2 扇: 每扇名补 (1)(2)(含本扇)
@@ -3998,6 +4077,26 @@ class AppShell:
         elif entry.get("key"):                 # 条目专用 key(同模型多 api 时用)
             pc.key, pc.available, pc.key_from_store = entry["key"], True, True
         return pc
+
+    def _sub_provider_for(self, spec):
+        """M14: 分身的模型名解析(比 _provider_for 宽容). 模型只看得见工具描述里的
+        示例写法("glm/glm-5.2"), 而用户在「可调用 agent」里的条目可能带 （槽名/备注）
+        后缀 —— 精确 label 不中就按 家/型号 前缀匹配; 多命中取清单靠前者(env/首槽档
+        优先). 无匹配返 None(spawn 侧回喂"先确认已加入我的模型")."""
+        spec = (spec or "").strip()
+        if not spec:
+            return None
+        p = self._provider_for(spec)           # ① 精确 label(模型照抄了用户说的全名)
+        if p is not None:
+            return p
+        low = spec.lower()
+        for m in self.available_models():      # ② 前缀: "glm/glm-5.2" 命中 "glm/glm-5.2（公司）"
+            lab = m["label"].lower()
+            if lab == low or lab.startswith(low + "（"):
+                p = self._provider_for(m["label"])
+                if p is not None:
+                    return p
+        return None
 
     # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):

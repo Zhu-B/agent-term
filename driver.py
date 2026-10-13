@@ -39,7 +39,8 @@ class AgentApp:
                  registry=None, knobs=None, resume=False, mode="app", quiet=False,
                  stream=False, auto_memory=False, sysprompt_extra=None,
                  ask_user=None, platform=None, memory_level="standard",
-                 memory_overwrite=None):
+                 memory_overwrite=None, sub_provider_fn=None, sub_models=None,
+                 sub_allow_other=None):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
@@ -55,6 +56,10 @@ class AgentApp:
         self.sysprompt_extra = sysprompt_extra or ""
         self.ask_user = ask_user   # ask_user 工具的选择通道(前端注入); None=无界面
         self.platform = platform   # platform 工具的界面直控通道(前端注入); None=无界面
+        # M14: spawn 指定模型的解析器 label("家/型号")->Provider(前端注入); None=不支持指定
+        self.sub_provider_fn = sub_provider_fn
+        self.sub_models = sub_models   # 可调用清单(list/callable)——spawn 报错回喂候选
+        self.sub_allow_other = sub_allow_other   # 设置页「分身允许用非当前模型」(bool/callable)
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -84,7 +89,10 @@ class AgentApp:
                                     auto_memory=self.auto_memory,
                                     ask_user=self.ask_user, platform=self.platform,
                                     memory_level=self.memory_level,
-                                    memory_overwrite=self.memory_overwrite)
+                                    memory_overwrite=self.memory_overwrite,
+                                    sub_provider_fn=self.sub_provider_fn,
+                                    sub_models=self.sub_models,
+                                    sub_allow_other=self.sub_allow_other)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]

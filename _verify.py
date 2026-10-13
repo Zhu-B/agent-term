@@ -29,6 +29,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -85,6 +87,55 @@ class FakeProvider(provider_mod.Provider):
                           latency_ms=3, raw=raw)
 
 
+class RuleProvider(provider_mod.Provider):
+    """内容分发 provider(M14 并行/分身测试用): 按 payload 特征选响应, 与线程调度无关.
+    rules=[(pred(payload)->bool, message_dict), ...]; 都不命中 → default(无则大声失败).
+
+    message 里两个私有键: "_sleep"=返回前先睡(并行墙钟测试), "_usage"=覆盖记账(水位测试).
+    判定水印: 子系统提示词含 _SUB_SP ⇒ 这是子请求 —— 注意不能只按任务子串判父/子:
+    子的派活 prompt 会以 tool_calls 形式出现在父的收尾轮请求里."""
+
+    def __init__(self, rules, default=None, name="rule", model="rule-model"):
+        super().__init__(name, {"base_url": "", "key_env": "AT_FAKE_KEY",
+                                "model": model, "family": "test"})
+        self.available = True
+        self.rules = list(rules)
+        self.default = default
+        self.sends = 0
+
+    def build_payload(self, messages, tools=None, **extra):
+        return {"model": self.model, "messages": messages, "tools": tools or []}
+
+    def send(self, payload, on_chunk=None):
+        self.sends += 1
+        for pred, msg in self.rules:
+            if pred(payload):
+                msg = dict(msg)
+                delay = msg.pop("_sleep", 0)
+                if delay:
+                    time.sleep(delay)
+                return self._mk(msg)
+        if self.default is None:
+            raise RuntimeError("RuleProvider 无规则命中: %s"
+                               % json.dumps(payload, ensure_ascii=False)[:200])
+        return self._mk(dict(self.default))
+
+    def _mk(self, msg):
+        usage = msg.pop("_usage", None) or {"prompt_tokens": 11,
+                                            "completion_tokens": 7, "total_tokens": 18}
+        finish = "tool_calls" if msg.get("tool_calls") else "stop"
+        raw = {"choices": [{"message": {"role": "assistant", **msg},
+                            "finish_reason": finish}], "usage": usage}
+        return ChatResult(message={"role": "assistant", **msg},
+                          usage=usage, finish_reason=finish,
+                          latency_ms=3, raw=raw)
+
+
+# M14: 子代理系统提示词的打桩常量 —— 真实构建含日期(跨天漂移破 golden);
+# 场景/自检里 agent.build_sub_sysprompt 被替换成它, RuleProvider 也拿它当"子请求"水印
+_SUB_SP = "verify-sub"
+
+
 # ------ Scenario ------
 def load_scenario(path):
     prompt, setup, asks, steps, expect, mcp = "", {}, [], [], {}, ""
@@ -135,12 +186,15 @@ def run_scenario(sc):
     if sc.get("mcp"):
         # 剧本声明的假 MCP 清单(req/ 下, 确定性 echo server)
         mcp = mcpclient.boot_mcp(registry, os.path.join(REQ, sc["mcp"]))
+    old_sub_sp = agent.build_sub_sysprompt      # M14: 子系统提示词打桩(日期漂移破 golden)
+    agent.build_sub_sysprompt = lambda cwd, registry=None, provider="", model="", agent_md=None: _SUB_SP
     try:
         loop = agent.AgentLoop(FakeProvider(sc["steps"]), registry, bus,
                                sysprompt="verify", cwd=sb, session=sess,
                                perms=perms_mod.Perms(ask_fn=ask_fn))
         summary = loop.run_turn(sc["prompt"])
     finally:
+        agent.build_sub_sysprompt = old_sub_sp
         for c in mcp:
             c.shutdown()
 
@@ -1577,6 +1631,315 @@ def memory_merge_selfcheck() -> list:
     return checks
 
 
+# ------ spawn/分身 self-check (M14) ------
+def spawn_selfcheck() -> list:
+    """分身: 工具层校验/深度守卫/模型门控(开关允许才可点名, 混家并行, 候选回喂)/
+    单分身全流程/双分身并行(原序回填+真并行墙钟)/中断联动/计费并账/水位不染/
+    MCP 并发/共享权限门串行弹框."""
+    checks = []
+    old_sp = agent.build_sub_sysprompt
+    agent.build_sub_sysprompt = lambda cwd, registry=None, provider="", model="", agent_md=None: _SUB_SP
+
+    def _is_child(payload):
+        return any(m.get("role") == "system" and _SUB_SP in (m.get("content") or "")
+                   for m in payload["messages"])
+
+    def _has_tool(payload):
+        return any(m.get("role") == "tool" for m in payload["messages"])
+
+    def _task(payload):
+        for m in payload["messages"]:
+            if m.get("role") == "user":
+                return m.get("content") or ""
+        return ""
+
+    def _init(payload):
+        return not _is_child(payload) and not _has_tool(payload)
+
+    def _fin(payload):
+        return not _is_child(payload) and _has_tool(payload)
+
+    def tc(mid, args):
+        return {"id": mid, "type": "function",
+                "function": {"name": "spawn", "arguments": json.dumps(args)}}
+
+    def spawn_msg(mid, args):
+        return {"content": "", "tool_calls": [tc(mid, args)]}
+
+    d = tempfile.mkdtemp(prefix="at_v_sp_")
+    try:
+        reg = build_registry()
+
+        # ① 工具层: 未启用降级 / 缺 prompt / label 清洗≤16 透传
+        r0 = reg.dispatch("spawn", json.dumps({"prompt": "x"}), tools.ToolCtx(cwd=d))
+        seen = []
+        ctx_ok = tools.ToolCtx(cwd=d, spawn=lambda p, l, m: (
+            seen.append((p, l, m)), tools.ToolRet(True, "ok"))[1])
+        r1 = reg.dispatch("spawn", json.dumps({}), ctx_ok)
+        r2 = reg.dispatch("spawn", json.dumps(
+            {"prompt": "干活", "label": " 甲 乙 丙 丁 戊 己 庚 辛 壬 癸 "}), ctx_ok)
+        lbl = seen[0][1] if seen else ""
+        checks.append(("spawn:未启用降级/缺prompt拒/label清洗≤16透传",
+                       (not r0.ok) and "未启用" in r0.content
+                       and (not r1.ok) and "缺 prompt" in r1.content
+                       and r2.ok and len(seen) == 1 and len(lbl) == 16
+                       and lbl.startswith("甲 乙 丙") and "\n" not in lbl
+                       and seen[0][0] == "干活", ""))
+
+        # ② 深度守卫(子不能再派) + 无解析器环境给 model 的降级
+        lp = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_sp_g", []),
+                             sysprompt="verify", cwd=d)
+        lp.ctx.sub = True
+        rd = lp._spawn_one("活儿")
+        lp.ctx.sub = False
+        rm = lp._spawn_one("活儿", "", "glm/glm-5.2")
+        checks.append(("spawn:深度守卫+无解析器给model明确报错",
+                       (not rd.ok) and "不能再派分身" in rd.content
+                       and (not rm.ok) and "本环境不支持指定分身模型" in rm.content, ""))
+
+        # ③ 视图排除: 子 registry 没有 spawn(工具清单/schemas 同源干净, 不止 dispatch 拦)
+        v8 = reg.view_of(exclude=("spawn",))
+        r8 = v8.dispatch("spawn", "{}", tools.ToolCtx(cwd=d))
+        checks.append(("spawn:子视图排掉spawn(schemas/清单同源干净)",
+                       "spawn" not in v8.tools and len(v8.tools) == len(reg.tools) - 1
+                       and (not r8.ok) and "unknown tool" in r8.content, ""))
+
+        # ④ 子模型门控与解析: 开关允许才可点名换家 / 未开点名被拒并指路设置 /
+        #    不点名跟父 / 允许但清单没有=回喂候选
+        p_other = RuleProvider([(_is_child, {"content": "换家答案"})],
+                               name="other", model="other-9")
+
+        def resolver(spec):
+            return p_other if spec == "other/other-9" else None
+
+        def run_pair(spawn_args, allow=None):
+            p_root = RuleProvider([(_is_child, {"content": "同家答案"}),
+                                   (_init, spawn_msg("spx", spawn_args)),
+                                   (_fin, {"content": "父收尾"})])
+            evs = []
+            lpx = agent.AgentLoop(p_root, reg, instr.EventBus("v_sp_m", [evs.append]),
+                                  sysprompt="verify", cwd=d, sub_provider_fn=resolver,
+                                  sub_allow_other=allow,
+                                  sub_models=lambda: ["other/other-9", "rule/rule-model"])
+            lpx.run_turn("干活")
+            cps = {e["data"]["provider"] for e in evs
+                   if e["type"] == "llm_request" and e["data"].get("sub")}
+            tm = [m for m in lpx.messages if m.get("role") == "tool"]
+            return cps, (tm[0]["content"] if tm else "")
+
+        cp_a, ct_a = run_pair({"prompt": "查一下", "model": "other/other-9"}, allow=True)
+        cp_b, ct_b = run_pair({"prompt": "查一下", "model": "other/other-9"})   # 开关未开
+        cp_c, ct_c = run_pair({"prompt": "查一下"})                             # 不点名
+        cp_d, ct_d = run_pair({"prompt": "查一下", "model": "ghost/x"}, allow=True)
+        checks.append(("spawn:开关允许才可点名换家/未开点名被拒并指路/不点名跟父",
+                       cp_a == {"other"} and "模型=other/other-9" in ct_a
+                       and not cp_b and "未开" in ct_b and "设置" in ct_b
+                       and cp_c == {"rule"} and "模型=rule/rule-model" in ct_c, ""))
+        checks.append(("spawn:允许但清单没有=回喂候选清单自纠",
+                       not cp_d and "当前可用的: other/other-9" in ct_d, ""))
+
+        # ④b 混家并行: 一条消息里两个分身各点名不同家 → 各自换家(用户点名的能力)
+        p_mix = RuleProvider([
+            (_is_child, {"content": "同家答案"}),
+            (_init, {"content": "", "tool_calls": [
+                tc("x1", {"prompt": "任务X", "model": "other/other-9"}),
+                tc("x2", {"prompt": "任务Y", "model": "mix/mix-1"})]}),
+            (_fin, {"content": "混家汇总"}),
+        ], name="mix-root", model="mix-root-1")
+        p_other2 = RuleProvider([(_is_child, {"content": "乙家答案"})],
+                                name="mix", model="mix-1")
+
+        def resolver2(spec):
+            return {"other/other-9": p_other, "mix/mix-1": p_other2}.get(spec)
+
+        evs4b = []
+        lp4b = agent.AgentLoop(p_mix, reg, instr.EventBus("v_sp_mix", [evs4b.append]),
+                               sysprompt="verify", cwd=d, sub_provider_fn=resolver2,
+                               sub_allow_other=True)
+        s4b = lp4b.run_turn("两个分身各换一家")
+        sub_provs = {e["data"]["provider"] for e in evs4b
+                     if e["type"] == "llm_request" and e["data"].get("sub")}
+        tm4b = [m["content"] for m in lp4b.messages if m.get("role") == "tool"]
+        checks.append(("spawn:一条消息混家并行(两分身各点名一家, 结论各自回)",
+                       s4b.final_text == "混家汇总" and sub_provs == {"other", "mix"}
+                       and len(tm4b) == 2 and "换家答案" in tm4b[0]
+                       and "乙家答案" in tm4b[1], str(sub_provs)))
+
+        # ⑤ 单分身全流程(真 read + jsonl 落盘): 结论回传/配对/打标/sub非_前缀/并账
+        with open(os.path.join(d, "a.txt"), "w", encoding="utf-8") as f:
+            f.write("l1\nl2\nl3\n")
+        tp = os.path.join(d, "one.jsonl")
+        fp4 = FakeProvider([
+            spawn_msg("sp1", {"prompt": "读 a.txt 数行数并报数字", "label": "数行"}),
+            {"content": "", "tool_calls": [{"id": "r1", "type": "function",
+                "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]},
+            {"content": "a.txt 共 3 行"},
+            {"content": "分身回报: 3 行"},
+        ], count_sends=True)
+        lp4 = agent.AgentLoop(fp4, build_registry(),
+                              instr.EventBus("v_sp_single", [instr.jsonl_sink(tp)]),
+                              sysprompt="verify", cwd=d)
+        s4 = lp4.run_turn("数一下行数")
+        raw4 = open(tp, encoding="utf-8").read()
+        evs4 = [json.loads(x) for x in raw4.splitlines() if x.strip()]
+        subs4 = [e for e in evs4 if (e.get("data") or {}).get("sub")]
+        creq4 = [e for e in subs4 if e["type"] == "llm_request"]
+        ctools4 = [t["function"]["name"] for t in
+                   ((creq4[0]["data"].get("payload") or {}).get("tools") or [])] if creq4 else []
+        tm4 = [m for m in lp4.messages if m.get("role") == "tool"]
+        paired4 = {m.get("tool_call_id") for m in tm4}
+        ids4 = [c.get("id") for m in lp4.messages if m.get("role") == "assistant"
+                for c in (m.get("tool_calls") or [])]
+        checks.append(("spawn:单分身全流程(真read/结论回传/配对/打标/sub非_前缀/子清单无spawn)",
+                       s4.final_text == "分身回报: 3 行"
+                       and tm4 and "—— 分身结论 ——" in tm4[0]["content"]
+                       and "a.txt 共 3 行" in tm4[0]["content"]
+                       and ids4 and all(i in paired4 for i in ids4)
+                       and subs4 and all(e["data"].get("sub") == "s1" for e in subs4)
+                       and '"sub"' in raw4 and '"_sub"' not in raw4
+                       and ctools4 and "spawn" not in ctools4
+                       and s4.usage_total["total_tokens"] == 18 * fp4.sends, ""))
+
+        # ⑥ 双分身并行: 原序回填/父面事件序/真并行墙钟/账单并轮
+        def _kid(name, ans):
+            return ((lambda p: _is_child(p) and name in _task(p)),
+                    {"content": ans, "_sleep": 0.6})
+
+        p5 = RuleProvider([
+            _kid("任务A", "答案甲"), _kid("任务B", "答案乙"),
+            (_init, {"content": "", "tool_calls": [
+                tc("a1", {"prompt": "任务A", "label": "甲"}),
+                tc("b1", {"prompt": "任务B", "label": "乙"})]}),
+            (_fin, {"content": "汇总完毕"}),
+        ])
+        evs5 = []
+        lp5 = agent.AgentLoop(p5, build_registry(),
+                              instr.EventBus("v_sp_par", [evs5.append]),
+                              sysprompt="verify", cwd=d)
+        t0 = time.time()
+        s5 = lp5.run_turn("并行两个分身")
+        wall5 = time.time() - t0
+        tmsgs5 = [m for m in lp5.messages if m.get("role") == "tool"]
+        tc5 = [e["data"]["call_id"] for e in evs5
+               if e["type"] == "tool_call" and not e["data"].get("sub")]
+        tr5 = [e["data"]["call_id"] for e in evs5
+               if e["type"] == "tool_result" and not e["data"].get("sub")]
+        sids5 = {e["data"].get("sub") for e in evs5 if e["data"].get("sub")}
+        checks.append(("spawn:双分身并行(原序回填/父面事件序/真并行墙钟)",
+                       s5.final_text == "汇总完毕"
+                       and [m["tool_call_id"] for m in tmsgs5] == ["a1", "b1"]
+                       and "答案甲" in tmsgs5[0]["content"]
+                       and "答案乙" in tmsgs5[1]["content"]
+                       and tc5 == ["a1", "b1"] and tr5 == ["a1", "b1"]
+                       and sids5 == {"s1", "s2"} and wall5 < 1.0,
+                       "wall=%.2f" % wall5))
+        checks.append(("spawn:分身消耗并入父轮账单",
+                       s5.usage_total["total_tokens"] == 18 * p5.sends and p5.sends == 4,
+                       "usage=%s sends=%d" % (s5.usage_total, p5.sends)))
+
+        # ⑦ 中断联动: 父 flag → 子收工; 未回如实; 全部 call 有配对
+        p6 = RuleProvider([
+            (_is_child, {"content": "慢答案", "_sleep": 1.2}),
+            (_init, spawn_msg("z1", {"prompt": "慢活", "label": "慢"})),
+        ])
+        lp6 = agent.AgentLoop(p6, build_registry(),
+                              instr.EventBus("v_sp_abort", []), sysprompt="verify", cwd=d)
+        timer = threading.Timer(0.3, lp6.abort.set)
+        timer.daemon = True
+        timer.start()
+        t0 = time.time()
+        s6 = lp6.run_turn("派个慢分身")
+        wall6 = time.time() - t0
+        tm6 = [m["content"] for m in lp6.messages if m.get("role") == "tool"]
+        paired6 = {m.get("tool_call_id") for m in lp6.messages if m.get("role") == "tool"}
+        ids6 = [c.get("id") for m in lp6.messages if m.get("role") == "assistant"
+                for c in (m.get("tool_calls") or [])]
+        checks.append(("spawn:中断联动(子收工/全配对/未回如实)",
+                       s6.aborted and wall6 < 2.0
+                       and ids6 and all(i in paired6 for i in ids6)
+                       and tm6 and ("中断" in tm6[0] or "未回" in tm6[0]),
+                       "wall=%.2f c=%r" % (wall6, tm6[:1])))
+
+        # ⑧ 水位不被分身污染(手工 trace: 子响应 999/777 不能盖过父的 50)
+        import usage as usage_mod
+        wl = os.path.join(d, "wl.jsonl")
+        with open(wl, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "llm_response",
+                                "data": {"usage": {"prompt_tokens": 50}}}) + "\n")
+            f.write(json.dumps({"type": "llm_response",
+                                "data": {"sub": "s1",
+                                         "usage": {"prompt_tokens": 999}}}) + "\n")
+            f.write(json.dumps({"type": "llm_response",
+                                "data": {"sub": "s2",
+                                         "usage": {"prompt_tokens": 777}}}) + "\n")
+        checks.append(("spawn:水位不被分身污染(context_level 只认父)",
+                       usage_mod.context_level(wl) == 50, ""))
+
+        # ⑨ MCP 2 路并发: 各自 id 配对(并发落同一 stdio 管道的实证) + 收尾退出
+        reg9 = build_registry()
+        mcp9 = mcpclient.boot_mcp(reg9, os.path.join(REQ, "mcp_fake.json"))
+        out9 = {}
+
+        def _call9(tag):
+            out9[tag] = reg9.dispatch("mcp__fake__echo", json.dumps({"text": tag}),
+                                      tools.ToolCtx(cwd=d))
+
+        ths = [threading.Thread(target=_call9, args=(t,)) for t in ("甲", "乙")]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(15)
+        ok9 = all(k in out9 and out9[k].ok and ("echo:mcp-ok:" + k) in out9[k].content
+                  for k in ("甲", "乙"))
+        for c in mcp9:
+            c.shutdown()
+        exited = bool(mcp9) and all(c.proc is not None and c.proc.poll() is not None
+                                    for c in mcp9)
+        checks.append(("spawn:MCP 2路并发各自配对+收尾退出", ok9 and exited,
+                       str({k: v.content[:30] for k, v in out9.items()})))
+
+        # ⑩ 共享权限门并行弹框: 两条同时过门 → 串行问人, 答案各回各家(串答案经典 bug)
+        asked = []
+
+        def ask_fn(tool, args):
+            a = ["allow", "deny"][len(asked) % 2]
+            asked.append((tool.get("name"), args.get("path"), a))
+            time.sleep(0.05)
+            return a
+
+        perms10 = perms_mod.Perms(ask_fn=ask_fn)
+        wcall = {"content": "", "tool_calls": [{"id": "w1", "type": "function",
+                 "function": {"name": "write", "arguments": json.dumps(
+                     {"path": "out.txt", "content": "数据"})}}]}
+        kid_first = lambda p: _is_child(p) and not _has_tool(p)
+        kid_refused = lambda p: (_is_child(p) and _has_tool(p)
+                                 and "权限拒绝" in (p["messages"][-1].get("content") or ""))
+        kid_allowed = lambda p: (_is_child(p) and _has_tool(p)
+                                 and "权限拒绝" not in (p["messages"][-1].get("content") or ""))
+        lp10 = agent.AgentLoop(
+            RuleProvider([
+                (kid_first, wcall), (kid_refused, {"content": "我被拒了"}),
+                (kid_allowed, {"content": "我写成了"}),
+                (_init, {"content": "", "tool_calls": [
+                    tc("m1", {"prompt": "写A"}), tc("m2", {"prompt": "写B"})]}),
+                (_fin, {"content": "父收尾"}),
+            ]),
+            build_registry(), instr.EventBus("v_sp_perm", []), sysprompt="verify",
+            cwd=d, perms=perms10)
+        lp10.run_turn("两个分身同时写")
+        tm10 = [m["content"] for m in lp10.messages if m.get("role") == "tool"]
+        conc10 = "".join(tm10)
+        checks.append(("spawn:共享权限门并行弹框(串行问人/答案各回各家)",
+                       len(asked) == 2 and all(a[0] == "write" for a in asked)
+                       and sorted(a[2] for a in asked) == ["allow", "deny"]
+                       and "我被拒了" in conc10 and "我写成了" in conc10
+                       and os.path.exists(os.path.join(d, "out.txt")), str(asked)))
+    finally:
+        agent.build_sub_sysprompt = old_sp
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -1731,6 +2094,12 @@ def main(argv):
 
     print("== 记忆合并/near 自检 ==")
     for name, ok, detail in memory_merge_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== spawn 分身自检 (M14) ==")
+    for name, ok, detail in spawn_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

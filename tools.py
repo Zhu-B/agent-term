@@ -34,7 +34,9 @@ class ToolCtx:
     """工具执行的上下文. session/perms 等字段后续里程碑陆续启用, M0 只用 cwd."""
 
     def __init__(self, cwd, bus=None, abort=None, session=None, perms=None,
-                 ask_user=None, platform=None, memory_overwrite=None):
+                 ask_user=None, platform=None, memory_overwrite=None,
+                 spawn=None, sub=False, sub_provider_fn=None, sub_models=None,
+                 sub_allow_other=None):
         self.cwd = cwd
         self.bus = bus
         self.abort = abort
@@ -43,6 +45,14 @@ class ToolCtx:
         self.ask_user = ask_user   # (question, header, options)->选择; None=无选择界面
         self.platform = platform   # (action, **params)->{"ok","result"/"err"}; None=无界面
         self.memory_overwrite = memory_overwrite   # "ask"/"keep"/"auto" 或 callable; 设置页
+        self.spawn = spawn   # M14: loop 注入的绑方法 (prompt,label,model)->ToolRet; None=未启用分身
+        self.sub = sub   # M14: 本 ctx 属于分身子代理(深度守卫: 子不能再派)
+        self.sub_provider_fn = sub_provider_fn   # M14: label("家/型号")->Provider; None=无解析器
+        self.sub_models = sub_models   # M14: 可调用清单(list 或 callable)——给 spawn 报错时
+                                       # 回喂候选名, 模型看清单自纠(写错名不用猜)
+        self.sub_allow_other = sub_allow_other   # M14: 设置页「分身是否允许用非当前对话模型」
+                                       # (bool 或 callable, 实时) —— 关时 spawn 点名 model 直接
+                                       # 拒(回喂原因); 开时由模型自己按任务挑
         self.todos = []   # M5: todo 工具的会话内任务清单状态
 
 
@@ -58,6 +68,13 @@ class ToolRegistry:
 
     def get(self, name):
         return self.tools.get(name)
+
+    def view_of(self, exclude=()):
+        """M14: 共享 tool dict 的浅视图(注册表本身无状态) —— 子代理视图排掉 spawn,
+        否则 schemas()/工具清单会把 spawn 发给子模型(深度守卫只在 dispatch 层, 白烧一轮)."""
+        v = ToolRegistry()
+        v.tools = {k: t for k, t in self.tools.items() if k not in exclude}
+        return v
 
     def schemas(self):
         """转 OpenAI tools 参数. 调用方注意: 返回空列表时整键不发(见 provider.build_payload)."""
@@ -932,13 +949,57 @@ PLATFORM = {
 }
 
 
+# ------ Tool: spawn(分身/子代理; M14) ------
+SUB_LABEL_CAP = 16   # 分身标签字符上限(前端 ⤷ 行显示用)
+
+
+def run_spawn(args, ctx):
+    """派一个分身子代理去干活. 本层只做入参清洗; 深度守卫/模型解析/子循环编排全在
+    loop 侧(ctx.spawn 绑方法) —— 工具层不知道 AgentLoop 的存在."""
+    if ctx.spawn is None:
+        return ToolRet(False, "本环境未启用分身(没有可派的子代理) —— 自己把活干完.")
+    prompt = (args.get("prompt") or "").strip()
+    if not prompt:
+        return ToolRet(False, "spawn: 缺 prompt(要给分身派什么活?)")
+    label = re.sub(r"\s+", " ", str(args.get("label") or "")).strip()[:SUB_LABEL_CAP]
+    model = str(args.get("model") or "").strip()
+    return ctx.spawn(prompt, label, model)
+
+
+SPAWN = {
+    "name": "spawn",
+    "description": (
+        "派一个分身子代理去干活(多路探查/互相独立的子任务/多方交叉验证): 一条消息里发"
+        "多个 spawn = 并行执行(最多 4 个), 每个分身的结论作为本工具的返回值回到你手里, "
+        "由你汇总. 派活时把任务写清楚并说清要它带回什么结论(证据/路径/数字) —— 它看不到"
+        "你和用户的对话, 也不会中途问你. 简单任务别用(自己直接做更快)."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string",
+                       "description": "派给分身的完整任务(自包含: 它看不到我们的对话)"},
+            "label": {"type": "string",
+                      "description": "可选: 短标签(≤16字), 用户界面里显示这是哪个分身"},
+            "model": {"type": "string",
+                      "description": "可选: 给分身挑个别的可调用 agent(家/型号, 如 "
+                                     "glm/glm-5.2; 粗活可以派更划算的档); 默认=当前模型; "
+                                     "需用户先在设置里允许「分身用非当前模型」; 仅前端聊天窗支持"},
+        },
+        "required": ["prompt"],
+    },
+    "risk": "read",   # 起代理本身不碰文件; 分身内层各工具照吃同一个权限门(三键确认不变)
+    "run": run_spawn,
+}
+
+
 # ------ Register ------
 BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE, ASK_USER,
-           PLATFORM]
+           PLATFORM, SPAWN]
 
 
-def build_registry(tools=None):
+def build_registry(tools=None, exclude=()):
     reg = ToolRegistry()
     for t in (tools if tools is not None else BUILTIN):
-        reg.register(t)
+        if t["name"] not in exclude:
+            reg.register(t)
     return reg

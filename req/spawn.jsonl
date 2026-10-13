@@ -1,0 +1,7 @@
+{"type": "setup", "files": {"a.txt": "l1\nl2\nl3\n"}}
+{"type": "prompt", "text": "派个分身数一下 a.txt 有几行, 再告诉我"}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "sp1", "type": "function", "function": {"name": "spawn", "arguments": "{\"prompt\": \"读 a.txt 数出行数, 只报数字\", \"label\": \"数行\"}"}}]}}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "read", "arguments": "{\"path\": \"a.txt\"}"}}]}}
+{"type": "step", "message": {"content": "a.txt 共 3 行"}}
+{"type": "step", "message": {"content": "分身回报: a.txt 共 3 行."}}
+{"type": "expect", "iterations": 2, "tool_calls": 2, "final_contains": "3 行", "tool_oks": [true, true]}

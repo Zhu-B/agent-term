@@ -352,11 +352,15 @@ def compact_selfcheck() -> list:
             return checks
         bn, bc = stats["before"]
         an, ac = stats["after"]
-        # 0.6 阈(2026-10-10 从 0.5 放宽): after 含重建的系统提示词, BASE_RULES 每次
-        # 增行都会把 after 顶高 —— 断言的本意是"压完确实大幅变小", 不是精确半线
+        # 治本(2026-10-13, 历过 0.5→0.6→0.65 三次被提示词增行顶破): 剔除系统提示词
+        # 这个固定基底, 只比"对话部分"—— 断言本意是"压完对话确实大幅变小",
+        # 不该随 BASE_RULES 长度漂移
+        sp_len = len(loop.messages[0].get("content") or "") if loop.messages else 0
+        conv_before, conv_after = max(bc - sp_len, 1), ac - sp_len
         checks.append(("compact:消息与字符大降",
-                       an <= 2 and ac < bc * 0.6,
-                       "%d/%d → %d/%d" % (bn, bc, an, ac)))
+                       an <= 2 and conv_after < conv_before * 0.5,
+                       "%d/%d → %d/%d (对话 %d→%d)"
+                       % (bn, bc, an, ac, conv_before, conv_after)))
         checks.append(("compact:旧档轮转保留",
                        os.path.isfile(stats["rotated"]), stats["rotated"]))
         resumed = session_mod.Session.resume(sess.path).messages()
@@ -695,6 +699,32 @@ def memory_digest_selfcheck() -> list:
         loop3.run_turn("问")
         checks.append(("digest:默认关(runlab 实验口径零污染)",
                        not [e for e in evs3 if e["type"] == "memory_digest"], ""))
+        evs5 = []
+        bus5 = instr.EventBus("v_dig5", [evs5.append])
+        fp5 = FakeProvider([{"content": "回复"}, {"content": "无"}])
+        loop5 = agent.AgentLoop(fp5, build_registry(), bus5, sysprompt="v", cwd=d,
+                                auto_memory=True, memory_level="eager")
+        loop5.run_turn("问")
+        sys5 = [(e["data"]["payload"]["messages"][0].get("content") or "")
+                for e in evs5 if e["type"] == "llm_request"
+                and e["data"].get("internal") == "memory_digest"]
+        sys_std = [(e["data"]["payload"]["messages"][0].get("content") or "")
+                   for e in evs if e["type"] == "llm_request"
+                   and e["data"].get("internal") == "memory_digest"]
+        checks.append(("digest:激进度分档(积极进系统提示词/标准不带)",
+                       len(sys5) == 1 and "你的倾向: 积极" in sys5[0]
+                       and sys_std and "你的倾向" not in sys_std[0], ""))
+        evs6 = []
+        bus6 = instr.EventBus("v_dig6", [evs6.append])
+        fp6 = FakeProvider([{"content": "回复"}, {"content": "无"}])
+        loop6 = agent.AgentLoop(fp6, build_registry(), bus6, sysprompt="v", cwd=d,
+                                auto_memory=True, memory_level=lambda: "eager")
+        loop6.run_turn("问")
+        sys6 = [e["data"]["payload"]["messages"][0].get("content") or ""
+                for e in evs6 if e["type"] == "llm_request"
+                and e["data"].get("internal") == "memory_digest"]
+        checks.append(("digest:激进度可传 callable(设置实时生效)",
+                       len(sys6) == 1 and "你的倾向: 积极" in sys6[0], ""))
     finally:
         mem.MEM_DIR = old
         shutil.rmtree(d, ignore_errors=True)
@@ -1019,6 +1049,13 @@ def custom_selfcheck() -> list:
     checks.append(("custom:is_protected 形态归一判定",
                    all(vm.is_protected(p) == want for p, want in cases),
                    str([(p, vm.is_protected(p)) for p, _ in cases])))
+    checks.append(("custom:bash 版本库硬防线(路径命中拒/正常命令放行)",
+                   vm.guard_bash_command("rm -rf ~/.agent-term/versions") != ""
+                   and vm.guard_bash_command("del C:\\Users\\x\\.agent-term\\versions") != ""
+                   and vm.guard_bash_command("ls ./versions/") != ""
+                   and vm.guard_bash_command("echo BAD > version.py") == ""
+                   and vm.guard_bash_command("grep -rn conversions .") == ""
+                   and vm.guard_bash_command("ls -la") == "", ""))
 
     old_base, old_dir = vm.WATCH_BASE, vm.VERSION_DIR
     base = tempfile.mkdtemp(prefix="at_v_cb_")
@@ -1194,6 +1231,352 @@ def m7_selfcheck() -> list:
     return checks
 
 
+def key_slots_selfcheck() -> list:
+    """多槽 key 库(双视图/增删提升/重名拒/旧形状归一) + 模型族推断(通道≠族)."""
+    checks = []
+    old_store = provider_mod.KEY_STORE
+    d = tempfile.mkdtemp(prefix="at_v_keys_")
+    try:
+        provider_mod.KEY_STORE = os.path.join(d, "keys.json")
+        # 旧接口落旧形状(单无名槽写回字符串) + 旧形状归一化读
+        provider_mod.save_key("deepseek", "sk-a")
+        with open(provider_mod.KEY_STORE, encoding="utf-8") as f:
+            raw = json.load(f)
+        with open(provider_mod.KEY_STORE, "w", encoding="utf-8") as f:
+            json.dump({"glm": "sk-old", "bad": 123}, f)
+        checks.append(("key槽:旧接口回字符串形状+坏值丢弃",
+                       raw == {"deepseek": "sk-a"}
+                       and provider_mod.load_key_slots() == {
+                           "glm": [{"label": "", "key": "sk-old"}]}
+                       and provider_mod.load_key_store() == {"glm": "sk-old"},
+                       ""))
+        # 加槽 + 重名/空名/空 key/双粘同一把拒 + 首槽视图不变
+        provider_mod.add_slot("glm", "公司", "sk-com")
+        provider_mod.add_slot("glm", "个人", "sk-me")
+        rej = 0
+        for label, key in (("", "sk-x"), ("公司", "sk-x"), ("X", ""), ("第三人", "sk-com")):
+            try:
+                provider_mod.add_slot("glm", label, key)
+            except ValueError:
+                rej += 1
+        checks.append(("key槽:加槽+重名/空名/空key/双粘拒",
+                       rej == 4 and len(provider_mod.load_key_slots()["glm"]) == 3
+                       and provider_mod.load_key_store()["glm"] == "sk-old", ""))
+        # 提升置顶 = 首槽视图(CLI/默认档视角)生效; 按名查槽; refresh 后 p.key 跟随
+        provider_mod.promote_slot("glm", "个人")
+        p_glm = provider_mod.Provider("glm", {"base_url": "http://x.invalid",
+                                              "model": "m", "key_env": "AT_V_NOENV_KEY"})
+        provider_mod.refresh_provider_key(p_glm)
+        env_ok = False
+        os.environ["AT_V_NOENV_KEY"] = "sk-env"
+        try:
+            provider_mod.refresh_provider_key(p_glm)
+            env_ok = (p_glm.key == "sk-env" and not p_glm.key_from_store
+                      and p_glm.key_slot == "")
+        finally:
+            os.environ.pop("AT_V_NOENV_KEY", None)
+            provider_mod.refresh_provider_key(p_glm)     # 摘掉 env 再合成一次(防陈旧)
+        checks.append(("key槽:提升置顶+按名查槽+refresh(env优先/首槽跟随)",
+                       provider_mod.first_key("glm") == "sk-me"
+                       and provider_mod.load_key_store()["glm"] == "sk-me"
+                       and provider_mod.slot_key("glm", "公司") == "sk-com"
+                       and p_glm.key == "sk-me" and p_glm.key_slot == "个人"
+                       and env_ok, ""))
+        # 掩码不泄明文 + 槽引用清单
+        mk = provider_mod.mask_key("sk-abcdef1234567890")
+        checks.append(("key槽:掩码不泄明文",
+                       "cdef12" not in mk and mk.startswith("sk-abc")
+                       and mk.endswith("7890")
+                       and provider_mod.mask_key("short") == "•••••"
+                       and provider_mod.mask_key("") == "", mk))
+        for label in ("", "公司", "个人"):
+            provider_mod.delete_slot("glm", label)
+        checks.append(("key槽:删槽删空即删家", "glm" not in provider_mod.load_key_slots(), ""))
+        # 族推断: 前缀/vendor 段/未识别/不误伤 (gemini 不落 MiniMax; openai 家值可归一)
+        fam_ok = (provider_mod.model_family("deepseek-v3") == "DeepSeek"
+                  and provider_mod.model_family("Qwen/Qwen2.5-7B-Instruct") == "Qwen"
+                  and provider_mod.model_family("qwq-32b") == "Qwen"
+                  and provider_mod.model_family("glm-4.6") == "GLM"
+                  and provider_mod.model_family("kimi-k2") == "Kimi"
+                  and provider_mod.model_family("gemini-1.5-pro") == "Gemini"
+                  and provider_mod.model_family("OpenAI-compat") == "OpenAI"
+                  and provider_mod.model_family("按模型定") == ""
+                  and provider_mod.model_family("内测型号") == "")
+        checks.append(("族推断:前缀/vendor段/未识别/家值归一", fam_ok, ""))
+    finally:
+        provider_mod.KEY_STORE = old_store
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+def ask_user_selfcheck() -> list:
+    """ask_user 工具: 参数校验 / 注入通道 / 跳过自填语义 / 无界面优雅降级 / 事件记账."""
+    checks = []
+    reg = build_registry()
+    evs = []
+    bus = instr.EventBus("v_ask", [evs.append])
+    ctx0 = tools.ToolCtx(cwd=".", bus=bus, ask_user=lambda q, h, o: {"label": "A"})
+    bad = [
+        reg.dispatch("ask_user", json.dumps(
+            {"options": [{"label": "A"}, {"label": "B"}]}), ctx0),      # 缺 question
+        reg.dispatch("ask_user", json.dumps(
+            {"question": "?", "options": [{"label": "A"}]}), ctx0),     # 只有 1 个
+        reg.dispatch("ask_user", json.dumps(
+            {"question": "?", "options": [{"label": "A"}] * 5}), ctx0),  # 5 个
+        reg.dispatch("ask_user", json.dumps(
+            {"question": "?", "options": [{"label": ""}, {"label": "B"}]}), ctx0),
+    ]
+    checks.append(("ask_user:参数校验(缺问/2~4/缺label)",
+                   all(not r.ok for r in bad), ""))
+    got = {}
+
+    def fake(question, header, options):
+        got.update({"q": question, "h": header, "opts": options})
+        return {"label": "方案B"}
+
+    ctx = tools.ToolCtx(cwd=".", bus=bus, ask_user=fake)
+    r = reg.dispatch("ask_user", json.dumps({
+        "question": "选哪个?", "header": "方案",
+        "options": [{"label": "方案A", "description": "先省事"},
+                    {"label": "方案B", "preview": "line1\nline2"}]}), ctx)
+    asked = [e for e in evs if e["type"] == "ask_user"]
+    answered = [e for e in evs if e["type"] == "ask_user_answered"]
+    checks.append(("ask_user:正常路+ask/answered事件+延迟秒数",
+                   r.ok and "方案B" in r.content and got["q"] == "选哪个?"
+                   and got["opts"][1]["preview"] == "line1\nline2"
+                   and len(asked) == 1 and len(answered) == 1
+                   and answered[0]["data"]["label"] == "方案B"
+                   and isinstance(answered[0]["data"]["seconds"], float), ""))
+    ctx_s = tools.ToolCtx(cwd=".", bus=bus, ask_user=lambda q, h, o: {"skipped": True})
+    r_s = reg.dispatch("ask_user", json.dumps(
+        {"question": "?", "options": [{"label": "A"}, {"label": "B"}]}), ctx_s)
+    ctx_c = tools.ToolCtx(cwd=".", bus=bus, ask_user=lambda q, h, o: {"custom": "都不对"})
+    r_c = reg.dispatch("ask_user", json.dumps(
+        {"question": "?", "options": [{"label": "A"}, {"label": "B"}]}), ctx_c)
+    checks.append(("ask_user:跳过/自填语义",
+                   r_s.ok and "跳过" in r_s.content and "自行拿主意" in r_s.content
+                   and r_c.ok and "都不对" in r_c.content, ""))
+    n_before = len(evs)
+    ctx_none = tools.ToolCtx(cwd=".", bus=bus)      # REPL/批跑: 无选择通道
+    r_n = reg.dispatch("ask_user", json.dumps(
+        {"question": "?", "options": [{"label": "A"}, {"label": "B"}]}), ctx_none)
+    checks.append(("ask_user:无界面优雅降级(不发事件)",
+                   (not r_n.ok) and "文字" in r_n.content and len(evs) == n_before, ""))
+    return checks
+
+
+def platform_selfcheck() -> list:
+    """platform 工具: 无桥优雅降级 / 参数校验 / 假桥分发与事件."""
+    checks = []
+    reg = build_registry()
+    evs = []
+    bus = instr.EventBus("v_plat", [evs.append])
+    ctx_none = tools.ToolCtx(cwd=".", bus=bus)          # REPL/批跑: 无界面桥
+    r_n = reg.dispatch("platform",
+                       json.dumps({"action": "goto", "page": "memlib"}), ctx_none)
+    checks.append(("platform:无界面优雅降级(不发事件)",
+                   (not r_n.ok) and "图形界面" in r_n.content and not evs, ""))
+    calls = []
+
+    def fake(action, **kw):
+        calls.append((action, kw))
+        if action == "goto":
+            return {"ok": True, "result": "已跳到「%s」页" % kw.get("page")}
+        if kw.get("prompt") == "炸":
+            return {"ok": False, "err": "生成失败: 打桩"}
+        return {"ok": True, "result": "已生成流水线(4 节点 3 连线)已放进画布并跳到组装厂"}
+
+    ctx = tools.ToolCtx(cwd=".", bus=bus, platform=fake)
+    bad = [reg.dispatch("platform", json.dumps({"action": "goto", "page": "no_such"}), ctx),
+           reg.dispatch("platform", json.dumps({"action": "gen_pipeline"}), ctx),
+           reg.dispatch("platform", json.dumps({"action": "nope"}), ctx)]
+    r1 = reg.dispatch("platform", json.dumps({"action": "goto", "page": "memlib"}), ctx)
+    r2 = reg.dispatch("platform", json.dumps(
+        {"action": "gen_pipeline", "prompt": "翻译再总结"}), ctx)
+    r3 = reg.dispatch("platform", json.dumps(
+        {"action": "gen_pipeline", "prompt": "炸"}), ctx)
+    acts = [e["data"] for e in evs if e["type"] == "platform_action"]
+    checks.append(("platform:参数校验+假桥分发+platform_action事件",
+                   all(not r.ok for r in bad)
+                   and r1.ok and "memlib" in r1.content
+                   and r2.ok and "放进画布" in r2.content
+                   and (not r3.ok) and "打桩" in r3.content
+                   and [c[0] for c in calls] == ["goto", "gen_pipeline", "gen_pipeline"]
+                   and [a["ok"] for a in acts] == [True, True, False], ""))
+    return checks
+
+
+def memory_merge_selfcheck() -> list:
+    """记忆卡合并(merge_from/源卡删留 .bak) + 卡名近似判定 + digest near 提示."""
+    import memory as mem
+    import tools as tools_mod
+    checks = []
+    old = mem.MEM_DIR
+    d = tempfile.mkdtemp(prefix="at_v_mg_")
+    try:
+        mem.MEM_DIR = d
+        reg = build_registry()
+        checks.append(("near:包含命中/同名不算/无关不报/单字不报",
+                       mem.similar_title("用户称呼偏好", "用户称呼")
+                       and not mem.similar_title("口味", "口味")
+                       and not mem.similar_title("部署流程", "口味")
+                       and not mem.similar_title("部", "部署"), ""))
+        # 覆写轮转兜底: 文件被读句柄占着(Windows 共享模式)时也必须留底 —— 绝不裸覆写
+        mem.write_card("锁卡", "原稿不可丢")
+        with open(os.path.join(d, "锁卡.md"), encoding="utf-8") as _hold:
+            mem.write_card("锁卡", "新稿")
+        checks.append(("覆写留底:被占用时兜底拷贝(原件不丢)",
+                       "新稿" in mem.read_card("锁卡")
+                       and os.path.exists(os.path.join(d, "锁卡.md.bak"))
+                       and "原稿不可丢" in open(os.path.join(d, "锁卡.md.bak"),
+                                                encoding="utf-8").read(), ""))
+        # 多 agent 并发(乐观版本检查, 内容 sha1): 陈旧基线/期望不存在都判撞车, 好版本照写
+        mem.write_card("G卡", "v1")
+        m1 = mem.card_version("G卡")
+        t1, w1 = mem.write_card_guarded("G卡", "v2", expect_version=m1)
+        t2, w2 = mem.write_card_guarded("G卡", "v3", expect_version=m1)   # 陈旧基线
+        t3, w3 = mem.write_card_guarded("新卡X", "x", expect_version="")
+        t4, w4 = mem.write_card_guarded("G卡", "v4", expect_version="")  # 期望不存在却存在
+        checks.append(("并发:乐观版本检查(陈旧/期望不存在=撞车, 不盲盖)",
+                       w1 == "" and t1 == "G卡" and w2 == "raced" and t3 == "新卡X"
+                       and w4 == "raced" and mem.read_card("G卡") == "v2", ""))
+        # 撤回覆盖: 旧版写回 + 被撤的新内容另存; 无 .bak 拒
+        mem.write_card("撤卡", "旧稿")
+        mem.write_card("撤卡", "新稿")
+        ok_rv, msg_rv = mem.revert_overwrite("撤卡")
+        mem.write_card("无底卡", "独稿")
+        ok_nb, msg_nb = mem.revert_overwrite("无底卡")
+        checks.append(("撤回覆盖:旧版写回+新内容另存/无.bak拒",
+                       ok_rv and mem.read_card("撤卡") == "旧稿"
+                       and mem.card_exists("撤卡（更新）")
+                       and "新稿" in mem.read_card("撤卡（更新）")
+                       and (not ok_nb) and "留底" in msg_nb, msg_rv))
+        # 并发撞车(确定性): "用户思考/确认"期间另一窗口改了卡 → 工具拒绝覆盖
+        evs3 = []
+        bus3 = instr.EventBus("v_mg3", [evs3.append])
+        mem.write_card("争卡", "原版")
+
+        def racy(question, header, options):
+            mem.write_card("争卡", "别人抢改的")     # 模拟另一个窗口在确认期间动手
+            return {"label": "覆盖更新"}
+
+        ctx3 = tools_mod.ToolCtx(cwd=d, bus=bus3, ask_user=racy)
+        r3 = reg.dispatch("memory_write", json.dumps(
+            {"title": "争卡", "content": "我的新稿"}, ensure_ascii=False), ctx3)
+        checks.append(("并发:确认期间被别窗改过→拒绝覆盖(乐观锁)",
+                       (not r3.ok) and "被别处改过" in r3.content
+                       and mem.read_card("争卡") == "别人抢改的"
+                       and not [e for e in evs3 if e["type"] == "memory_write"], ""))
+        # 读卡确认(M13.6): 拒绝=不读不标已读; 同意=读+memory_read 事件
+        evr = []
+        busr = instr.EventBus("v_mgr", [evr.append])
+        mem.write_card("读数卡", "卡里的内容")
+        ctx_r_no = tools_mod.ToolCtx(cwd=d, bus=busr,
+                                     ask_user=lambda q, h, o: {"label": "不读"})
+        r_no = reg.dispatch("memory", json.dumps(
+            {"action": "read", "title": "读数卡"}, ensure_ascii=False), ctx_r_no)
+        ctx_r_yes = tools_mod.ToolCtx(cwd=d, bus=busr,
+                                      ask_user=lambda q, h, o: {"label": "读取注入"})
+        r_yes = reg.dispatch("memory", json.dumps(
+            {"action": "read", "title": "读数卡"}, ensure_ascii=False), ctx_r_yes)
+        marks = [e["data"]["title"] for e in evr if e["type"] == "memory_read"]
+        checks.append(("读卡确认:拒绝=不读不标已读/同意=读+memory_read",
+                       r_no.ok and "没让读" in r_no.content
+                       and "卡里的内容" not in r_no.content
+                       and r_yes.ok and "卡里的内容" in r_yes.content
+                       and marks == ["读数卡"], ""))
+        # 设置策略: keep=不覆盖(不问直接另存); auto=直接覆盖(不问)
+        called = []
+        mem.write_card("策卡", "原件")
+        ctx_k = tools_mod.ToolCtx(
+            cwd=d, memory_overwrite="keep",
+            ask_user=lambda q, h, o: called.append(1) or {"label": "覆盖更新"})
+        r_k = reg.dispatch("memory_write", json.dumps(
+            {"title": "策卡", "content": "新文"}, ensure_ascii=False), ctx_k)
+        keep_card = mem.read_card("策卡")            # 快照: auto 写完再断言就看不到"原件"了
+        keep_new = mem.read_card("策卡（更新）")
+        ctx_a = tools_mod.ToolCtx(
+            cwd=d, memory_overwrite="auto",
+            ask_user=lambda q, h, o: called.append(1) or {"label": "取消"})
+        r_a = reg.dispatch("memory_write", json.dumps(
+            {"title": "策卡", "content": "自动覆盖稿"}, ensure_ascii=False), ctx_a)
+        auto_card = mem.read_card("策卡")
+        checks.append(("覆盖策略:keep=不问另存/auto=不问直覆",
+                       r_k.ok and keep_card == "原件" and keep_new == "新文"
+                       and r_a.ok and auto_card == "自动覆盖稿" and not called, ""))
+        # 合并路: 甲/乙(留档区) + 丙(遗忘区) + 不存在的卡 → 一次 memory_write 并三张
+        mem.write_card("甲", "甲内容")
+        mem.write_card("乙", "乙内容")
+        mem.write_card("丙", "丙内容", zone="forget")
+        evs = []
+        bus = instr.EventBus("v_mg", [evs.append])
+        ctx = tools_mod.ToolCtx(cwd=d, bus=bus)
+        r = reg.dispatch("memory_write", json.dumps(
+            {"title": "合并卡", "content": "甲乙丙合并后的全文",
+             "merge_from": ["甲", "乙", "丙", "不存在的卡"]}, ensure_ascii=False), ctx)
+        import glob as _g
+        bak_ok = True
+        for p in (os.path.join(d, "甲.md.bak"), os.path.join(d, "乙.md.bak"),
+                  os.path.join(d, "forget", "丙.md.bak")):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    bak_ok = bak_ok and bool(f.read().strip())
+            except OSError:
+                bak_ok = False
+        marks = [e["data"] for e in evs if e["type"] == "memory_write"]
+        checks.append(("merge:并三张(含遗忘区)+源卡删留.bak+事件+如实报缺",
+                       r.ok and "甲乙丙合并后的全文" in mem.read_card("合并卡")
+                       and not mem.card_exists("甲") and not mem.card_exists("乙")
+                       and not mem.card_exists("丙") and bak_ok
+                       and marks and marks[0].get("merged_from") == ["甲", "乙", "丙"]
+                       and "已合并 3 张" in r.content
+                       and "不存在的卡" in r.content, ""))
+        # 源=目标(自己并自己): 剔除, 不报合并
+        evs2 = []
+        bus2 = instr.EventBus("v_mg2", [evs2.append])
+        ctx2 = tools_mod.ToolCtx(cwd=d, bus=bus2)
+        r2 = reg.dispatch("memory_write", json.dumps(
+            {"title": "合并卡", "content": "改写", "merge_from": ["合并卡"]},
+            ensure_ascii=False), ctx2)
+        w2 = [e["data"] for e in evs2 if e["type"] == "memory_write"]
+        checks.append(("merge:自并自己剔除+不报合并",
+                       r2.ok and "已合并" not in r2.content
+                       and w2 and not w2[0].get("merged_from"), ""))
+        # digest near: 预置「口味」, 轮末整理出「口味偏好」→ memory_write 事件带 near
+        evs4 = []
+        bus4 = instr.EventBus("v_mg4", [evs4.append])
+        fp4 = FakeProvider([{"content": "回复正文"},
+                            {"content": "【记忆】口味偏好\n现在吃得清淡\n【/记忆】"}])
+        loop4 = agent.AgentLoop(fp4, build_registry(), bus4, sysprompt="v", cwd=d,
+                                auto_memory=True)
+        mem.write_card("口味", "吃辣, 不吃香菜")
+        loop4.run_turn("顺便说下, 我现在口味变清淡了")
+        w4 = [e["data"] for e in evs4 if e["type"] == "memory_write"]
+        checks.append(("digest-near:近似卡名提示(零额外 LLM 调用)",
+                       len(w4) == 1 and w4[0].get("near") == ["口味"]
+                       and w4[0].get("overwritten") is False
+                       and "清淡" in mem.read_card("口味偏好"), ""))
+        # digest 路 × 设置策略 keep: 同名块也不覆盖, 另存 + 事件 kept
+        evs7 = []
+        bus7 = instr.EventBus("v_mg7", [evs7.append])
+        fp7 = FakeProvider([{"content": "回复"},
+                            {"content": "【记忆】旧口味卡\n更细的口味描述\n【/记忆】"}])
+        mem.write_card("旧口味卡", "老描述")
+        loop7 = agent.AgentLoop(fp7, build_registry(), bus7, sysprompt="v", cwd=d,
+                                auto_memory=True, memory_overwrite="keep")
+        loop7.run_turn("细化一下我的口味")
+        w7 = [e["data"] for e in evs7 if e["type"] == "memory_write"]
+        checks.append(("覆盖策略:digest keep=同名块另存(事件kept)",
+                       mem.read_card("旧口味卡") == "老描述"      # 原卡未动
+                       and len(w7) == 1 and w7[0].get("kept") is True
+                       and w7[0].get("kept_from") == "旧口味卡"
+                       and "更细的口味描述" in mem.read_card(w7[0]["title"]), ""))
+    finally:
+        mem.MEM_DIR = old
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -1324,6 +1707,30 @@ def main(argv):
 
     print("== M7 杂项自检(todo 续传/auto-compact) ==")
     for name, ok, detail in m7_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== key 多槽/族推断自检 ==")
+    for name, ok, detail in key_slots_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== ask_user 选项提问自检 ==")
+    for name, ok, detail in ask_user_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== platform 界面直控自检 ==")
+    for name, ok, detail in platform_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 记忆合并/near 自检 ==")
+    for name, ok, detail in memory_merge_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

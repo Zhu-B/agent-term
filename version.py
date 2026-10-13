@@ -25,6 +25,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -57,6 +58,23 @@ def is_protected(path: str) -> bool:
         return False
     name = os.path.basename(str(path).replace("\\", "/")).lower()
     return name in PROTECTED
+
+
+_VSTORE_PAT = re.compile(r"(^|[/\\\s\"'$])versions([/\\\s\"')]|$)")
+
+
+def guard_bash_command(cmd: str) -> str:
+    """客制化流程的 bash 硬防线(2026-10-13 用户拍板): 命令串命中版本库/应用数据
+    目录 → 硬拒(不弹框, deny 回喂自纠). 防 bash 绕道删掉"回滚保险"本身 ——
+    ~/.agent-term(版本库/记忆/钥匙所在)与裸 versions 路径段一律禁碰.
+    返回 "" = 放行; 否则为拒绝原因(人话). 纯函数, 可无 tk 单测."""
+    s = str(cmd or "")
+    if ".agent-term" in s:
+        return ("命令涉及 ~/.agent-term(版本库/记忆/钥匙所在) —— 客制化不该碰用户"
+                "数据目录; 要改软件请直接 write/edit 仓库文件")
+    if _VSTORE_PAT.search(s):
+        return "命令里出现 versions 目录 —— 版本库是回滚保险, 客制化流程禁止触碰"
+    return ""
 
 
 def check_protected(pre_vid: str):

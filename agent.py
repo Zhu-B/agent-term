@@ -49,8 +49,22 @@ MEMORY_DIGEST_PROMPT = (
     "【记忆】标题(与现有卡同名 = 更新那张卡)\n"
     "内容(可多行, 写给未来会话读)\n"
     "【/记忆】\n"
-    "可输出多个块; 没有值得存的只回\"无\". 不要存: 临时任务细节 / 一次性上下文 / 寒暄."
+    "可输出多个块; 没有值得存的只回\"无\". 不要存: 临时任务细节 / 一次性上下文 / 寒暄. "
+    "新信息若是某张现有卡的同主题延续, 尽量沿用原卡名(同名=更新那张), 别另造新名. "
+    "**只有内容确实是某张现有卡的同主题延续才更新它; 无关的新事实(包括本轮成果)起自己的"
+    "新卡名 —— 绝不把不相干内容塞进现有卡(2026-10-13 实锤: 曾把流水线说明塞进课程背景卡).**"
 )
+
+# 整理倾向(设置页「轮末记忆的激进度」可调 = 生成记忆卡的"阈值"), 拼在提示词尾部.
+# 实测背景(2026-10-13): 标准档把"让 agent 拼了条流水线"判成一次性任务不落卡, 用户要阀钮.
+MEMORY_DIGEST_LEVELS = {
+    "quiet": "\n你的倾向: 保守 —— 只记明确长期有效的事实(偏好/约定/项目背景/关键决定), "
+             "任务过程与一次性操作一律不记, 拿不准就不记.",
+    "standard": "",
+    "eager": "\n你的倾向: 积极 —— 本轮做过的、用户将来可能再问到的事都值得记: 任务成果与"
+             "流程(如生成了什么流水线/怎么做的)、项目进展、工具与配置的选择、用户的工作"
+             "习惯; 只排除寒暄与纯闲聊.",
+}
 
 _MEM_BLOCK = re.compile(r"【记忆】(.+?)\n(.*?)【/记忆】", re.S)
 
@@ -108,18 +122,22 @@ class TurnSummary:
 class AgentLoop:
     def __init__(self, provider, registry, bus, sysprompt="", max_iters=MAX_ITERS,
                  cwd=None, session=None, preload=None, perms=None, knobs=None,
-                 todos=None, stream=False, auto_memory=False):
+                 todos=None, stream=False, auto_memory=False, ask_user=None,
+                 platform=None, memory_level="standard", memory_overwrite=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
         self.max_iters = max_iters
         self.stream = stream   # M6: SSE 流式(loop 级开关; compact 摘要调用恒非流式)
         self.auto_memory = auto_memory   # M9.3: 轮末自动记忆(前端默认开; runlab 恒关)
+        self.memory_level = memory_level   # 轮末记忆激进度: quiet/standard/eager(设置页可调)
+        self.memory_overwrite = memory_overwrite   # 同名覆盖策略: ask/keep/auto 或 callable
         self.knobs = knobs if knobs is not None else {}   # 同一 dict 引用: REPL /knob 原地改
         self.abort = AbortFlag()
         self.perms = perms
         self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms,
-                                 bus=bus, session=session)
+                                 bus=bus, session=session, ask_user=ask_user,
+                                 platform=platform, memory_overwrite=memory_overwrite)
         if todos:
             self.ctx.todos = list(todos)    # M7: resume/compact 恢复任务清单
         self.session = session
@@ -147,6 +165,9 @@ class AgentLoop:
 
     # ------ Main loop ------
     def run_turn(self, user_text):
+        # 中断旗只该管当轮: 开工复位 —— 否则中断过一次后本窗每轮都在循环头瞬间判
+        # aborted(先于本功能就存在的病, 2026-10-13 修; ask/platform 的等待逃生口也吃它)
+        self.abort.stop = False
         # M7 水位管理: 上一轮请求超线则先压缩再接新话(每轮最多一次, 压不下去也继续)
         if self.autocompact_tokens and self._last_prompt_tokens >= self.autocompact_tokens:
             stats, err = self.compact()
@@ -230,7 +251,14 @@ class AgentLoop:
             if m.get("role") == "assistant" and m.get("content"):
                 final = m["content"][:1500]
                 break
-        msgs = [{"role": "system", "content": MEMORY_DIGEST_PROMPT},
+        lvl = self.memory_level                    # 字符串或 callable(设置页实时)
+        if callable(lvl):
+            try:
+                lvl = lvl() or "standard"
+            except Exception:
+                lvl = "standard"
+        msgs = [{"role": "system",
+                 "content": MEMORY_DIGEST_PROMPT + MEMORY_DIGEST_LEVELS.get(lvl, "")},
                 {"role": "user",
                  "content": "现有记忆卡: %s\n\n本轮对话:\n用户: %s\n\n助手最终回复: %s"
                             % (titles, user_text, final)}]
@@ -249,11 +277,48 @@ class AgentLoop:
                       latency_ms=result.latency_ms, cached=result.cached,
                       _raw=result.raw, internal="memory_digest")
         written = []
+        vers = {c["title"]: memory_mod.card_version(c["title"]) for c in cards}   # 内容 sha1 基线
+        mo = self.memory_overwrite                  # 设置页「同名覆盖策略」
+        if callable(mo):
+            try:
+                mo = mo() or "ask"
+            except Exception:
+                mo = "ask"
+        mo = mo or "ask"
         for title, content in parse_memory_blocks(result.message.get("content") or ""):
-            t = memory_mod.write_card(title, content)
+            tc = memory_mod.norm_title(title)
+            kept = False
+            if tc and tc in vers and mo == "keep":   # 设置"不覆盖": 同名(哪怕没撞车)也另存
+                kept = True
+            expect = vers.get(tc, "") if tc else None    # 见过=认那一版; 没见过=不许已存在
+            if kept:
+                t, why = "", "raced"                     # 走同一条另存路
+            else:
+                t, why = memory_mod.write_card_guarded(title, content, expect_version=expect)
+            if why == "raced" and tc:
+                # 撞车(它刚改了同主题卡/刚占了这个新卡名)或设置"不覆盖": 绝不盲盖 —— 另存
+                cand, n = "%s（更新）" % tc, 2
+                while memory_mod.card_exists(cand):
+                    cand = "%s（更新%d）" % (tc, n)
+                    n += 1
+                t = memory_mod.write_card(cand, content)
+                if t:
+                    extra = {"kept": True, "kept_from": tc} if kept else \
+                        {"raced": True, "raced_from": tc}
+                    self.bus.emit("memory_write", title=t, overwritten=False,
+                                  src="digest", **extra)
+                    written.append(t)
+                continue
             if t:
-                self.bus.emit("memory_write", title=t,
-                              overwritten=any(c["title"] == t for c in cards))
+                ov = any(c["title"] == t for c in cards)
+                # 疑似重复提示(机械, 零额外 LLM 调用): 非同名覆写时, 与现有卡
+                # +本轮先前写入的卡做卡名近似判定 → 事件带 near, UI 出一行提示
+                near = [] if ov else [n for n in
+                                      [c["title"] for c in cards] + written
+                                      if memory_mod.similar_title(t, n)]
+                kw = {"near": near} if near else {}
+                self.bus.emit("memory_write", title=t, overwritten=ov,
+                              src="digest", **kw)
                 written.append(t)
         self.bus.emit("memory_digest", cards=written, usage=result.usage or {})
 

@@ -282,10 +282,34 @@ def main():
             pm.delete_key("deepseek")
         assert "deepseek" not in pm.load_key_store(), "清理失败"
 
-    # ---- 5) 模型发现闭环: chips→热刷→多聊天→备注/专用key→设默认 ----
+    # ---- 4b) 多 key 槽(M-k2): 增/重名拒/提升/删空删家(独立临时库, 不碰真库) ----
+    import provider as pm4
+    k_old4b = pm4.KEY_STORE
+    pm4.KEY_STORE = os.path.join(tempfile.mkdtemp(prefix="at_smoke_k4_"), "keys.json")
+    try:
+        pm4.save_key("deepseek", "sk-home")
+        pm4.add_slot("deepseek", "公司", "sk-com")
+        dup_rejected = False
+        try:
+            pm4.add_slot("deepseek", "公司", "sk-x")
+        except ValueError:
+            dup_rejected = True
+        pm4.promote_slot("deepseek", "公司")
+        ok4b = (dup_rejected and pm4.first_key("deepseek") == "sk-com"
+                and pm4.slot_key("deepseek", "公司") == "sk-com")
+        pm4.delete_slot("deepseek", "公司")
+        pm4.delete_slot("deepseek", "")
+        assert ok4b and "deepseek" not in pm4.load_key_store(), \
+            "PANEL SMOKE FAIL(4b) 槽 CRUD"
+    finally:
+        pm4.KEY_STORE = k_old4b
+
+    # ---- 5) 模型发现闭环: chips→热刷→多聊天→备注/专用key→多槽入口→设默认 ----
     import argparse as ap_mod
     import provider as pm
     pm.fetch_models = lambda p, timeout=30: ["m1", "m2"]   # 打桩: 不联网
+    k_old5 = pm.KEY_STORE                       # 槽测试用独立库(不碰真 keys.json)
+    pm.KEY_STORE = os.path.join(tempfile.mkdtemp(prefix="at_smoke_k5_"), "keys.json")
     prov = {"fake": pm.Provider("fake", {"base_url": "http://x.invalid",
             "model": "m0", "key_env": "FAKE_API_KEY"})}
     prov["fake"].key = "sk-test"
@@ -498,8 +522,111 @@ def main():
         if st.get("preferred_provider") != "fake" or not (st.get("defaults") or {}).get("fake"):
             print("PANEL SMOKE FAIL(5) settings 未写: %r" % st)
             return 1
+        # 多 key 槽(M-k2): 两个槽 → 条上两条带名入口, 点开用对应槽 key; 删槽入口消失
+        pm.save_key("fake", "sk-home")
+        pm.add_slot("fake", "公司", "sk-com-x")
+        pm.add_slot("fake", "个人", "sk-me-x")
+        pm.refresh_provider_key(shell.providers["fake"])
+        shell.on_models_changed()
+        if ("fake/m0（公司）" not in shell._bar_btns
+                or "fake/m0（个人）" not in shell._bar_btns):
+            print("PANEL SMOKE FAIL(5) 槽入口未出现: %r" % list(shell._bar_btns))
+            return 1
+        shell.open_chat("fake/m0（个人）")
+        pump5(10)
+        pan_k = shell.chats.get(("fake/m0（个人）", 1))
+        if pan_k is None or pan_k.app.provider.key != "sk-me-x":
+            print("PANEL SMOKE FAIL(5) 槽 key 未生效")
+            return 1
+        shell._close_chat(("fake/m0（个人）", 1))
+        pump5(5)
+        for l in ("公司", "个人", ""):
+            pm.delete_slot("fake", l)
+        pm.refresh_provider_key(shell.providers["fake"])
+        shell.on_models_changed()
+        if ("fake/m0（公司）" in shell._bar_btns
+                or "fake/m0（个人）" in shell._bar_btns):
+            print("PANEL SMOKE FAIL(5) 删槽后入口未消: %r" % list(shell._bar_btns))
+            return 1
+        # chips 治理(M-k2): 大清单 → 搜索框; 异族折叠组按族分子标题; 搜索/收起/跨页保态
+        pm.fetch_models = lambda p, timeout=30: (["m-%d" % i for i in range(20)]
+                                                 + ["deepseek-v3", "kimi-k2"])
+        pm.save_key("fake", "sk-home2")
+        pm.refresh_provider_key(shell.providers["fake"])
+        shell.models_cache.pop("fake", None)
+        shell.chips_ui.pop("fake", None)
+        shell.show("chat")
+        shell.show("models")            # 重建模型页 → 缓存未命中 → 重拉(打桩) → 重绘
+        pump5(20)
+        mp = shell.frames["models"].panel
+        if mp is None or mp.chip_ui is not shell.chips_ui:
+            print("PANEL SMOKE FAIL(5) chips 展示态未挂 AppShell(翻页会丢)")
+            return 1
+        texts = []
+
+        def walk3(w):
+            for ch in w.winfo_children():
+                try:
+                    texts.append(ch.cget("text"))
+                except Exception:
+                    pass
+                walk3(ch)
+
+        walk3(shell.frames["models"])
+        if (not any("共 22 个" in str(t) for t in texts)        # 搜索工具条
+                or not any("DeepSeek 族" in str(t) for t in texts)   # 异族族名子标题
+                or not any("deepseek-v3" in str(t) for t in texts)):
+            print("PANEL SMOKE FAIL(5) chips 大清单未分治: %r"
+                  % [t for t in texts if "族" in str(t) or "共" in str(t)][:5])
+            return 1
+        mp._chip_search("fake", "kimi")                      # 搜索过滤(命中带族标注后缀)
+        texts = []
+        walk3(shell.frames["models"])
+        if (not any("kimi-k2" in str(t) for t in texts)
+                or any("deepseek-v3" in str(t) for t in texts)):
+            print("PANEL SMOKE FAIL(5) chips 搜索未过滤")
+            return 1
+        mp._chip_search("fake", "")
+        mp._chip_toggle("fake", "others")                    # 收起其它来源
+        texts = []
+        walk3(shell.frames["models"])
+        if (any("deepseek-v3" in str(t) for t in texts)
+                or any("kimi-k2" in str(t) for t in texts)):
+            print("PANEL SMOKE FAIL(5) chips 收起未生效")
+            return 1
+        mp._chip_toggle("fake", "others")
+        mp._chip_search("fake", "")
+        # 默认档对齐: 设为默认后「我的模型」的默认档卡随人走(不再是 providers.json 钉子)
+        pm.set_default_model("fake", "m-7")
+        shell.show("models")
+        pump5(6)
+        mpx = shell.frames["models"].panel
+        dflt = [e for e in mpx._entries()
+                if e["kind"] == "default" and e["name"] == "fake"]
+        if not dflt or dflt[0]["model"] != "m-7":
+            print("PANEL SMOKE FAIL(5) 默认档未随设为默认对齐: %r" % dflt)
+            return 1
+        # 窄窗 chips 重排(用户实报: 固定每行6个→右侧被裁): 缩窗后行数必须变多
+        def chip_rows5():
+            resf = mpx._chip_results.get("fake")
+            if resf is None:
+                return []
+            return [ch for ch in resf.winfo_children()
+                    if ch.winfo_manager() == "pack"
+                    and any(isinstance(k, tk.Button) for k in ch.winfo_children())]
+
+        n_wide = len(chip_rows5())
+        root5.geometry("740x620")
+        pump5(12)
+        n_narrow = len(chip_rows5())
+        if not (n_wide >= 1 and n_narrow > n_wide):
+            print("PANEL SMOKE FAIL(5) 窄窗 chips 未重排: %d -> %d" % (n_wide, n_narrow))
+            return 1
+        root5.geometry("1160x800")
+        pump5(8)
     finally:
         pm.save_models(models_before)
+        pm.KEY_STORE = k_old5
         if s_existed:
             open(s_path, "w", encoding="utf-8").write(s_before)
         else:
@@ -508,6 +635,72 @@ def main():
             except OSError:
                 pass
         root5.destroy()
+
+    # ---- 5b) ask_user 选项卡(M-k2): agent 出选择题 → 流内卡 → 点选回填 → 续答 ----
+    fp_ask = _verify.FakeProvider([
+        {"content": "", "tool_calls": [
+            {"id": "ca", "type": "function",
+             "function": {"name": "ask_user", "arguments": json.dumps(
+                 {"question": "选哪个方案?", "header": "方案",
+                  "options": [{"label": "方案A", "description": "先省事"},
+                              {"label": "方案B", "preview": "布局草图"}]},
+                 ensure_ascii=False)}}]},
+        {"content": "好, 就按方案A做"},
+    ])
+    app_ask = AgentApp(fp_ask, cwd=BASE, quiet=True,
+                       perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+    root_ask = tk.Tk()
+    root_ask.withdraw()
+    holder_ask = tk.Frame(root_ask)
+    panel_ask = fe.SessionPanel(holder_ask, app_ask)
+    app_ask.subscribe(panel_ask.sink)
+    app_ask.loop.ctx.ask_user = panel_ask.ask_user       # open_chat 同款接线
+    panel_ask.input.insert("1.0", "帮我选个方案")
+    panel_ask.on_send()                                  # worker 线程跑; 卡在 ask 等待
+    card_ask = None
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        root_ask.update()
+        time.sleep(0.03)
+        card_ask = getattr(panel_ask, "_last_ask_card", None)
+        if card_ask is not None:
+            break
+    if card_ask is None:
+        print("PANEL SMOKE FAIL(5b) 选项卡未出现")
+        return 1
+    if "选哪个方案?" not in panel_ask.chat.get("1.0", "end"):
+        print("PANEL SMOKE FAIL(5b) 卡未入聊天流")
+        return 1
+    card_ask._finish({"label": "方案A"})                  # 直调选点(未映射窗收不到合成点击)
+    t0 = time.time()
+    while panel_ask.busy and time.time() - t0 < 10:
+        root_ask.update()
+        time.sleep(0.03)
+    pump(root_ask, 0.3)
+
+    def card_texts(w):
+        acc = []
+        for ch in w.winfo_children():
+            try:
+                acc.append(str(ch.cget("text")))
+            except Exception:
+                pass
+            acc.extend(card_texts(ch))
+        return acc
+
+    ctexts = card_texts(card_ask)                        # 卡是内嵌控件, chat.get 读不到
+    body_ask = panel_ask.chat.get("1.0", "end")
+    if (not any("✓ 已选择:方案A" in t for t in ctexts)
+            or "用户选择: 方案A" not in body_ask
+            or "好, 就按方案A做" not in body_ask or panel_ask.busy):
+        print("PANEL SMOKE FAIL(5b) 选择回填/续答: busy=%s ctexts=%r"
+              % (panel_ask.busy, ctexts[:6]))
+        return 1
+    card_ask._finish({"skipped": True})                  # 二次调用幂等(不覆盖已选)
+    if any("已跳过" in t for t in card_texts(card_ask)):
+        print("PANEL SMOKE FAIL(5b) finish 非幂等")
+        return 1
+    root_ask.destroy()
 
     # ---- 6) 记忆卡(M9): 新建→列显→点卡注入→已读样式→事件同源标已读 ----
     import memory as mem_mod
@@ -629,6 +822,102 @@ def main():
         if "本轮没有需要长期记住的内容" not in panel4.chat.get("1.0", "end"):
             print("PANEL SMOKE FAIL(6b) digest 空轮无反馈行")
             return 1
+        # ---- 6c) 合并/疑似重复渲染: 事件带 merged_from / near → 聊天流出对应行 ----
+        panel4.sink({"seq": 71, "type": "memory_write",
+                     "data": {"title": "口味合集", "overwritten": False,
+                              "merged_from": ["口味", "忌口"]}})
+        panel4.sink({"seq": 72, "type": "memory_write",
+                     "data": {"title": "饮食", "overwritten": False,
+                              "near": ["口味合集"]}})
+        pump(root6, 0.2)
+        body6c = panel4.chat.get("1.0", "end")
+        if ("已合并 2 张: 口味、忌口" not in body6c
+                or "与「口味合集」疑似重复" not in body6c):
+            print("PANEL SMOKE FAIL(6c) 合并/疑似重复行缺: %r" % body6c[-200:])
+            return 1
+        panel4.sink({"seq": 73, "type": "memory_write",
+                     "data": {"title": "撞车新卡", "raced": True,
+                              "raced_from": "旧卡"}})
+        panel4.sink({"seq": 74, "type": "memory_write",
+                     "data": {"title": "同名新卡", "kept": True,
+                              "kept_from": "旧卡"}})
+        pump(root6, 0.2)
+        body6c2 = panel4.chat.get("1.0", "end")
+        if ("记忆卡撞车" not in body6c2 or "同名不覆盖(设置)" not in body6c2):
+            print("PANEL SMOKE FAIL(6c) 撞车/不覆盖行缺: %r" % body6c2[-200:])
+            return 1
+        # ---- 6d) 覆盖可撤回(M13.6): 警示行 + [撤回覆盖] → 旧版复原/新内容另存 ----
+        mem_mod.write_card("可撤卡", "第一版")
+        mem_mod.write_card("可撤卡", "被覆盖的新版")
+        panel4.sink({"seq": 75, "type": "memory_write",
+                     "data": {"title": "可撤卡", "overwritten": True, "src": "digest"}})
+        pump(root6, 0.2)
+        if "⚠ 已覆盖旧卡「可撤卡」" not in panel4.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(6d) 覆盖警示行缺")
+            return 1
+
+        def find_btn6(w, text):
+            for ch in w.winfo_children():
+                try:
+                    if ch.cget("text") == text:
+                        return ch
+                except Exception:
+                    pass
+                r = find_btn6(ch, text)
+                if r is not None:
+                    return r
+            return None
+
+        b6d = find_btn6(panel4.chat, "撤回覆盖")
+        if b6d is None:
+            print("PANEL SMOKE FAIL(6d) 没有撤回按钮")
+            return 1
+        b6d.invoke()
+        pump(root6, 0.2)
+        if (mem_mod.read_card("可撤卡") != "第一版"
+                or "被覆盖的新版" not in mem_mod.read_card("可撤卡（更新）")):
+            print("PANEL SMOKE FAIL(6d) 撤回没复原: %r" % mem_mod.read_card("可撤卡"))
+            return 1
+        # ---- 6e) agent 读卡确认(M13.6): 弹卡→同意→内容进流+卡列标已读 ----
+        mem_mod.write_card("读数卡2", "内容乙乙")
+        fp5 = _verify.FakeProvider([
+            {"content": "", "tool_calls": [
+                {"id": "r1", "type": "function",
+                 "function": {"name": "memory", "arguments": json.dumps(
+                     {"action": "read", "title": "读数卡2"}, ensure_ascii=False)}}]},
+            {"content": "读到了"},
+        ])
+        app5 = AgentApp(fp5, cwd=BASE, quiet=True,
+                        perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        holder5 = tk.Frame(root6)
+        panel5 = fe.SessionPanel(holder5, app5)
+        app5.subscribe(panel5.sink)
+        app5.loop.ctx.ask_user = panel5.ask_user      # open_chat 同款接线
+        panel5.input.insert("1.0", "读一下读数卡2")
+        panel5.on_send()
+        card5 = None
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            root6.update()
+            time.sleep(0.03)
+            card5 = getattr(panel5, "_last_ask_card", None)
+            if card5 is not None:
+                break
+        if card5 is None or "读数卡2" not in panel5.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(6e) 读卡确认卡未出现")
+            return 1
+        card5._finish({"label": "读取注入"})
+        t0 = time.time()
+        while panel5.busy and time.time() - t0 < 10:
+            root6.update()
+            time.sleep(0.03)
+        pump(root6, 0.3)
+        if ("读数卡2" not in getattr(panel5, "_read_cards", set())
+                or "内容乙乙" not in panel5.chat.get("1.0", "end")):
+            print("PANEL SMOKE FAIL(6e) 读卡后已读状态/内容缺")
+            return 1
+        panel5.stop()
+        app5.shutdown()
         panel4.stop()
         app4.shutdown()
     finally:
@@ -823,6 +1112,24 @@ def main():
         if (pm.load_settings().get("chat") or {}).get("auto_memory") is not False:
             print("PANEL SMOKE FAIL(8) 自动记忆开关未落盘")
             return 1
+        click8(shell8.frames["settings"], "积极").invoke()    # M13.3 记忆激进度 pill
+        pump8(5)
+        if (pm.load_settings().get("chat") or {}).get("memory_digest") != "eager":
+            print("PANEL SMOKE FAIL(8) 记忆激进度未落盘: %r" % pm.load_settings())
+            return 1
+        click8(shell8.frames["settings"], "不覆盖·另存").invoke()   # M13.6 覆盖策略 pill
+        pump8(5)
+        if (pm.load_settings().get("chat") or {}).get("memory_overwrite") != "keep":
+            print("PANEL SMOKE FAIL(8) 覆盖策略未落盘: %r" % pm.load_settings())
+            return 1
+        p8k = shell8.open_chat("fake/m0")            # 新窗应拿到 live callable(现读 settings)
+        pump8(8)
+        lvlk = getattr(p8k.app.loop, "memory_level", None)
+        if not callable(lvlk) or lvlk() != "eager":
+            print("PANEL SMOKE FAIL(8) 记忆激进度未传 live callable: %r" % (lvlk,))
+            return 1
+        shell8._close_chat(("fake/m0", 1))
+        pump8(5)
         # 8c) 语音页: 引擎 pills + 表单 + 保存往返(engine/base/model/语音 key 槽)
         shell8.show("voice")
         pump8(10)
@@ -1040,6 +1347,14 @@ def main():
             print("PANEL SMOKE FAIL(9) 放进画布没换档: %s nodes=%d items=%d"
                   % (ed9.fm.name, len(ed9.fm.nodes), len(ed9.cv.find_all())))
             return 1
+        # 切页保画布(2026-10-13 用户实测"切走再回来东西没了"): 组装厂常驻, 同实例同内容
+        shell9.show("chat")
+        shell9.show("factory")
+        pump9(5)
+        if shell9.frames["factory"].editor is not ed9 or ed9.fm.name != "冒烟产线":
+            print("PANEL SMOKE FAIL(9) 切页丢画布: %s"
+                  % getattr(shell9.frames["factory"].editor.fm, "name", None))
+            return 1
         # 失败路: 打桩返回错误 → 状态行红字, 不炸不复位异常
         fac9.generate_flow = lambda p, u, a, d: (None, [], "打桩失败")
         dr.prompt.delete("1.0", "end")
@@ -1050,6 +1365,105 @@ def main():
             print("PANEL SMOKE FAIL(9) 失败路没复位/没显示: busy=%s stat=%s"
                   % (dr._busy, dr.stat.cget("text")))
             return 1
+        # ---- 9b) platform 桥(M13.2): 聊天窗 agent 直控界面(goto 跳页 / gen_pipeline 装配) ----
+        fp9b = _verify.FakeProvider([
+            {"content": "", "tool_calls": [
+                {"id": "p1", "type": "function",
+                 "function": {"name": "platform", "arguments": json.dumps(
+                     {"action": "goto", "page": "memlib"})}}]},
+            {"content": "已经打开忆库了"},
+            {"content": "", "tool_calls": [
+                {"id": "p2", "type": "function",
+                 "function": {"name": "platform", "arguments": json.dumps(
+                     {"action": "gen_pipeline", "prompt": "翻译再总结"})}}]},
+            {"content": "两件都办好了"},
+        ])
+        calls9b = []
+
+        def fake_gen9b(provider, prompt, agents, default_agent):
+            calls9b.append(prompt)
+            fm = fac9.FlowModel("平台产线")
+            fa = fm.add_node("fake/m0", 0, 0, label="翻译")
+            fb = fm.add_node("fake/m1", 0, 0, label="总结")
+            fm.add_edge(fa["id"], fb["id"])
+            fac9.layout_flow(fm)
+            return fm, [], ""
+
+        app9b = AgentApp(fp9b, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        root9b = tk.Tk()
+        root9b.withdraw()
+        holder9b = tk.Frame(root9b)
+        panel9b = fe.SessionPanel(holder9b, app9b, shell=shell9)
+        app9b.subscribe(panel9b.sink)
+        app9b.platform = panel9b.platform               # open_chat 同款接线
+        app9b.loop.ctx.platform = panel9b.platform
+        fac9.generate_flow = fake_gen9b                 # 桥生成也走打桩
+
+        def run_turn9b(text):
+            panel9b.input.insert("1.0", text)
+            panel9b.on_send()
+            t0 = time.time()
+            while panel9b.busy and time.time() - t0 < 12:
+                root9b.update()
+                root9.update()
+                time.sleep(0.03)
+            pump9(8)
+
+        run_turn9b("打开忆库")
+        if shell9.current != "memlib":
+            print("PANEL SMOKE FAIL(9b) goto 没跳页: %r" % shell9.current)
+            return 1
+        run_turn9b("帮我拼个流水线")
+        edp = shell9.frames["factory"].editor
+        body9b = panel9b.chat.get("1.0", "end")
+        if (shell9.current != "factory" or calls9b != ["翻译再总结"]
+                or edp.fm.name != "平台产线" or len(edp.fm.nodes) != 2):
+            print("PANEL SMOKE FAIL(9b) 生成/装配/跳页: cur=%r calls=%r fm=%s"
+                  % (shell9.current, calls9b, getattr(edp.fm, "name", None)))
+            return 1
+        for want in ("已跳到「忆库」页", "已生成流水线「平台产线」", "放进画布",
+                     "两件都办好了"):
+            if want not in body9b:
+                print("PANEL SMOKE FAIL(9b) 聊天流缺 %r" % want)
+                return 1
+        # ---- 9c) 连线拖拽(2026-10-13 用户实测"滚动后/第2根起不跟鼠标"): 画布坐标换算+端口置顶 ----
+        ed9c = shell9.frames["factory"].editor
+        na = ed9c.fm.add_node("fake/m0", 100, 1600, label="源")
+        nb = ed9c.fm.add_node("fake/m0", 900, 1600, label="靶")
+        ed9c._render_all()
+        ed9c.cv.update_idletasks()
+        ed9c.cv.xview_moveto(0.2)          # 故意滚出非零偏移: 正是用户出症状的场景
+        ed9c.cv.yview_moveto(0.5)
+        ox, oy = ed9c.cv.canvasx(0), ed9c.cv.canvasy(0)
+        nbw = fac9.NODE_W
+        nbh = fac9.NODE_H
+        tpx = ed9c._sx(nb["x"])
+        tpy = ed9c._sx(nb["y"]) + ed9c._sx(nbh) // 2
+
+        class _Ev9c:                       # 只要 x/y(窗口坐标)的最小事件
+            def __init__(self, x, y):
+                self.x, self.y = x, y
+
+        ed9c._wire = {"from": na["id"], "item": None}
+        ed9c._on_motion(_Ev9c(tpx - ox, tpy - oy))
+        c9 = ed9c.cv.coords(ed9c._wire["item"])
+        if abs(c9[2] - tpx) > 1 or abs(c9[3] - tpy) > 1:
+            print("PANEL SMOKE FAIL(9c) 预览线未按画布坐标跟鼠标: %r vs %r"
+                  % (c9[2:], (tpx, tpy)))
+            return 1
+        ed9c._on_release(_Ev9c(tpx - ox, tpy - oy))    # 松手命中须仍中靶
+        if not any(e["from"] == na["id"] and e["to"] == nb["id"] for e in ed9c.fm.edges):
+            print("PANEL SMOKE FAIL(9c) 滚动后落点未命中靶节点")
+            return 1
+        spx = ed9c._sx(na["x"] + nbw)
+        spy = ed9c._sx(na["y"]) + ed9c._sx(nbh) // 2
+        hits9c = ed9c.cv.find_overlapping(spx - 1, spy - 1, spx + 1, spy + 1)
+        top9c = ed9c.cv.gettags(hits9c[-1]) if hits9c else ()
+        if not any(t.startswith("port_out:") for t in top9c):
+            print("PANEL SMOKE FAIL(9c) 端口未置顶(同端口第2根会被既有线抢): %r" % (top9c,))
+            return 1
+        root9b.destroy()
         shell9.shutdown()
     finally:
         fac9.generate_flow = real_gen9
@@ -1259,6 +1673,24 @@ def main():
         if not str(p11.cmsg.cget("text")).startswith("✓"):
             print("PANEL SMOKE FAIL(11) 状态行不对: %s" % p11.cmsg.cget("text"))
             return 1
+        # 版本库硬防线(M13.7): 危险 bash 不经弹框直接 deny —— 线程探针 + 主线程
+        # 持续 pump: 若防线回归(走了弹框), 打桩 _perm_dialog 会回 allow → 断言红,
+        # 不死等(真弹框回归时最多等 3s)
+        res11 = {}
+
+        def _ask_probe11():
+            res11["v"] = p11._ask({"name": "bash"},
+                                  {"command": "rm -rf ~/.agent-term/versions"})
+
+        th11 = threading.Thread(target=_ask_probe11, daemon=True)
+        th11.start()
+        t0 = time.time()
+        while th11.is_alive() and time.time() - t0 < 3:
+            root11.update()
+            time.sleep(0.03)
+        if res11.get("v") != "deny":
+            print("PANEL SMOKE FAIL(11) 版本库 bash 未硬拒: %r" % res11.get("v"))
+            return 1
         # 11b) agent 选择器: 默认=选家链结果 / 换条目生效 / 失效条目回退选家链
         # (菜单弹出本身是组装厂同款组件; 这里走变量路 = 菜单选择写的就是它)
         class _ShellStub:
@@ -1307,7 +1739,7 @@ def main():
         vmod10.WATCH_BASE, vmod10.VERSION_DIR = old_base11, old_dir11
         root11.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent)")
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent)")
     return 0
 
 

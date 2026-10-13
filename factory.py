@@ -582,6 +582,7 @@ class GenDrawer(tk.Frame):
         self.q = queue.Queue()
         self._fm = None                     # 最近一次生成结果(「放进画布」用)
         self._busy = False
+        self.on_done = None                 # 一次性完成回调(fm|None, notes, err); 桥用
         self._labels = []
         self._menu = None
         # 内容区(手柄上方; 收起时整个不 pack)
@@ -753,6 +754,16 @@ class GenDrawer(tk.Frame):
             name = save_flow(fm)
         self.q.put({"kind": "ok", "fm": fm, "name": name, "notes": notes or []})
 
+    def _fire_done(self, fm, notes, err):
+        """一次性完成回调(platform 桥用): 触发即摘, 防用户后续手动生成串线."""
+        cb, self.on_done = self.on_done, None
+        if cb is None:
+            return
+        try:
+            cb(fm, notes, err)
+        except Exception:
+            pass        # 回调崩了不伤抽屉主流程
+
     # ---- UI 线程 ----
     def _drain(self):
         try:
@@ -770,11 +781,13 @@ class GenDrawer(tk.Frame):
                     self.stat.configure(text="", fg=self.C["dim"])
                     self._render_result(msg["fm"], msg["name"],
                                         msg.get("notes") or [])
+                    self._fire_done(msg["fm"], msg.get("notes") or [], "")
                 elif msg.get("kind") == "err":
                     self._busy = False
                     self.btn_gen.configure(state="normal")
                     self.stat.configure(text="✗ %s" % msg.get("err"),
                                         fg=self.C["red"])
+                    self._fire_done(None, [], msg.get("err") or "生成失败")
         except queue.Empty:
             pass
         self.after(200, self._drain)
@@ -963,6 +976,7 @@ class FactoryEditor(tk.Frame):
             self._draw_node(n)
         for e in self.fm.edges:
             self._draw_edge(e)
+        self.cv.tag_raise("portoval")   # 端口浮到连线之上: 同端口拉第二根时按下判定不被既有线抢(2026-10-13)
         reg = self.cv.bbox("all")
         self.cv.configure(scrollregion=(reg[0] - 40, reg[1] - 40, reg[2] + 200,
                                         reg[3] + 160) if reg else (0, 0, 2400, 1600))
@@ -1006,12 +1020,12 @@ class FactoryEditor(tk.Frame):
             items.append(self.cv.create_oval(
                 x - 5, y + h // 2 - 5, x + 5, y + h // 2 + 5,
                 fill="#ffffff", outline=border if style[1] else C["accent"],
-                width=2, tags=("node:%s" % nid, "port_in:%s" % nid)))
+                width=2, tags=("node:%s" % nid, "port_in:%s" % nid, "portoval")))
         if kind != "output":                           # 出口(右): 输出块没有
             items.append(self.cv.create_oval(
                 x + w - 5, y + h // 2 - 5, x + w + 5, y + h // 2 + 5,
                 fill=C["accent"], outline=C["accent"],
-                tags=("node:%s" % nid, "port_out:%s" % nid)))
+                tags=("node:%s" % nid, "port_out:%s" % nid, "portoval")))
         n["_items"] = items
 
     def _edge_geom(self, e):
@@ -1076,21 +1090,26 @@ class FactoryEditor(tk.Frame):
             self._redraw_edges_of(n["id"])
             self._drag.update(x=ev.x, y=ev.y)
         elif self._wire is not None:
+            # 鼠标在窗口坐标里, 预览线在画布坐标里 —— 必须 canvasx/canvasy 换算,
+            # 否则画布一滚动/缩放, 线就"不跟鼠标"(2026-10-13 用户实测: 同端口
+            # 拉第二根起明显往下歪 = 视图滚过后窗口/画布坐标错位)
+            cx, cy = self.cv.canvasx(ev.x), self.cv.canvasy(ev.y)
             if self._wire["item"] is None:
                 a = self.fm.node(self._wire["from"])
                 self._wire["item"] = self.cv.create_line(
                     self._sx(a["x"] + NODE_W),
-                    self._sx(a["y"]) + self._sx(NODE_H) // 2, ev.x, ev.y,
+                    self._sx(a["y"]) + self._sx(NODE_H) // 2, cx, cy,
                     width=2, fill=self.C["accent"], dash=(4, 3), arrow=tk.LAST)
             else:
                 x1, y1, _, _ = self.cv.coords(self._wire["item"])
-                self.cv.coords(self._wire["item"], x1, y1, ev.x, ev.y)
+                self.cv.coords(self._wire["item"], x1, y1, cx, cy)
 
     def _on_release(self, ev):
         if self._wire is not None:
             if self._wire["item"] is not None:
                 self.cv.delete(self._wire["item"])
-            hits = self.cv.find_overlapping(ev.x - 2, ev.y - 2, ev.x + 2, ev.y + 2)
+            cx, cy = self.cv.canvasx(ev.x), self.cv.canvasy(ev.y)   # 同预览: 换算画布坐标
+            hits = self.cv.find_overlapping(cx - 2, cy - 2, cx + 2, cy + 2)
             target = None
             for it in hits:
                 nid = _tag_id(self.cv.gettags(it), "node")

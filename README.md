@@ -1,247 +1,331 @@
 # agent-term
 
-类 Claude Code 的终端 agent 平台 —— **纯 Python 标准库, 零第三方依赖**, 一个目录读完全部源码.
+类 Claude Code 的桌面 agent 平台 —— **纯 Python 标准库, 零第三方依赖**, 一个目录读完全部源码。
 
-三个定位:
+三个定位: **学习复刻**(每个模块对齐 Claude Code 的真实子系统) · **日常主力**(聊天/记忆/组装厂/语音一体) · **研究仪器**(agent loop 全程插桩, 每次请求的完整 payload/响应/工具轨迹都落结构化 JSONL)。
 
-- **学习复刻** —— 每个模块对应 Claude Code 的一个真实子系统(agent loop / 工具系统 / MCP client / 权限门 / 会话持久化 / 系统提示词组装)
-- **日常主力** —— 交互 REPL, 真 tool call, 会话可续
-- **研究仪器** —— agent loop 全程插桩: 每次 LLM 请求的完整 payload / 响应 / usage / 工具轨迹都落结构化 JSONL, 实验采集器只是"再挂一个 sink"
+---
 
-## 快速开始
+## 🚀 新用户从这里开始
+
+### 1. 装 & 跑（零配置也能进）
 
 ```bash
-# 0. clone(wechat-eye 是内置 submodule, 一条命令全下来; 忘了 --recurse 就补一句
+# clone(wechat-eye 是内置 submodule, 一条命令全下来; 忘了 --recurse 就补一句
 #    git submodule update --init)
 git clone --recurse-submodules https://github.com/Zhu-B/agent-term && cd agent-term
 
-# 1. 配 provider(复制示例为本地配置; 或用 AT_PROVIDERS env 指向你已有的配置文件)
-copy providers.example.json providers.json     # Linux/WSL: cp
+# 跑图形界面(日常主力): 双击 start.bat, 或
+python frontend.py
+```
 
-# 2. 给任一家设置 key(只读环境变量, 绝不落盘)
-setx ZHIPU_API_KEY <你的key>                    # Windows; Linux: export 后同终端运行
+- **什么都不配也能进**：没有 `providers.json` 时会自动使用内置示例配置（启动时有一行提示），直接落在「模型」页。
+- 前置条件：Windows + Python 3.8+（开发机 3.13；Mac 装 python.org 版即可）。
+- 终端 REPL（研究/批跑用）见文末「后端初期开发」段。
 
-# 3. 跑
-python at.py                # 交互 REPL(主用法)
+> **打不开 / 被改崩了？** 在终端跑 `python version.py list` 看版本账，再 `python version.py rollback vNNNN` 一键恢复——这条救命命令不依赖界面（纯标准库），界面打不开也照样能用。
+
+### 2. 配一把 API key（两种方式，任选）
+
+**方式 A：图形界面导入（推荐，不碰环境变量）**
+「模型」页 → 找到你有 key 的家（DeepSeek / Qwen / GLM / SiliconFlow / OpenRouter）→ 在「＋ 加一把 key」里填名称（如 `公司`/`个人`）和 key → 保存。key 存在本机 `~/.agent-term/keys.json`（仓库外，不进 trace），当场即可用。
+
+- 同一个家可以存**多把 key**——「可调用 agent」条上**每把 key 各出一条带名入口**（如 `glm/glm-5.2（公司）`），点哪条开窗就用哪把。
+- 每把 key 有「测试」；「设为默认 key」= 环境变量不在场时该家用它当默认。
+- 「新增模型」里有 key 来源选项：`家的默认 / 各槽 / 手动粘贴`。
+
+**方式 B：环境变量（老派/CI 用）**
+
+```bash
+setx DEEPSEEK_API_KEY <你的key>   # 或 ZHIPU_API_KEY / DASHSCOPE_API_KEY…(env 名见 providers.example.json)
+```
+
+环境变量优先于本地库；设完新开终端生效。
+
+### 3. 界面一览（左侧导航 7 个模块）
+
+| 模块 | 干什么 |
+|---|---|
+| **会 话** | 「可调用 agent」条：点模型后的 **＋** 新开一个聊天窗口（可同时开多扇）；窗口里就是日常干活的 agent |
+| **模 型** | 配 key / 加模型 / 「真实可调型号」清单（可搜索、按族分组）/ 设默认档 / 接入中转站 |
+| **忆 库** | 记忆卡两区（留档 / 遗忘）：点卡 = 注入当前会话（需确认，注入不可撤销）；拖到遗忘区 = 周末自动清理；agent 也会自己读/存卡 |
+| **组装厂** | 画布式流水线编辑器 + 底部**「智能组装」抽屉**：说一句话生成产线，「放进画布」后手工调 |
+| **语音转文字** | 三引擎：系统语音（Win+H，免 key）/ 智谱 glm-asr / 自定义接口；聊天窗输入框旁有 🎤 |
+| **客制化与回滚** | 版本快照 + 一键回滚；**「让 agent 改」**= 用自然语言让 agent 改软件自身（有防护、可回滚） |
+| **设 置** | 默认启动页 / 轮末记忆（开关·激进度·同名覆盖策略）/ 语音引擎 |
+
+### 4. 聊天窗速览
+
+- 点 **＋** 开窗；窗口标题 = 模型名；关窗 = 结束该对话（可再开）。同模型可开多扇（自动 `(1)(2)` 编号）。
+- **权限门**：写文件/执行命令弹三键确认（拒绝 / 本会话总允许 / 允许）；也可开「本会话全放行」胶囊。
+- agent 的日常能力：跑命令 / 读写文件 / 搜代码 / 查记忆卡 / 挂 MCP 工具（内置微信截图+OCR）；拿不准时弹**选项卡**问你（ask_user）；你说「打开忆库」「帮我拼一条 XX 流水线」它会**直接跳页 / 直接生成放进画布**（platform 工具）——不用你自己点。
+- 忙时继续输入 = **排队**（收工自动依次发）；Enter 发送，Ctrl+Enter 换行。
+- 把文件在资源管理器里 Ctrl+C → 聊天输入框 Ctrl+V = 插入文件路径给 agent 读。
+
+### 5. 记忆卡规矩（看到"提示"别慌，都是有意的）
+
+- agent **读卡进上下文前会弹确认**（注入只能随对话压缩、无法单独移除）；同意后左栏那张卡标 ✓ 已读。
+- 存卡遇到**同名 = 覆盖旧卡**：agent 主动覆盖会**先弹选项卡**（覆盖更新 / 另存新卡 / 取消）；轮末自动整理触发的覆盖会出**黄字警示行**；任何覆盖旁边都有 **[撤回覆盖]** 键（旧版复原、被撤内容另存为新卡）。旧版**永远留底**（.bak，忆库可找回）。
+- **多个窗口同时动同一张卡**：框架自动串行化 + 版本检查，撞车时改另存并警示，不会互相盖丢。
+- 设置页可调：轮末记忆**激进度**（保守/标准/积极）与同名**覆盖策略**（先问 / 不覆盖·另存 / 直接覆盖），改后下一轮起对**所有已开窗**生效。
+
+### 6. 数据都存哪（全部本机、仓库外）
+
+`~/.agent-term/` 下：`keys.json`（key 库）/ `models.json`（自增模型与中转站）/ `settings.json`（偏好）/ `memory/`（记忆卡）/ `versions/`（版本快照）/ `factory/`（流水线档）。会话 transcript 与 trace 在仓库 `run/`（被 gitignore，含对话内容，不外传）。
+
+---
+
+## 里程碑（M8 起逐阶段：改动与新增）
+
+索引（细节见下）：
+
+| 阶段 | 一句话 |
+|---|---|
+| M8 | tkinter 前端雏形（容器页 + 会话/模型模块） |
+| M8.1–M8.3 | GUI 导 key / 本地 key 库 / 模型库管理 / 布局修复与滚动 |
+| M8.4–M8.6 | 真实模型清单(chips) / 多聊天窗口 / 同模型多 API / 热生效 / 窗口列表 |
+| M8.7–M8.8 | 同模型多窗编号 / 消息排队 |
+| M9–M9.4 | 记忆卡体系（卡列注入 + 忆库两区 + 轮末自动记忆 + IME 回车兜底） |
+| M10–M10.3 | 组装厂画布编辑器 + 交互增量 + AgentBar 通用件 |
+| M11–M11.1 | 设置模块 + 语音转文字 + 智能组装抽屉 |
+| M12a–M12b | 客制化与回滚（版本快照/一键回滚） + 客制化 agent（让 agent 改软件自身） |
+| M13 | 多 key 槽 / 清单一键检索治理 / ask_user 选项卡 |
+| M13.2 | platform 直控（跳页 + 生成流水线进画布） |
+| M13.3–M13.4 | 记忆激进度设置 / 覆盖双轨治理（确认·警示·撤回·并发防护·读卡确认） |
+| M13.5 | 组装厂修复（切页保画布 / 连线跟手） |
+
+### M8：tkinter 前端雏形（2026-10-09）
+
+- **新增** `frontend.py`：容器页 `AppShell`（左导航 + 右内容区）+ `SessionPanel`（会话流/发送/中断/权限开关/手动压缩）+ `ModelPanel`（模型/key 管理）。
+- 白蓝黑浅色视觉；用户=蓝底白字气泡靠右，助手=浅灰卡片靠左；写/执行弹三键确认框。
+- 线程铁律：worker 线程只入队（白名单投影），UI 线程出队渲染——权限弹框也走队列。
+- 启动页逻辑：有可用家 → 进会话；没 key → 落「模型」页。`python frontend.py --page models` 可直开。
+
+### M8.1：容器页 + GUI 导入 key
+
+- **新增**「模型」页 key 导入区：每家一行（环境变量/本地导入/未配置徽标 + 粘贴/保存/删除/测试）。
+- key 红线修订：从"只读环境变量"收窄为"**绝不进仓库/trace/事件流**"；本地库 `~/.agent-term/keys.json`（仓库外），环境变量优先；`load_providers` 末尾用本地库补缺 key 的家（CLI/批跑同步受益）。
+- 会话模块懒装配：没 key 不建会话、不落空档。
+
+### M8.2：模型库管理 + 中转站 + 多模型并行
+
+- 「模型」页三节化：**我的模型**（官方默认档 + 家内自增档 + 中转站条目） / **新增模型** / **API Key**。
+- **中转站接入**：任意 OpenAI 兼容中转站（base_url + 名称 + key）存 `models.json`，物化后与官方家同构，CLI/批跑也能选。
+- 会话多模型并行（后在 M8.4/M8.5 演进为"多聊天窗口"形态）。
+
+### M8.3：布局三修 + 回归入库
+
+- 修：缩窗输入行消失（pack 顺序坑）/ 模型页点开空白（页面容器被整块摘掉）/ 焦点与滚动细节。
+- **新增** `--page chat|models` 直开参数；模型页整页可滚动；`panel_smoke.py`、`panel_layout_test.py` 两个 GUI 回归脚本入库。
+
+### M8.4：真实模型清单 + 多聊天页 + 全热生效
+
+- **`GET /models` 真实清单**：有 key 的家自动拉「真实可调型号」——chips 点选加入/移出「我的模型」。
+- **同模型多 API**：条目可带**备注**（如"公司号"）与**专用 key**，`型号（备注）` 一路同步到聊天入口。
+- **设为默认**：卡片「设为默认」= 优先选家 + 该家默认档；存 `settings.json`（不动共享的 `providers.json`——课题实验也在消费它），当场热生效。
+- **免重启**：模型页任何变更即时刷新导航与「可调用 agent」条。
+
+### M8.5：聊天 = 独立窗口
+
+- 「可调用 agent」每项 = 模型名 + **＋**：点开一个**独立 Toplevel**（独立会话/trace/权限门）；关窗 = 结束该对话。
+- 修：条首屏空白（缺初始刷新）；每聊天必须包独立容器（"叠盖"第三次踩坑）。
+
+### M8.6：已打开的窗口列表
+
+- 主窗新增「已打开的窗口」列表（点一项 = 置顶）；**启动不自动弹窗**（点 ＋ 自开，`--resume` 例外）。
+
+### M8.7：同模型多窗
+
+- 同模型可开**任意多扇**，窗口标题与列表自动 `(1)(2)` 编号追踪；关到只剩一扇摘掉编号。
+
+### M8.8：消息排队
+
+- 忙时 Enter 不再吞字：消息入队，输入框上方出「⏳ 排队 N 条」条（点击清空），收工自动依次续发。
+
+### M9：记忆卡（跨会话记忆）
+
+- **新增** `memory.py` + 聊天窗左侧**卡列**：点是/否注入（✅ 不可撤销红线）、按会话记"已读"、agent 侧同步获得 `memory`（读）/`memory_write`（存）工具，两条路同一套 `memory_read/write` 事件。
+
+### M9.1：忆库页（两区 + 拖拽 + 周末清理）
+
+- 导航第三个模块「忆 库」：**留档区**（所有会话可读）/ **遗忘区**（周末自动清理，期间随时可读、可拖回）。
+- 卡片按住拖 = 换区（自绘拖拽，不依赖被 OS/IME 坑掉的系统拖放）；✕ = 彻底删除（连 .bak 一起，两键确认）。
+
+### M9.2：文件进聊天窗
+
+- 结论：Python 3.13 + tkinter 的 OS 拖放三路全灭（COM 回调重入崩/事件零到）→ 最终方案：资源管理器 **Ctrl+C → 输入框 Ctrl+V 插路径**（模型用 read 读文件）。
+- 顺手定版键盘语义：**Enter 恒发送**（不信修饰键）、Ctrl+Enter 换行、小键盘回车一并绑。
+
+### M9.3：轮末自动记忆
+
+- 每轮回复完自动做一次小整理（无工具直连调用）：值得长期记的落记忆卡，值得更新的同名覆写；「无」也有暗色反馈行；可在设置页关。
+- 记忆整理调用带 `internal` 标记：不进 UI、只进 trace（研究口径）。
+
+### M9.4：OS 层回车兜底（IME）
+
+- 真因实锤：中文输入法 + Tk Text 会把 Enter 在 Tk 事件层整个吞掉 → 用 wndproc 子类化在**窗口消息层**截 `WM_KEYDOWN(VK_RETURN)` 兜底，与 Tk 绑定双路去重。从此"回车没反应"绝迹。
+
+### M10：组装厂（画布式流水线编辑器）
+
+- **新增** `factory.py`：`FlowModel`（节点/边纯数据）+ `FactoryEditor`（tkinter Canvas）。
+- 顶部「激活 agent 条」点 ＋ 落节点；出口拖到入口连线；**线上可写 prompt**（数据过线改写）；右侧属性面板编辑 入口/出口 prompt 与备注；新建/打开/保存/删除；有环保存时警告。
+
+### M10.1：输入/输出接口块 + 全局设置
+
+- 三色块：输入（绿，只出不进）/ agent（白）/ 输出（琥珀，只进不出），口规则在数据模型层强制。
+- 顶栏「⚙ 设置」：跑几轮 / 时限 / 单节点最大迭代 / 扇出并行（随流水线档落盘）。
+
+### M10.2：交互增量（滚轮三态 + 缩放）
+
+- 裸滚轮上下、**Alt+滚轮左右、Ctrl+滚轮缩放**（0.5~2.0，视野中心锚定不跳）。
+- 实机三件套修复：激活条悬停折叠、窄窗不丢格（wraplength/叠盖/量宽三层坑逐一钉死）；节点拖动像素位移÷缩放系数换回模型坐标。
+
+### M10.3：AgentBar 通用件
+
+- 组装厂激活条抽成通用件，「会话」页同款（按窗宽贪心换行 + 超行悬停展开）；第四/五层坑（宽度自激振荡、僵尸按钮引用）已治理。
+
+### M11：设置模块 + 语音转文字
+
+- 导航底部组（语音转文字 / 客制化与回滚 / 设置，贴底）。
+- **设置页**：默认启动页（含组装厂/语音等）、轮末自动记忆开关。
+- **语音页三引擎**：系统语音输入（Win+H，免 key）/ 智谱 glm-asr（key 走模型页导入的智谱钥匙）/ 自定义 OpenAI 兼容接口；聊天窗输入框旁 🎤（点开始/再点结束，结果进输入框检查再发）。
+- `voice.py`：纯 stdlib + ctypes（winmm 采集）；x64 句柄尺寸、WAVEHDR 字段对位等三坑逐个钉死。
+
+### M11.1：智能组装抽屉
+
+- 组装厂底部**实心蓝条抽屉**：「说句话 → 生成流水线」——生成器（纯函数链：spec 解析 → 自愈补线/环处理 → Kahn 布局）产线可直接「放进画布」继续手工调。
+
+### M12a：客制化与回滚（版本快照）
+
+- **新增** `version.py` + 「客制化与回滚」页：一键建快照（全量 + `manifest.md` 事无巨细 diff：逐文件增删行数/父版/删除特标）。
+- **一键回滚**：任意版本回退——**只覆盖永不删除**（该版之后的新文件原样保留），回滚前自动快照，永远丢失不了现场；「定型」= 归档旧纪元、重开基线。
+
+### M12b：客制化 agent（让 agent 改软件自身）
+
+- 需求一句话 → agent 直接改本仓库代码。**三层防线**：①提示词约束块；②受保护文件（回滚本体+核心机械）write/edit **硬拒**、收工比对 sha1 **自动还原**（bash/git 绕道无效）；③界面被改崩也有 CLI 逃生口（`python version.py list / rollback vNNNN`）。
+- 客制化区可选"用哪家/哪型号"的 agent；改动自动入版本档，报"改了哪些文件 + 重新打开生效 + 不满意回滚"。
+
+### M13：多 key 槽 + 清单治理 + ask_user 选项卡（2026-10-13）
+
+- **多 key 槽**：每个官方家可存多把命名 key（公司/个人…）——「可调用 agent」**每把 key 一条带名入口**，点谁开窗用谁；「设为默认 key」= 置顶为家默认（环境变量不在场时生效）。keys.json 双视图兼容旧数据。
+- **模型清单治理**：大清单出**搜索框**；本族只列前排 + 「展开全部」；qwen 通道里的异族模型（deepseek/kimi 等）收进「其它来源」折叠组、**按族分子标题**；卡片对异族条目标注「实际 X 族」（通道≠族）。
+- **ask_user 工具**：agent 拿不准时在聊天流弹**选项卡**（2~4 选项 + 说明 + 可选等宽预览 + 其它自填 + 跳过），点选回填给 agent 继续。无界面环境（终端/批跑）优雅降级为文字提问。
+
+### M13.2：platform 直控（跳页 + 生成流水线）
+
+- **新增** `platform` 工具：`goto`（主窗直接跳任意模块页）/ `gen_pipeline`（一句话 → 组装厂生成产线 → **自动放进画布**并跳过去）。
+- 稳：生成中不许再生成；页面被切走有看门狗收口；**中断后不往画布塞**（结果留在抽屉）；无界面环境报错引导改文字指路（原"指路"话术保留作兜底）。
+- 附：顺手修**真 bug**——`abort` 中断旗从不复位（按过一次中断该窗此后每轮瞬间自杀）。
+
+### M13.3–M13.4：记忆覆盖全面治理
+
+- **激进度设置**：设置页「轮末记忆的激进度」保守/标准/积极（实测：标准档会把"拼了条流水线"判成一次性任务不落卡，积极档才记任务成果/流程/进展）。
+- **覆盖双轨**：同名覆盖——agent 主动路**弹选项卡**（覆盖更新/另存新卡/取消）；轮末自动路（问不了）出**黄字警示行**；无询问通道（终端）照写但结果显著注记。
+- **一键撤回**：任何覆盖旁挂 [撤回覆盖]——旧版写回、被撤内容另存「X（更新）」。
+- **多 agent 并发防护**：写锁（同进程原子）+ **内容 sha1 乐观版本检查**（撞车不盲盖、改另存 + 撞车警示；实测 mtime 会骗人故用内容哈希）。
+- **读卡确认**：agent 读卡进上下文前弹 [读取注入/不读]；拒绝 = 不读且不标已读；同意后左栏同步 ✓。
+- **同名覆盖策略设置**：先问（默认）/ 不覆盖·另存 / 直接覆盖，实时对所有窗生效。
+- 附：修**写卡轮转静默丢原件**（文件被占用时复制兜底）；冷启动兜底（无 providers.json 自动用内置示例+提示）；compact 自检阈值治本（只看对话部分，不再随提示词长度漂移）。
+
+### M13.5：组装厂两个设计 bug 修复
+
+- **切走再回来画布归零** → 组装厂改**常驻不重建**（画布/抽屉/未保存内容原样保留）。
+- **拉连线不跟鼠标（同端口第二根起往下歪）** → 预览与落点全程 `canvasx/canvasy` 画布坐标换算（实测滚动偏移可达上千像素）；端口圆点在重绘后**置顶**，同端口连拉多根不会被既有线抢走按下判定。
+
+---
+
+## 后端初期开发（M0–M7）
+
+平台内核 + 终端形态在这七步里长全；前端（M8+）只是给这套内核换壳。
+
+### M7：批跑器 + 水位管理 + 无头驱动（前端就绪）
+
+- **`runlab.py` 实验批跑器**：任务 × 模型 × 旋钮 × 重复数矩阵扫描，每格独立沙箱/会话/trace，`summary.jsonl` 一行一格；单格崩不烧批，Ctrl+C 保存已完成。
+- **auto-compact 水位管理**：每轮开工前查 prompt_tokens，超 `AT_AUTOCOMPACT_TOK`（默认 80000）自动压缩；`/usage` 看水位。
+- **todo 断电续传**：任务清单全量落 transcript，`/resume` 与压缩后自动恢复。
+- **`driver.py AgentApp` 无头驱动接口**：`send/subscribe/compact/knob_set/resume/clear/sessions/todos/interrupt/shutdown`——终端 REPL 只是它的第一个壳。
+
+### M6：实验旋钮层 + SSE 流式
+
+- **旋钮（研究仪器首秀）**：`--effort/--temperature/--top-p/--max-tokens/--knob K=V`、`AT_KNOBS` env、REPL `/knob`；映射表按家小写（deepseek→`reasoning_effort` 等），未映射家诚实记 `unmapped`；发了什么记什么（payload 带旋钮落 trace）。
+- **SSE 流式**：`on_chunk` 回调走流式，tool_call 分片按 index 静默组装；渲染层逐字呈现、思考流暗色；trace/记账口径与非流式零差异。真机实测 glm-5.2 思考流可捕获（研究新量程）。
+
+### M5：AGENT.md 项目约定 + 任务清单 + 上下文压缩
+
+- **AGENT.md 三级注入**（对齐 CLAUDE.md）：用户级 `~/.agent-term/AGENT.md` → 盘根到 cwd 沿途项目级（越近优先级越高）；截断留标记。
+- **todo 工具**（全量写式）；**`/compact` 压缩**：摘要替换旧消息，旧 transcript 轮转保留为 `*.pre-compact`（append-only 不改写）。
+
+### M0–M4：内核与终端
+
+| 阶段 | 内容 |
+|---|---|
+| M0 | agent 骨干：事件总线 + provider 层 + 主循环 + bash/read；工具错误回喂自纠 |
+| M1 | 交互 REPL（纯 ANSI 输入行编辑器, 中文/emoji 安全）+ 会话持久化 + token 记账 + Ctrl+C 三态 |
+| M2 | 权限门（risk 分级 + 会话总允许）+ write/edit/grep/glob |
+| M3 | 回放回归网：`_verify.py`（FakeProvider 驱动真 loop/真工具/真权限门跑剧本，事件轨迹与 golden 逐字节 diff）+ `AT_CACHE` 回放缓存 |
+| M4 | MCP client：可挂任意 stdio MCP server（wechat-eye 内置），spawn+握手+工具并入注册表+退出树杀 |
+
+```bash
+# 终端形态的日常用法:
+python at.py                # 交互 REPL
 python at.py "任务指令"      # 一次性执行
 python at.py --probe glm    # 连通探针
 python at.py --list         # 看各 provider 死活
+python at.py --provider deepseek --model deepseek-chat "任务"   # 临时换家/换档
+python runlab.py run/lab.example.jsonl [--limit 4]   # 实验批跑
 ```
 
-可用 provider(见 `providers.example.json`): DeepSeek / Qwen(百炼兼容) / GLM(智谱) / SiliconFlow / OpenRouter, 全走 OpenAI 兼容协议. 选家顺序: `--provider` 参数 > `AT_PROVIDER` env > 配置文件顺序里第一个有 key 的.
+换默认档位: 编辑本机 `providers.json` 对应家的 `"model"` 字段（图界面的「设为默认」存在 `settings.json`，两处互不覆盖）。
 
-## 换模型 / 换 key
-
-```bash
-# 临时换(只影响这一次运行): --model 换档位, --provider 换家
-python at.py --model glm-4.6 "任务"
-python at.py --provider deepseek --model deepseek-chat
-
-# 换默认档位: 编辑你本地的 providers.json, 改对应家的 "model" 字段
-#   (本地没有就 copy providers.example.json providers.json 后改, 本地文件被 gitignore)
-
-# 换 key: setx ZHIPU_API_KEY <新key>   (新开终端生效; 每家的环境变量名见 example 配置的 key_env 字段)
-#   key 只存环境变量 —— 代码 / trace / 会话文件 / 仓库 全都不落盘
-```
+---
 
 ## 架构
 
 ```
-at.py(装配/入口)
-  └─ agent.py(AgentLoop) ──→ provider.py(urllib 调 OpenAI 兼容端点)
-        │      ↑              tools.py(内置工具) ──→ mcpclient.py(MCP, M4)
-        │      ↑                ↑ perms.py(权限门, M2)
-        │      └── messages ── session.py(transcript)
-        ↓ emit(event)
-     instr.py(事件总线) ──→ tui.py(渲染 sink)、run/trace/*.jsonl(插桩 sink)、usage.py(记账)
+frontend.py(tkinter 桌面壳: AppShell/会话窗/模型页/忆库/组装厂/语音/客制化/设置)
+  └─ driver.py(AgentApp 无头驱动: 会话+总线+循环, 前端与 REPL 共用)
+       └─ agent.py(AgentLoop) ──→ provider.py(urllib 调 OpenAI 兼容端点)
+             │      ↑              tools.py(内置工具: bash/read/write/edit/grep/glob/todo/memory/ask_user/platform)
+             │      ↑                ↑ perms.py(权限门)  ↑ mcpclient.py(MCP 外挂工具)
+             │      └── messages ── session.py(transcript)   memory.py(记忆卡)
+             ↓ emit(event)
+          instr.py(事件总线) ──→ tui.py / 面板渲染(UI sink)、run/trace/*.jsonl(插桩 sink)、usage.py(记账)
+          旁路: factory.py(组装厂数据+画布) · voice.py(语音) · version.py(版本快照/回滚) · knobs.py(实验旋钮)
 ```
 
-**事件总线是脊柱**: agent loop 不直接 print, 每个关键点 emit 结构化事件, TUI / trace 落盘 / token 记账都是可拆装的 sink —— 这是对齐 Claude Code "core 与 UI 解耦"的关键一步.
-
-| 文件 | 职责 |
-|---|---|
-| `agent.py` | 主循环: LLM → tool_calls → 执行回填 → 再循环; 25 轮熔断, Ctrl+C 中断后补齐 tool_call_id 配对 |
-| `provider.py` | urllib 非流式调用; `_normalize` 抹平各家 function calling 差异(arguments 宽容解析 / reasoning_content 剥离 / 无 id 自造) |
-| `tools.py` | 工具注册表 + bash(走 Git Bash, GBK 解码回退) / read; 工具错误一律回喂模型自纠 |
-| `tui.py` | 纯 ANSI 输入行编辑器(中文/emoji 安全, 历史上下翻) + 彩色渲染; InputBackend 隔离缝可无痛换 prompt_toolkit |
-| `session.py` | append-only JSONL transcript, 断电半行跳过, `/resume` 续会话 |
-| `instr.py` | 事件总线 + trace 落盘; `_` 前缀私有字段不落盘; raw 响应按 sha1 去重另存 |
-| `usage.py` | token 记账: trace 即账本, 缓存命中单列 |
+**事件总线是脊柱**：agent loop 不直接 print，每个关键点 emit 结构化事件，UI 渲染 / trace 落盘 / token 记账 / 实验采集器都只是可拆装的 sink。
 
 ## 测试
 
 ```bash
-python _verify.py                  # 全场景回归, 零联网零花费
+python _verify.py                  # 全场景回归 + 各子系统自检, 零联网零花费
 python _verify.py --update-golden  # 刻意改了行为之后重铸 golden
-python panel_layout_test.py        # 面板布局回归(缩窗输入行 + 页面切换 + 模型页滚动, 需显示环境)
-python panel_smoke.py              # 面板行为冒烟(渲染/权限询问流/全放行执行/key 库)
+python panel_smoke.py              # 面板行为冒烟(全模块: 询问流/排队/chips/多key槽/ask_user/platform/记忆治理/组装厂…)
+python panel_layout_test.py        # 面板布局回归(缩窗/切换/滚动, 需显示环境)
 ```
 
-`req/*.jsonl` 是剧本(FakeProvider 照着吐预设模型响应), 驱动**真** agent loop + **真**工具
-(临时沙箱) + **真**权限门跑完整轮; 断言终态(文件落没落盘/权限序列/配对), 事件轨迹归一化后与
-`req/golden/*.golden.jsonl` 逐字节 diff —— 全绿 = 平台没有退化. 加新场景 = 往 req/ 丢一个新
-jsonl, 首跑自动铸 golden.
+`req/*.jsonl` 是剧本（FakeProvider 照着吐预设模型响应），驱动**真** agent loop + **真**工具（临时沙箱）+ **真**权限门跑完整轮；断言终态后与 `req/golden/*.golden.jsonl` 逐字节 diff——全绿 = 平台没有退化。`AT_CACHE=1` 开回放缓存（实验省钱/崩溃重放），默认关。
 
-`AT_CACHE=1` 开回放缓存: 同 payload 命中历史响应不发网络(崩溃重放/实验省钱基线用), 默认关.
+## 挂 MCP server（外挂工具）
 
-## 挂 MCP server(外挂工具)
+**零配置**：wechat-eye（微信截图+OCR）已作为 submodule 内置，没有本地 `mcp.json` 时自动按 `mcp.example.json` 默认挂载——clone 完直接跑，启动时 `[mcp] wechat_eye 已挂载 …` 即已关联上。要定制（改参数/挂别的 server）才需要复制 `mcp.example.json` 为 `mcp.json`（本地清单被 gitignore）；以后 `git pull` 要顺带更新 submodule 就 `git config --global submodule.recurse true` 设一次。
 
-**零配置**: wechat-eye(微信截图+OCR)已作为 submodule 内置, 且没有本地 `mcp.json` 时
-自动按 `mcp.example.json` 默认挂载 —— `--recurse-submodules` clone 完直接 `python at.py`,
-启动时 `[mcp] wechat_eye 已挂载 …` 即已关联上. 要定制(改参数/挂别的 server)才需要
-复制 `mcp.example.json` 为 `mcp.json`(本地清单被 gitignore, 各机自备); 以后 `git pull`
-要顺带更新 submodule 的话 `git config --global submodule.recurse true` 设一次.
-
-例行清单指向的 `__BASE__` 路径不存在时, 启动会直接提示差哪一步(如 submodule 没初始化),
-不空转等待. wechat-eye 的环境要求: Windows 自带 PowerShell(零安装); OCR 走系统内置引擎,
-**需中文语言包**(英文裸装系统先装中文语言包, 否则建不出 OCR 引擎); 微信 4.x
-(默认 process 参数已对准主窗, 不要让模型改传 WeChat —— 会误匹配到内置浏览器).
-
-启动时自动 spawn + 握手 + 拉工具清单, 工具以 `mcp__<名>__<工具>` 并进注册表,
-权限门照常把关(`risk: read` 免确认 / `write` 弹框), 退出自动树杀无孤儿进程.
-清单字段: `cmd`/`cwd` 支持 `__BASE__` 占位符 = agent-term 目录; `platform` 声明
-windows/macos/linux, 本机不符则该 server 启动时整组跳过(wechat-eye 依赖 Win32/WinRT,
-Mac 上挂了也只能报错, 不如不挂); `defaults` 是模型可覆盖的
-(wechat-eye 示例里的 hint 就是完整任务确认流: crop=chat 只读右侧聊天区 → 提炼候选 →
-问"是这条吗" → 确认后动手).
+wechat-eye 环境要求：Windows 自带 PowerShell；OCR 走系统引擎**需中文语言包**；微信 4.x（默认 process 参数已对准主窗）。工具以 `mcp__<名>__<工具>` 并进注册表，权限门照常把关，退出自动树杀无孤儿进程。
 
 ## 设计红线
 
-1. **key 只读环境变量**, 代码与 trace 里永远只有 env 名 —— 没设置就降级提示, 不崩
-2. **trace 是 append-only JSONL**, 每行独立完整 JSON 且即时 flush —— 断电没有半行损坏
+1. **key 绝不进仓库/trace/事件流** —— 环境变量或本地 key 库，没 key 就降级提示，不崩
+2. **trace 是 append-only JSONL**，每行独立完整 JSON 且即时 flush —— 断电没有半行损坏
 3. **sink 异常不上抛** —— 插桩/渲染坏掉不能伤 agent 主流程
-4. **每个 tool_call_id 必配对 tool 消息**(OpenAI 协议硬约束), 中断/失败路径也补齐
-5. **工具错误回喂模型自纠**, 绝不向上抛异常炸掉整轮
-
-## 路线图
-
-| 里程碑 | 内容 | 状态 |
-|---|---|---|
-| M0 | agent 骨干: 事件总线 + provider 层 + 主循环 + bash/read | ✅ |
-| M1 | 交互 REPL + 会话持久化 + token 记账 + Ctrl+C 三态 | ✅ |
-| M2 | 权限门 + write/edit/grep/glob | ✅ |
-| M3 | `_verify.py` 回放测试(FakeProvider + golden trace diff) + AT_CACHE 回放缓存 | ✅ |
-| M4 | MCP client(可挂任意 stdio MCP server) | ✅ |
-| M5 | 系统提示词组装 / AGENT.md 记忆注入 / 上下文压缩 | ✅ |
-| M6 | 实验旋钮注入缝 ✅ · SSE 流式(待前端再做) · Anthropic 适配器(待做) | |
-| M7 | 实验批跑器 + auto-compact + todo 续传 + AgentApp 无头驱动接口(前端就绪) | ✅ |
-| M8 | tkinter 会话面板(前端雏形, 会话流+发送+中断+权限开关+手动压缩) | ✅ |
-| M8.4 | `/models` 真实清单 + 同模型多 API(备注/专用 key) + 设为默认 + 全热生效 | ✅ |
-| M8.5 | 聊天=独立窗口(＋开 / 标题栏×关) · 「可调用 agent」条改「名字 + ＋」 | ✅ |
-
-## M8: tkinter 前端(容器页 + 会话/模型模块)
-
-```bash
-python frontend.py                       # 有可用家→直接进会话; 无 key→先到模型页
-python frontend.py --provider glm --model glm-5.2
-python frontend.py --resume              # 续最近会话
-python frontend.py --page models         # 直开模型页(管理模型/key)
-```
-
-- **容器页(AppShell)**: 左侧模块导航(会话/模型) + 右侧内容区; 新用户没配任何
-  key 时默认落在"模型"页; 会话模块懒装配(没 key 不建会话不落空档)
-- **模型模块(ModelPanel)**: 三节 —— 我的模型(官方默认档+自增档+中转站,
-  自增/中转可删) / 新增模型(官方家 pills + **中转站**: base_url+名称+key) /
-  API Key(每家导入·删除·测试). 中转站条目存 models.json(provider="custom",
-  OpenAI 兼容协议), 经 `custom_providers()` 物化并入 load_providers,
-  CLI/runlab 同步可选. key 红线修订: 本地库 `~/.agent-term/keys.json`(仓库外,
-  不进 trace), 环境变量优先; 已在跑的会话不换家, 重启生效
-- **多聊天窗口(M8.5)**: 会话页「可调用 agent」条 = 每项「模型名 + ＋按钮」, 点 ＋
-  = **新开一个独立聊天窗口**(Toplevel, 该模型独占会话/trace/权限门); 关窗 = 结束
-  该对话(可再开); 同模型已有窗口则提起; **「已打开的窗口」列表**追踪全部窗口
-  (点一项 = 置顶该窗口); 启动不自动弹窗(点 ＋ 自开, `--resume` 例外).
-  (M8.2 并行 pills → M8.4 内嵌 tab → M8.5 独立窗口, 两轮实机反馈收敛: 2026-10-09)
-- **会话模块(SessionPanel)**: 白蓝黑浅色, 头栏融入整体, 用户=蓝底白字气泡
-  靠右 / 助手=浅灰卡片靠左; "本会话全放行"=点击变色胶囊; 写/执行弹三键确认框;
-  Enter=发送, Shift/Ctrl+Enter=换行(IME 下 Ctrl 位比 Shift 位稳, 微信默认模式)
-- 线程铁律: worker 只入队(白名单投影), UI 线程出队渲染; 权限弹框与测试结果
-  全走 queue(worker 绝不直接碰 tkinter)
-- 纯标准库 tkinter 跨平台(Win/Mac); 全原生 tk 控件(vista 主题忽略 ttk 配色)
-- 加功能挂点: 新模块 = AppShell.MODULES 加一行 + 一个 Panel 类;
-  桌面双击打包=后续独立一步
-- 行为冒烟: `python panel_smoke.py`(渲染+询问流+全放行执行+key 库+模型发现闭环)
-
-## M8.4/M8.5: 模型发现 + 多聊天窗口 + 全热生效
-
-- **真实模型清单**: 模型页每个有 key 的家自动 `GET /models` 拉「真实可调型号」
-  (deepseek 实测 = deepseek-flash / deepseek-v4-pro; glm = 11 款), 失败可重试;
-  点 chip 加入/移出「我的模型」→ 立即出现在会话页「可调用 agent」, 即点即用
-- **同模型多 API**: "新增模型"可填**备注**(如"公司号")与**专用 key**; 条目显示
-  `型号（备注）`, 同步到会话页/tab; 开聊走该条专用 key(留空则用家的 key)
-- **设为默认**: 模型卡片「设为默认」= 家成为优先选家 + 该型号为该家默认档;
-  存 `~/.agent-term/settings.json`(**不动共享的 providers.json** —— 课题实验
-  也在消费它), 当场热生效
-- **免重启**: 模型页任何变更(导入 key / 加入模型 / 设默认)立即刷新导航与
-  「可调用 agent」条; 已开的聊天页各自独立, 不受后续变更影响
-
-## M7: 批跑器 + 水位管理 + 无头驱动(前端就绪)
-
-- **`runlab.py` 实验批跑器**: 任务 × 模型 × 旋钮 × 重复数矩阵扫描, 每格独立
-  沙箱/会话/trace, `summary.jsonl` 一行一格(自变量+因变量+旋钮 record),
-  单格崩不烧批, Ctrl+C 保存已完成. 任务文件见 `run/lab.example.jsonl`:
-  `python runlab.py run/lab.example.jsonl [--limit 4]`
-- **auto-compact 水位管理**: 每轮开工前检查最近请求 prompt_tokens, 超过
-  `AT_AUTOCOMPACT_TOK`(默认 80000, 0=关)自动压缩; `/usage` 显示当前水位.
-  压缩核心在 `AgentLoop.compact()`(手动/自动/`/compact` 一条路, 原地替换).
-- **todo 断电续传**: 任务清单全量落 transcript(kind=todo), `/resume` 与
-  compact 后自动恢复; `/todos` 随时查看.
-- **`driver.py AgentApp` 无头驱动接口 —— 写前端的入口**:
-  ```python
-  from driver import AgentApp
-  app = AgentApp(provider, cwd=..., perms=...)
-  app.subscribe(gui_sink)          # 事件总线挂前端渲染器/采集器
-  summary = app.send("任务...")    # 同步一轮, 过程事件全走总线
-  # 另有: compact() / knob_set/clear / resume(sid) / clear() /
-  #       sessions() 会话栏数据 / todos() / interrupt() / shutdown()
-  ```
-  终端 REPL(at.py)现在只是 AgentApp 的第一个壳; 未来 GUI/服务化 = 第二个壳
-  (在 AgentApp 外包 HTTP/WS, 不动内核). `/sessions` 列历史会话,
-  `/resume <sid前缀>` 选择性续.
-
-## M6a: 实验旋钮层(knobs.py, 研究仪器首秀)
-
-旋钮是**实验自变量**, 设计三原则: 映射表数据驱动(家差异一行改) /
-不猜不拦(未映射组合不注入, record 记 unmapped; 上游报错原样带回) /
-发了什么记什么(payload 带旋钮落 trace, 事件另带 knobs record 免重解)。
-
-```bash
-# 便捷 flag + 任意注入(可重复) + env
-python at.py --effort low --temperature 0.3
-python at.py --knob 'seed=42' --knob 'thinking={"type":"disabled"}'
-AT_KNOBS="effort=low,temperature=0.3" python at.py
-
-# REPL 会话内 A/B(改的是同一 dict, 下一轮立即生效)
-/knobs              # 查看当前旋钮与落点
-/knob effort=low    # 设置
-/knob effort=       # 清除
-```
-
-- `temperature`/`top_p`/`max_tokens` = 直通顶层; `effort` 按家映射
-  (deepseek→`reasoning_effort`, 其他家诚实记 unmapped); 其余名字 generic 直通。
-- 真机实测(glm-5.2, OpenAI 兼容通道): `--knob 'thinking={"type":"disabled"}'`
-  被上游接受且**真生效** —— 同题 out 7→1 tokens、延迟 5.6s→1.0s;
-  该通道与课题在其它通道测到的"5 系 thinking 不可关(400)"行为不同, 差异已进 trace。
-
-## M5: AGENT.md 项目约定 + 任务清单 + /compact
-
-- **AGENT.md 三级注入**(对齐 CLAUDE.md 语义): 用户级 `~/.agent-term/AGENT.md` →
-  从盘根到 cwd 沿途的项目级(越近越靠后=优先级越高), 并入系统提示词;
-  单文件 16k / 合计 32k 截断留标记. 会话开始时 banner 显示 `AGENT.md ×N`.
-- **todo 工具**(全量写式, 对齐 TodoWrite): `items:[{content,status}]`,
-  状态 pending/in_progress/done; TUI 彩色渲染任务清单事件.
-- **/compact 上下文压缩**: 无工具摘要调用把旧消息换成 `[新系统提示词, 前情摘要]`,
-  旧 transcript 原样轮转保留为 `<sid>.jsonl.pre-compact`(append-only 不改写);
-  摘要调用走同一 trace 记账. 真机实测: 19 条/4318 字 → 2 条/2224 字,
-  下一轮 prompt tokens 2784 → 1723, 且摘要保记忆(能答出压缩前的文件清单).
+4. **每个 tool_call_id 必配对 tool 消息**（OpenAI 协议硬约束），中断/失败路径也补齐
+5. **工具错误回喂模型自纠**，绝不向上抛异常炸掉整轮
+6. **worker 线程绝不碰 tkinter** —— 队列进、UI 线程出（前端铁律）
 
 ## 环境备注
 
-- Windows 11 + Python 3.13 首要测试环境; 代码保持 POSIX 可移植(tui 有 termios 后备)
-- bash 工具选 bash 的顺序: PATH 里的**真 bash**(Git Bash 优先) → cmd.exe; **跳过 WSL 启动器**
-  (两条判据: WindowsApps/System32/WSL 目录名, 或同目录有 wsl.exe —— Store 版 WSL 的
-  bash.exe 漏网实测会让 bash 工具整个跑进 /mnt 世界, 与 Windows 路径互不可达)
-- 子进程一律 `stdin=DEVNULL`(防吃掉父进程输入通道); 控制台输出 utf-8 严格解码失败回退 gb18030, 行尾统一 LF
-- 本仓库与 wechat-eye 均为私有库; 国内直连 github.com 间歇性 connection reset,
-  clone/push 失败重试几次即可(实测 2-3 次内必过), 顽固时 `git config http.version HTTP/1.1`
+- Windows 11 + Python 3.13 首要测试环境；代码保持 POSIX 可移植。
+- bash 工具选型：PATH 里的**真 bash**（Git Bash 优先）→ cmd.exe；**跳过 WSL 启动器**（Store 版 WSL 的 bash.exe 会让工具跑进 /mnt 世界）。
+- 子进程一律 `stdin=DEVNULL`；控制台输出 utf-8 严格解码失败回退 gb18030，行尾统一 LF。
+- 仓库为私有库；国内直连 github.com 间歇性 reset，clone/push 失败重试几次即可（顽固时 `git config http.version HTTP/1.1`）。
 
-Python ≥ 3.8(用了 walrus 之外的现代特性按 3.8 收敛; 3.13 实测).
+Python ≥ 3.8（3.13 实测）。

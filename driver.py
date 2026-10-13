@@ -37,7 +37,9 @@ class AgentApp:
 
     def __init__(self, provider, cwd=None, plain=False, perms=None,
                  registry=None, knobs=None, resume=False, mode="app", quiet=False,
-                 stream=False, auto_memory=False, sysprompt_extra=None):
+                 stream=False, auto_memory=False, sysprompt_extra=None,
+                 ask_user=None, platform=None, memory_level="standard",
+                 memory_overwrite=None):
         self.provider = provider
         self.cwd = cwd or os.getcwd()
         self.plain = plain
@@ -47,8 +49,12 @@ class AgentApp:
         self.knobs = knobs if knobs is not None else {}   # 同一 dict: /knob 原地改
         self.stream = stream  # M6: SSE 流式(前端默认开; runlab 恒关保数据可比)
         self.auto_memory = auto_memory  # M9.3: 轮末自动记忆(前端默认开)
+        self.memory_level = memory_level  # 轮末记忆激进度(设置页; 新开窗生效)
+        self.memory_overwrite = memory_overwrite  # 同名覆盖策略 ask/keep/auto(设置页)
         # M12b: 客制化约束块, 追加在系统提示词最末(近因最强); 默认 None 零影响
         self.sysprompt_extra = sysprompt_extra or ""
+        self.ask_user = ask_user   # ask_user 工具的选择通道(前端注入); None=无界面
+        self.platform = platform   # platform 工具的界面直控通道(前端注入); None=无界面
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -75,7 +81,10 @@ class AgentApp:
                                     sysprompt=sp, cwd=self.cwd, session=sess,
                                     preload=preload, perms=self.perms,
                                     knobs=self.knobs, todos=todos, stream=self.stream,
-                                    auto_memory=self.auto_memory)
+                                    auto_memory=self.auto_memory,
+                                    ask_user=self.ask_user, platform=self.platform,
+                                    memory_level=self.memory_level,
+                                    memory_overwrite=self.memory_overwrite)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]

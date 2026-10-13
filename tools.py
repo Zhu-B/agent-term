@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
 
 # ------ Types ------
@@ -32,12 +33,16 @@ class ToolRet:
 class ToolCtx:
     """工具执行的上下文. session/perms 等字段后续里程碑陆续启用, M0 只用 cwd."""
 
-    def __init__(self, cwd, bus=None, abort=None, session=None, perms=None):
+    def __init__(self, cwd, bus=None, abort=None, session=None, perms=None,
+                 ask_user=None, platform=None, memory_overwrite=None):
         self.cwd = cwd
         self.bus = bus
         self.abort = abort
         self.session = session
         self.perms = perms
+        self.ask_user = ask_user   # (question, header, options)->选择; None=无选择界面
+        self.platform = platform   # (action, **params)->{"ok","result"/"err"}; None=无界面
+        self.memory_overwrite = memory_overwrite   # "ask"/"keep"/"auto" 或 callable; 设置页
         self.todos = []   # M5: todo 工具的会话内任务清单状态
 
 
@@ -588,13 +593,31 @@ def run_memory(args, ctx):
         return ToolRet(True, "\n".join(lines))
     if action == "read":
         title = (args.get("title") or "").strip()
-        text = memory_mod.read_card(title)
-        if not text:
+        if not memory_mod.card_exists(title):
             return ToolRet(False, "没有这张记忆卡: %r (先 action=list 看清单; "
                                   "卡在 ~/.agent-term/memory/, 由用户在聊天窗左侧新建)"
                            % title)
+        if ctx.ask_user is not None:
+            # M13.6 用户拍板: agent 读卡进上下文也要过用户那关(注入只会随对话压缩,
+            # 无法单独移除); 与手动点卡的"注入不可撤销"提示同一口径. 拒绝=不读不标已读.
+            ans = _ask_via_ui(
+                ctx, "agent 想把「%s」读进本对话 —— 卡内容会进入上下文"
+                     "(之后只能随对话一起压缩, 无法单独移除). 读吗?" % title,
+                "读取记忆卡",
+                [{"label": "读取注入", "description": "读完本会话就能用这张卡"},
+                 {"label": "不读", "description": "拒绝注入, 本会话看不到这张卡"}])
+            if ans is not None:
+                if ans["custom"]:
+                    return ToolRet(True, "用户没点选, 而是说: %s —— 按用户的意思办, 别硬读."
+                                   % ans["custom"])
+                if ans["skipped"] or ans["label"] != "读取注入":
+                    return ToolRet(True, "用户没让读这张卡 —— 别反复请求; "
+                                         "需要的话照用户的其它指示来.")
+        text = memory_mod.read_card(title)
+        if not text:
+            return ToolRet(False, "没有这张记忆卡: %r" % title)
         if ctx.bus is not None:
-            ctx.bus.emit("memory_read", title=title)
+            ctx.bus.emit("memory_read", title=title)   # 用户点头后: 左栏标已读
         return ToolRet(True, "【记忆卡·%s】\n%s" % (title, text))
     return ToolRet(False, "action 只许 list/read, 收到 %r" % action)
 
@@ -605,7 +628,8 @@ MEMORY = {
                     "涉及历史背景、既有约定或拿不准的偏好时, 先 action=list 看有哪些卡, "
                     "再 action=read 读相关的卡; 记忆卡优先于你的猜测. 卡分留档区/遗忘区, "
                     "两区都可读 —— 遗忘区的卡每逢周末自动清理, 长期事实以留档区为准. "
-                    "写入/更新用 memory_write 工具."),
+                    "注意: read 会弹确认卡(读进上下文=不可单独移除), 用户可能拒绝 —— "
+                    "被拒别反复请求. 写入/更新用 memory_write 工具."),
     "input_schema": {
         "type": "object",
         "properties": {
@@ -621,9 +645,29 @@ MEMORY = {
 
 
 # ------ Tool: memory_write(M9: agent 自己存卡) ------
+def _unique_update_title(title: str) -> str:
+    """「X（更新）」/「X（更新2）」… 找第一个没被占的另存名(不覆盖模式用)."""
+    import memory as memory_mod
+    cand, n = "%s（更新）" % title, 2
+    while memory_mod.card_exists(cand):
+        cand = "%s（更新%d）" % (title, n)
+        n += 1
+    return cand
+
+
+# 覆盖确认选项(2026-10-13 用户拍板"能问就问"): 同名覆盖必须过用户那关
+_COVER_OPTIONS = (
+    {"label": "覆盖更新", "description": "旧版自动留底(.bak), 忆库可找回"},
+    {"label": "另存新卡", "description": "原卡不动, 新内容存成「同名（更新）」"},
+    {"label": "取消", "description": "什么都不写"},
+)
+
+
 def run_memory_write(args, ctx):
-    """把值得跨会话保留的信息存成记忆卡(新建/同名覆写留 .bak). 发 memory_write
-    事件 → 各窗卡列热刷. 写类: 过权限门, 用户可'本会话总允许'."""
+    """把值得跨会话保留的信息存成记忆卡(新建; 同名覆盖先问用户). 发 memory_write
+    事件 → 各窗卡列热刷. 写类: 过权限门, 用户可'本会话总允许'.
+    覆盖双轨(用户拍板): 有选择界面 → 弹卡问[覆盖更新/另存新卡/取消]; 无界面
+    (终端/批跑) → 照写但在结果里显著注明"无询问通道, 已直接覆盖"."""
     import memory as memory_mod
     title = (args.get("title") or "").strip()
     content = (args.get("content") or "").strip()
@@ -631,28 +675,96 @@ def run_memory_write(args, ctx):
         return ToolRet(False, "missing 'title' (卡名, 短而准)")
     if not content:
         return ToolRet(False, "missing 'content' (卡内容)")
+    raw = args.get("merge_from")
+    merge = ([str(x).strip() for x in raw if str(x or "").strip()][:5]
+             if isinstance(raw, list) else [])
     existed = memory_mod.card_exists(title)
-    t = memory_mod.write_card(title, content)
-    if not t:
+    v0 = memory_mod.card_version(title) if existed else ""   # 乐观并发基线(内容 sha1)
+    cover_note = ""
+    mo = ctx.memory_overwrite            # 设置页「同名覆盖策略」(live 可 callable)
+    if callable(mo):
+        try:
+            mo = mo() or "ask"
+        except Exception:
+            mo = "ask"
+    mo = mo or "ask"
+    if existed:
+        if mo == "auto":                 # 设置: 直接覆盖(用户明确选的, 不打扰)
+            cover_note = "已按设置直接覆盖; "
+        elif mo == "keep":               # 设置: 不覆盖 —— 同名一律另存
+            title, existed, v0 = _unique_update_title(title), False, ""
+            cover_note = "原卡未动, 同名不覆盖已另存为「%s」(设置); " % title
+        else:                            # ask(默认): 能问就问
+            asked = _ask_via_ui(ctx, "新内容和现有卡「%s」同名 —— 要覆盖旧卡吗?" % title,
+                                "覆盖记忆卡", list(_COVER_OPTIONS)) \
+                if ctx.ask_user is not None else None
+            if asked is None:
+                cover_note = "⚠ 当前无询问通道(终端/批跑), 已直接覆盖; "
+            else:
+                if asked["skipped"]:
+                    return ToolRet(True, "用户跳过了覆盖确认 —— 未写入任何卡"
+                                         "(要记的话换个卡名或先说清).")
+                if asked["custom"]:
+                    return ToolRet(True, "用户没选预设, 而是说: %s —— 未写入任何卡; "
+                                         "请按用户的意思处理后重试." % asked["custom"])
+                if asked["label"] == "取消":
+                    return ToolRet(True, "用户取消了这次覆盖 —— 未写入任何卡.")
+                if asked["label"] == "另存新卡":
+                    title, existed, v0 = _unique_update_title(title), False, ""
+                    cover_note = "原卡未动, 另存为「%s」(用户选择); " % title
+                # 其余(覆盖更新): 正常往下走
+    t, why = memory_mod.write_card_guarded(title, content, expect_version=v0)
+    if why == "badname":
         return ToolRet(False, "卡名清洗后为空(去掉 \\ / : * ? \" < > | 与换行再试)")
+    if why == "raced":
+        return ToolRet(False, "这张卡在确认/生成期间被别处改过(另一个窗口或轮末自动记忆"
+                              "刚动过它) —— 为避免覆盖它的新内容, 本次未写。请先 memory read "
+                              "看最新版再决定, 或换个卡名另存。")
+    merged, missing = [], []
+    for src in merge:
+        if src == t:
+            continue                       # 源=目标: 本身就是覆写, 无合并可言
+        z = memory_mod.find_zone(src)
+        if not z:
+            missing.append(src)
+            continue
+        if memory_mod.delete_card(src, zone=z, keep_bak=True):
+            merged.append(src)
+        else:
+            missing.append(src)
+        # 源卡在遗忘区也一并合并(卡名两区搜, 留底同规矩)
+    extra = {"merged_from": merged} if merged else {}
     if ctx.bus is not None:
-        ctx.bus.emit("memory_write", title=t, overwritten=existed)
-    note = "同名覆写, 旧版已留 .bak" if existed else "新建"
-    return ToolRet(True, "记忆卡已保存(%s): %s\n所有会话可用 memory 工具读取, "
-                         "用户在各聊天窗左侧可见这张卡。" % (note, t))
+        ctx.bus.emit("memory_write", title=t, overwritten=existed, src="agent", **extra)
+    note = ("同名覆写, 旧版已留 .bak" if existed else "新建")
+    out = "记忆卡已保存(%s): %s\n%s所有会话可用 memory 工具读取, " \
+          "用户在各聊天窗左侧可见这张卡。" % (note, t, cover_note)
+    if merged:
+        out += "\n已合并 %d 张(源卡已留 .bak, 反悔可恢复): %s" % (len(merged), "、".join(merged))
+    if missing:
+        out += "\n(这些卡名没找到, 未动: %s)" % "、".join(missing)
+    return ToolRet(True, out)
 
 
 MEMORY_WRITE = {
     "name": "memory_write",
     "description": ("把值得跨会话保留的信息存成记忆卡(所有会话/用户可见): 用户偏好与"
                     "长期指示 / 项目背景与关键决定 / 工具核实过的稳定事实. "
-                    "卡名短而准(同名=覆写更新, 旧版自动留底); 只存对未来会话真正有用的"
-                    "事实, 不存临时上下文和一次性的任务细节."),
+                    "卡名短而准; 只存对未来会话真正有用的"
+                    "事实, 不存临时上下文和一次性的任务细节. "
+                    "防重复规矩: 写卡前先 memory list; 若与且仅与一张现有卡同主题 → 直接"
+                    "用那张卡的原标题写(同名覆盖会自动弹卡让用户确认, 你不用自己再问覆盖); "
+                    "若与多张卡重叠、或本轮要写多张彼此重叠的卡 → 先用 ask_user 问用户"
+                    "(只更新最初那张 / 合并为一新卡 / 都保留), 选合并时把源卡名列进 "
+                    "merge_from(源卡自动留 .bak 可恢复)."),
     "input_schema": {
         "type": "object",
         "properties": {
             "title": {"type": "string", "description": "卡名(唯一; 同名覆写)"},
             "content": {"type": "string", "description": "卡内容: 给未来会话读的事实, 直接可读的文本"},
+            "merge_from": {"type": "array", "items": {"type": "string"},
+                           "description": "可选(合并用): 要把内容并进来的源卡名列表(≤5). "
+                                          "写卡成功后这些卡被删除但留 .bak 可恢复."},
         },
         "required": ["title", "content"],
     },
@@ -661,8 +773,168 @@ MEMORY_WRITE = {
 }
 
 
+# ------ Tool: ask_user(选项提问; M-k2) ------
+def _ask_via_ui(ctx, question, header, options):
+    """走 UI 通道问选择题的统一封装(事件+计时): 返回规范答案 {"label","custom","skipped"};
+    ctx.ask_user 为 None(REPL/批跑/无头) 返回 None. ask_user 工具与 memory_write
+    的覆盖确认共用这一份 —— 口径不漂移."""
+    if ctx.ask_user is None:
+        return None
+    if ctx.bus is not None:
+        ctx.bus.emit("ask_user", question=question, header=header, options=options)
+    t0 = time.time()
+    ans = ctx.ask_user(question, header, options)
+    seconds = round(time.time() - t0, 2)
+    if isinstance(ans, dict):              # {"label","custom","skipped"} 规范形
+        label = str(ans.get("label") or "").strip()
+        custom = str(ans.get("custom") or "").strip()
+        skipped = bool(ans.get("skipped")) or (not label and not custom)
+    else:                                  # 宽容: 纯字符串当 label
+        label = str(ans or "").strip()
+        custom, skipped = "", not label
+    if ctx.bus is not None:
+        ctx.bus.emit("ask_user_answered", label=label, custom=custom,
+                     skipped=skipped, seconds=seconds)
+    return {"label": label, "custom": custom, "skipped": skipped}
+
+
+def run_ask_user(args, ctx):
+    """给用户出选择题: 2~4 个选项(label/description/preview), 聊天窗渲染成卡片,
+    点选结果作为本工具返回值回喂模型. 无选择界面(REPL/批跑/无头) → error ToolRet
+    让模型改用文字提问 —— 绝不阻塞(实验/无人值守永不被人挂住).
+    发 ask_user / ask_user_answered 事件(决策延迟秒数进 trace=研究口)."""
+    question = (args.get("question") or "").strip()
+    options = args.get("options")
+    if not question:
+        return ToolRet(False, "ask_user: 缺 question(要问用户什么?)")
+    if not isinstance(options, list) or not (2 <= len(options) <= 4):
+        return ToolRet(False, "ask_user: options 要给 2~4 个(收到 %s 个)"
+                       % (len(options) if isinstance(options, list) else "非数组"))
+    clean = []
+    for i, o in enumerate(options):
+        if not isinstance(o, dict) or not str(o.get("label") or "").strip():
+            return ToolRet(False, "ask_user: 第 %d 个选项缺 label" % (i + 1))
+        clean.append({"label": str(o.get("label")).strip()[:40],
+                      "description": str(o.get("description") or "").strip()[:200],
+                      "preview": str(o.get("preview") or "")[:2000]})
+    if ctx.ask_user is None:
+        return ToolRet(False, "当前环境没有图形选择界面(REPL/批跑/无头) —— "
+                              "请直接用文字向用户提问并给出选项, 不要反复调本工具.")
+    header = str(args.get("header") or "").strip()[:20]
+    ans = _ask_via_ui(ctx, question, header, clean)
+    if ans["skipped"]:
+        return ToolRet(True, "用户跳过了这个问题(没有选择) —— 请自行拿主意, 别反复追问.")
+    if ans["custom"]:
+        return ToolRet(True, "用户选择:(自填) %s" % ans["custom"])
+    return ToolRet(True, "用户选择: %s" % ans["label"])
+
+
+ASK_USER = {
+    "name": "ask_user",
+    "description": ("给用户出选择题(方案分叉/取舍/规格不明确时用): 给 2~4 个选项, "
+                    "每项 label 短句 + 可选 description 说明 + 可选 preview(等宽文本, "
+                    "如布局草图). 用户在界面上点选, 结果作为本工具返回值给你; 界面自带"
+                    "「其它(自己输入)」和跳过. 用户可能跳过 —— 那就自己拿主意继续."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "question": {"type": "string", "description": "要问用户的问题(完整一句)"},
+            "header": {"type": "string", "description": "不超过 12 字的短标签(可空)"},
+            "options": {
+                "type": "array",
+                "description": "2~4 个选项",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string", "description": "选项短名(≤5 词)"},
+                        "description": {"type": "string", "description": "这个选项意味什么"},
+                        "preview": {"type": "string",
+                                    "description": "可选: 等宽文本预览(布局草图/代码片段)"},
+                    },
+                    "required": ["label"],
+                },
+            },
+        },
+        "required": ["question", "options"],
+    },
+    "risk": "read",   # 纯交互不碰文件; 等待由 UI 侧可中断(中断按钮解锁等待)
+    "run": run_ask_user,
+}
+
+
+# ------ Tool: platform(直控 agent-term 自身界面; M13.2) ------
+_PLATFORM_PAGES = ("chat", "models", "memlib", "factory", "voice", "custom", "settings")
+
+
+def run_platform(args, ctx):
+    """操作 agent-term 自身界面: goto=主窗跳模块页; gen_pipeline=一句话生成流水线
+    并自动放进组装厂画布(生成后自动跳过去). 仅在有图形界面的会话(聊天窗)可用;
+    REPL/批跑/客制化 agent 无桥 → error 引导文字指路, 绝不阻塞."""
+    if ctx.platform is None:
+        return ToolRet(False, "当前环境没有图形界面可操作(REPL/批跑/无头) —— 请改用"
+                              "文字向用户指路(如: 组装厂页面底部有「智能组装」抽屉).")
+    action = (args.get("action") or "").strip()
+    if action == "goto":
+        page = (args.get("page") or "").strip()
+        if page not in _PLATFORM_PAGES:
+            return ToolRet(False, "goto: page 必须是 %s 之一(收到 %r)"
+                           % ("/".join(_PLATFORM_PAGES), page))
+        params = {"page": page}
+    elif action == "gen_pipeline":
+        prompt = (args.get("prompt") or "").strip()
+        if not prompt:
+            return ToolRet(False, "gen_pipeline: 缺 prompt(要生成什么样的流水线)")
+        params = {"prompt": prompt[:2000], "model": (args.get("model") or "").strip()}
+    else:
+        return ToolRet(False, "platform: action 只支持 goto / gen_pipeline(收到 %r)" % action)
+    t0 = time.time()
+    try:
+        res = ctx.platform(action, **params)
+    except Exception as ex:                # 桥抛异常不炸整轮(工具错误回喂铁律)
+        res = {"ok": False, "err": "界面操作异常: %s: %s" % (type(ex).__name__, ex)}
+    seconds = round(time.time() - t0, 2)
+    ok = bool(isinstance(res, dict) and res.get("ok"))
+    text = ""
+    if isinstance(res, dict):
+        text = str(res.get("result") or res.get("err") or "").strip()
+    elif res is not None:
+        text = str(res).strip()
+    if ctx.bus is not None:
+        ctx.bus.emit("platform_action", action=action, params=params, ok=ok,
+                     seconds=seconds)   # trace 研究口(含操作耗时)
+    return ToolRet(ok, text or ("完成" if ok else "操作失败(界面侧没给原因)"))
+
+
+PLATFORM = {
+    "name": "platform",
+    "description": ("直接操作 agent-term 自身界面(用户要你打开某个页面/要拼流水线时用它, "
+                    "别只口头指路): goto=把主窗口跳到指定模块页; gen_pipeline=按一句话"
+                    "生成 agent 流水线并自动放进组装厂画布(会自动跳过去, 用户可继续手工调). "
+                    "只在有图形界面的会话里可用; 若返回'没有图形界面', 再改用文字指路."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["goto", "gen_pipeline"]},
+            "page": {"type": "string", "enum": list(_PLATFORM_PAGES),
+                     "description": "goto 必填: chat=会话 / models=模型 / memlib=忆库 / "
+                                    "factory=组装厂 / voice=语音转文字 / custom=客制化与回滚 / "
+                                    "settings=设置"},
+            "prompt": {"type": "string",
+                       "description": "gen_pipeline 必填: 想要什么样的流水线(一句话描述)"},
+            "model": {"type": "string",
+                      "description": "gen_pipeline 可选: 用哪个可调用 agent 生成"
+                                     "(如 glm/glm-5.2); 默认跟当前选家"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",   # 纯界面操作; 生成与点击抽屉「生成产线」等价(用户既定管线)
+    "run": run_platform,
+}
+
+
 # ------ Register ------
-BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE]
+BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE, ASK_USER,
+           PLATFORM]
 
 
 def build_registry(tools=None):

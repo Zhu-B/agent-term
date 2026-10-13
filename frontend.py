@@ -150,7 +150,14 @@ def project(ev):
         return {"type": t, "title": d.get("title")}
     if t == "memory_write":                # M9: agent 存了/更新了一张卡(全窗刷列)
         return {"type": t, "title": d.get("title"),
-                "overwritten": bool(d.get("overwritten"))}
+                "overwritten": bool(d.get("overwritten")),
+                "src": d.get("src") or "",          # M13.6: digest 路覆盖=警示行
+                "raced": bool(d.get("raced")),      # M13.6: 多窗口撞车(已另存)
+                "raced_from": d.get("raced_from") or "",
+                "kept": bool(d.get("kept")),        # M13.6: 设置"不覆盖"触发另存
+                "kept_from": d.get("kept_from") or "",
+                "merged_from": list(d.get("merged_from") or []),   # M13.2 合并源卡
+                "near": list(d.get("near") or [])}                 # M13.2 疑似重复
     if t == "memory_digest":               # M9.3: 轮末整理收尾(空轮也要有反馈)
         return {"type": t, "n": len(d.get("cards") or []),
                 "err": (d.get("err") or "")[:80]}
@@ -184,6 +191,7 @@ class SessionPanel:
         self._disable_enter = None
         self.primary_label = "%s/%s" % (app.provider.name, app.provider.model)
         self._disable_drop = None
+        self._platform_gen = None   # M13.2: 挂起中的 platform 生成({"ev","dr","fr","no_place"})
         if isinstance(parent, tk.Toplevel):     # 聊天窗: 文件拖放(M9.2, 仅 Windows)
             import dropfiles
             self._disable_drop = dropfiles.enable_drop(parent, self._on_drop_files)
@@ -688,6 +696,22 @@ class SessionPanel:
         if self._mic_state == "rec" and self.btn_mic is not None:
             secs = int(time.time() - self._mic_t0)
             self.btn_mic.configure(text="● %d:%02d" % (secs // 60, secs % 60))
+        pg = getattr(self, "_platform_gen", None)
+        if pg is not None:                  # M13.2 看门狗: 组装厂页被重建/切走 → 抽屉
+            alive = True                    # 被毁, on_done 永不触发 —— 收口防挂死
+            try:
+                alive = bool(pg["dr"].winfo_exists()) and \
+                    self.shell.frames.get("factory") is pg["fr"]
+            except (tk.TclError, AttributeError):
+                alive = False
+            if not alive:
+                self._platform_gen = None
+                if pg["ev"]["answer"]["v"] is None:
+                    pg["ev"]["answer"]["v"] = {
+                        "ok": False,
+                        "err": "组装厂页被切走/重建, 生成失联"
+                               "(若已生成完, 流水线已存档在组装厂)"}
+                pg["ev"]["done"].set()
         self._after = self.root.after(120, self._drain)
 
     def stop(self):
@@ -781,6 +805,27 @@ class SessionPanel:
             finally:
                 ev["done"].set()
             return
+        if ev.get("type") == "_ask_user":   # M-k2 控制消息: 聊天流内联选项卡, 答案回传 worker
+            try:
+                self._ask_card(ev)          # 非阻塞建卡; 点选在卡内 finish() 里回传
+            except Exception:
+                ev["answer"]["v"] = {"skipped": True}
+                ev["done"].set()
+            return
+        if ev.get("type") == "_platform":   # M13.2 控制消息: UI 线程直控平台界面
+            try:
+                self._platform_run(ev)
+            except Exception as ex:
+                if ev["answer"]["v"] is None:    # 生成路的答案由 on_done 迟到回传
+                    ev["answer"]["v"] = {"ok": False,
+                                         "err": "界面操作异常: %r" % (ex,)}
+                ev["done"].set()
+            return
+        if ev.get("type") == "_platform_cancel":   # 中断放弃等待: 生成若完成也别落画布
+            pg = getattr(self, "_platform_gen", None)
+            if pg is not None:
+                pg["no_place"] = True
+            return
         t = ev["type"]
         if t == "llm_request":              # 等待期反馈: glm 单轮 2~96s, 没这行像死机
             self._insert("◷ %s 请求中…\n" % (ev.get("model") or "?"), "sys")
@@ -830,9 +875,30 @@ class SessionPanel:
                 self.refresh_cards()
         elif t == "memory_write":             # M9: agent 存卡 → 聊天流提示 + 全窗刷列
             if ev.get("title"):
-                self._insert("🗂 已存记忆卡 · %s%s\n"
-                             % (ev["title"], "（覆盖旧卡）" if ev.get("overwritten") else ""),
-                             "sys")
+                if ev.get("raced"):
+                    self._insert("⚠ 记忆卡撞车: 「%s」刚被别处改过 —— 新内容另存为「%s」"
+                                 "(没动旧卡)\n" % (ev.get("raced_from") or "?", ev["title"]),
+                                 "warn")
+                elif ev.get("kept"):
+                    self._insert("· 同名不覆盖(设置): 新内容另存为「%s」(原卡未动)\n"
+                                 % ev["title"], "dim")
+                elif ev.get("overwritten") and ev.get("src") == "digest":
+                    # 轮末自动记忆问不了人: 覆盖必须醒目警示(用户拍板"问不了警示")
+                    self._insert("⚠ 已覆盖旧卡「%s」—— 旧版已留底(.bak, 忆库可找回)\n"
+                                 % ev["title"], "warn")
+                else:
+                    line = "🗂 已存记忆卡 · %s%s" % (
+                        ev["title"],
+                        "（覆盖旧卡 · 旧版留底）" if ev.get("overwritten") else "")
+                    if ev.get("merged_from"):
+                        line += "（已合并 %d 张: %s · 源卡留 .bak 可恢复）" % (
+                            len(ev["merged_from"]), "、".join(ev["merged_from"]))
+                    self._insert(line + "\n", "sys")
+                if ev.get("near"):
+                    self._insert("· 与「%s」疑似重复 —— 可让 agent 合并\n"
+                                 % "」「".join(ev["near"]), "dim")
+                if ev.get("overwritten"):     # M13.6: 覆盖附可撤回操作条(用户拍板)
+                    self._overwrite_undo_row(ev["title"])
                 if self.shell is not None:    # 广播: 所有窗的卡列都看得见新卡
                     self.shell.refresh_memcols()
                 else:
@@ -1004,12 +1070,305 @@ class SessionPanel:
         box.wait_window()
         return result["v"]
 
+    # ---- ask_user(M-k2: agent 给用户出选择题) — 与 ask_perm 同管道:
+    # worker 线程阻塞等 Event; 请求经队列 → UI 线程在聊天流里内联建卡;
+    # 点选 = 写答案 + done.set (卡不阻塞 UI 循环, 只阻塞那个 worker 线程) ----
+    def ask_user(self, question, header, options):
+        """worker 线程调用. 返回 {"label"/"custom"/"skipped",…}; 中断/关窗 = 跳过."""
+        answer = {"v": None}
+        done = threading.Event()
+        self.q.put({"type": "_ask_user", "question": question, "header": header,
+                    "options": options, "answer": answer, "done": done})
+        while not done.wait(0.2):
+            if self.app.loop.abort.stop:
+                return {"skipped": True}      # 中断按钮也能解锁等待
+        return answer["v"] or {"skipped": True}
+
+    def _ask_card(self, ev):
+        """内联选项卡(聊天流): header/question + 每选项一行(label/说明/preview 等宽框)
+        + 其它(自己输入) + 跳过. 点选 → 全行置灰、选中确认行, answer 回传解锁 worker."""
+        card = tk.Frame(self.chat, bg=C["bg"])
+        box = tk.Frame(card, bg=C["asstbg"], highlightthickness=1,
+                       highlightbackground=C["border"])
+        box.pack(fill="x")
+        inner = tk.Frame(box, bg=C["asstbg"])
+        inner.pack(fill="x", padx=12, pady=8)
+        headrow = tk.Frame(inner, bg=C["asstbg"])
+        headrow.pack(fill="x")
+        if ev.get("header"):
+            tk.Label(headrow, text=ev["header"], bg=C["asstbg"], fg=C["accent"],
+                     font=F(9, "bold")).pack(side="left")
+        tk.Label(inner, text=ev.get("question") or "", bg=C["asstbg"], fg=C["text"],
+                 font=F(10, "bold"), anchor="w", justify="left", wraplength=430
+                 ).pack(fill="x", pady=(2, 6))
+        rows = []
+        mark = tk.Label(inner, text="", bg=C["asstbg"], fg=C["green"], font=F(9),
+                        anchor="w", justify="left", wraplength=430)
+
+        def finish(val):
+            if ev["answer"]["v"] is not None:   # 只认第一次点选
+                return
+            ev["answer"]["v"] = val
+            for parts in rows:                  # 全部置灰; 选中那行标题点亮
+                for w in parts:
+                    try:
+                        w.configure(bg=C["asstbg"])
+                        if isinstance(w, tk.Label):
+                            w.configure(fg=C["dim"])
+                    except tk.TclError:
+                        pass
+                if val.get("label") and parts[2].cget("text") == val["label"]:
+                    parts[2].configure(fg=C["accent"])
+            if val.get("skipped"):
+                mark.configure(text="✓ 已跳过 —— agent 会自行拿主意")
+            elif val.get("custom"):
+                mark.configure(text="✓ 已选择:(自填) %s" % val["custom"])
+            else:
+                mark.configure(text="✓ 已选择:%s" % val.get("label"))
+            mark.pack(anchor="w", pady=(6, 0))
+            try:
+                self.input.focus_set()
+            except Exception:
+                pass
+            ev["done"].set()
+
+        def hover(parts, on):
+            bg = "#e4e7ec" if on else C["panel2"]
+            for w in parts[1:]:                 # [0]=行框, 其余=内衬/标题/说明
+                try:
+                    w.configure(bg=bg)
+                except tk.TclError:
+                    pass
+
+        tk.Button(headrow, text="✕ 跳过", relief="flat", borderwidth=0,
+                  highlightthickness=0, font=F(8), bg=C["asstbg"], fg=C["dim"],
+                  cursor="hand2", command=lambda: finish({"skipped": True})
+                  ).pack(side="right")
+        for o in ev.get("options") or []:
+            rrow = tk.Frame(inner, bg=C["panel2"], highlightthickness=1,
+                            highlightbackground=C["border"], cursor="hand2")
+            rrow.pack(fill="x", pady=2)
+            pad = tk.Frame(rrow, bg=C["panel2"])
+            pad.pack(fill="x", padx=10, pady=6)
+            title = tk.Label(pad, text=o.get("label") or "", bg=C["panel2"],
+                             fg=C["text"], font=F(10, "bold"), anchor="w")
+            title.pack(fill="x")
+            desc = tk.Label(pad, text=o.get("description") or "", bg=C["panel2"],
+                            fg=C["dim"], font=F(9), anchor="w", justify="left",
+                            wraplength=410)
+            desc.pack(fill="x")
+            if o.get("preview"):
+                tk.Label(pad, text=o["preview"], bg=C["input"], fg=C["text"],
+                         font=(MONO, 8), anchor="w", justify="left", wraplength=410,
+                         padx=8, pady=4).pack(fill="x", pady=(4, 0))
+            parts = (rrow, pad, title, desc)
+            for w in (rrow, pad, title, desc):
+                w.bind("<Button-1>", lambda _e, lb=o.get("label"): finish({"label": lb}))
+                w.bind("<Enter>", lambda _e, ps=parts: hover(ps, True))
+                w.bind("<Leave>", lambda _e, ps=parts: hover(ps, False))
+            rows.append(parts)
+        crow = tk.Frame(inner, bg=C["asstbg"])
+        crow.pack(fill="x", pady=(4, 0))
+        tk.Label(crow, text="其它(自己输入):", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left")
+        cent = tk.Entry(crow, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                        relief="flat", font=(MONO, 9), width=26, highlightthickness=1,
+                        highlightbackground=C["border"], highlightcolor=C["accent"])
+        cent.pack(side="left", padx=(6, 0), ipady=2, ipadx=4)
+        mk_btn(crow, "用这句话",
+               lambda w=cent: finish({"custom": w.get().strip()}) if w.get().strip()
+               else None, "accent").pack(side="left", padx=(4, 0))
+        mk_btn(crow, "跳过", lambda: finish({"skipped": True})).pack(
+            side="left", padx=(4, 0))
+        card._finish = finish        # 测试句柄(未映射窗收不到合成点击, 冒烟直调选点)
+        self._last_ask_card = card   # 递归找卡不稳, 句柄直接挂面板(冒烟用)
+        # 入流(Text 平时 disabled, 临时解开; 卡内控件不受 Text disabled 影响)
+        self.chat.configure(state="normal")
+        self.chat.window_create("end", window=card)
+        self.chat.insert("end", "\n")
+        self.chat.configure(state="disabled")
+        self.chat.see("end")
+
+    # ---- 覆盖撤回(M13.6): 覆盖事件旁挂一键操作条 ----
+    def _overwrite_undo_row(self, title):
+        """「撤回覆盖」操作条: 点一下 = 旧版(.bak)写回主文件, 被撤下的新内容
+        另存为「title（更新）」—— 覆盖不再是单向门(2026-10-13 用户拍板)."""
+        row = tk.Frame(self.chat, bg=C["bg"])
+        lab = tk.Label(row, text="· 可撤回: 恢复旧版, 新内容另存为新卡",
+                       bg=C["bg"], fg=C["dim"], font=F(8))
+        lab.pack(side="left")
+        btn = mk_btn(row, "撤回覆盖",
+                     lambda: self._undo_overwrite(title, btn, lab))
+        btn.pack(side="left", padx=(6, 0))
+        try:
+            self.chat.configure(state="normal")
+            self.chat.window_create("end", window=row)
+            self.chat.insert("end", "\n")
+            self.chat.configure(state="disabled")
+            self.chat.see("end")
+        except tk.TclError:
+            pass
+
+    def _undo_overwrite(self, title, btn, lab):
+        import memory as mem_mod
+        try:
+            ok, msg = mem_mod.revert_overwrite(title)
+        except Exception as ex:
+            ok, msg = False, "撤回失败: %r" % (ex,)
+        try:
+            btn.configure(state="disabled")   # 一次性
+        except tk.TclError:
+            pass
+        lab.configure(text=("✓ " if ok else "✗ ") + msg,
+                      fg=C["green"] if ok else C["yellow"])
+        if ok:
+            try:
+                self.refresh_cards()
+            except Exception:
+                pass
+            if self.shell is not None:
+                try:
+                    self.shell.refresh_memcols()
+                except Exception:
+                    pass
+
+    # ---- platform(M13.2: agent 直控平台界面) — 同 ask_user 管道:
+    # worker 线程等 Event; 请求入队 → UI 线程执行(跳页即刻 / 生成挂抽屉 on_done) ----
+    PAGE_NAMES = {"chat": "会话", "models": "模型", "memlib": "忆库",
+                  "factory": "组装厂", "voice": "语音转文字",
+                  "custom": "客制化与回滚", "settings": "设置"}
+
+    def platform(self, action, **kw):
+        """worker 线程调用(platform 工具). 返回 {"ok", "result"/"err"}; 中断可解锁,
+        生成另设硬超时(页面被切走导致的失联由 _drain 看门狗收口)."""
+        if self.shell is None:
+            return {"ok": False, "err": "这个窗口没有主界面桥(单面板模式), 改文字指路"}
+        answer = {"v": None}
+        done = threading.Event()
+        self.q.put({"type": "_platform", "action": action, "params": kw,
+                    "answer": answer, "done": done})
+        deadline = time.time() + (360.0 if action == "gen_pipeline" else 30.0)
+        while not done.wait(0.2):
+            if self.app.loop.abort.stop:
+                if action == "gen_pipeline":
+                    self.q.put({"type": "_platform_cancel"})   # 生成还在跑: 但别再自动落画布
+                return {"ok": False, "err": "操作被中断(用户按了中断)"}
+            if time.time() > deadline:
+                return {"ok": False, "err": "平台操作超时(界面失联)"}
+        return answer["v"] or {"ok": False, "err": "界面侧没给结果"}
+
+    def _platform_run(self, ev):
+        """UI 线程执行 platform 请求(由 _render 进). goto 即刻完成; gen_pipeline
+        复用 GenDrawer 全链(落盘/结果卡/notes), 挂一次性 on_done, 生成完回答案
+        (自动放进画布+跳组装厂). 抛出的异常由 _render 兜成 err 回喂."""
+        act = ev.get("action")
+        kw = ev.get("params") or {}
+        if act == "goto":
+            page = kw.get("page") or ""
+            if page not in self.PAGE_NAMES:
+                ev["answer"]["v"] = {"ok": False, "err": "没有「%s」这个页面" % page}
+            else:
+                self.shell.show(page)
+                try:
+                    self.shell.root.deiconify()
+                    self.shell.root.lift()
+                except tk.TclError:
+                    pass
+                cur = self.shell.current
+                ev["answer"]["v"] = {"ok": True, "result": "已跳到「%s」页"
+                                     % self.PAGE_NAMES.get(cur, cur)}
+            ev["done"].set()
+            return
+        if act != "gen_pipeline":
+            ev["answer"]["v"] = {"ok": False, "err": "未知操作 %r" % act}
+            ev["done"].set()
+            return
+        self.shell.show("factory")          # 重建厂页 → 拿活的 editor/drawer(别缓存)
+        ed = getattr(self.shell.frames.get("factory"), "editor", None)
+        dr = getattr(ed, "drawer", None)
+        btn = getattr(dr, "btn_gen", None) if dr is not None else None
+        if dr is None or btn is None:
+            ev["answer"]["v"] = {"ok": False,
+                                 "err": "组装厂现在没有可用模型, 没法生成(先去模型页配 key)"}
+            ev["done"].set()
+            return
+        if dr._busy:
+            ev["answer"]["v"] = {"ok": False, "err": "抽屉正在生成中, 稍后再试"}
+            ev["done"].set()
+            return
+        if getattr(self, "_platform_gen", None) is not None:
+            ev["answer"]["v"] = {"ok": False, "err": "本窗口已有一条生成在进行, 等它完成后再说"}
+            ev["done"].set()
+            return
+        model = (kw.get("model") or "").strip()
+        if model:
+            if self.shell._provider_for(model) is None:
+                ev["answer"]["v"] = {"ok": False,
+                                     "err": "模型 %s 不可用(没 key 或不在清单)" % model}
+                ev["done"].set()
+                return
+            dr.model_var.set(model)
+        # 默认档也要验活 —— 否则 on_generate 黄字早退, on_done 永不触发(桥挂等)
+        if self.shell._provider_for(dr.model_var.get()) is None:
+            ev["answer"]["v"] = {"ok": False, "err": "默认生成模型不可用, 没法生成"}
+            ev["done"].set()
+            return
+        dr.prompt.delete("1.0", "end")
+        dr.prompt.insert("1.0", kw.get("prompt") or "")
+        try:
+            dr._set_open(dr._open_h)        # 展开可见"◷ 生成中…"(纯展示, 失败无碍)
+        except Exception:
+            pass
+        pg = {"ev": ev, "dr": dr, "fr": self.shell.frames["factory"], "no_place": False}
+        self._platform_gen = pg             # 挂起登记: _drain 看门狗 + _platform_cancel 都认它
+
+        def _done(fm, notes, err):
+            if getattr(self, "_platform_gen", None) is pg:
+                self._platform_gen = None
+            if ev["answer"]["v"] is not None:    # 已被看门狗/异常兜底: 不覆盖
+                return
+            try:
+                if fm is None:
+                    ev["answer"]["v"] = {"ok": False,
+                                         "err": "生成失败: %s" % (err or "未知")}
+                elif pg["no_place"]:
+                    ev["answer"]["v"] = {        # 中断过: 结果留在抽屉, 不往画布塞
+                        "ok": True,
+                        "result": "流水线「%s」已生成并存档, 但操作被中断 —— 没有自动"
+                                  "放进画布, 结果留在组装厂抽屉里可手动使用" % fm.name}
+                else:
+                    ed._load_fm(fm)             # 自动放进画布
+                    note = ("; 自愈注记: " + " ; ".join(notes)) if notes else ""
+                    ev["answer"]["v"] = {
+                        "ok": True,
+                        "result": "已生成流水线「%s」(%d 节点 / %d 连线)并放进画布, "
+                                  "主窗已跳到组装厂, 可继续手工调整%s"
+                                  % (fm.name, len(fm.nodes), len(fm.edges), note)}
+            except Exception as ex:
+                ev["answer"]["v"] = {"ok": False, "err": "放进画布失败: %r" % (ex,)}
+            finally:
+                ev["done"].set()
+
+        dr.on_done = _done
+        try:
+            btn.invoke()                    # 复用抽屉全链(线程/落盘/结果卡)
+        except Exception:
+            dr.on_done = None               # 同步炸: 摘钩子防串线, 异常交 _render 兜
+            self._platform_gen = None
+            raise
+
     # _busy_off 是内部信号: worker 收工(经队列=不跨线程碰控件)
     def _render_busy_off(self):
         self._set_busy(False)
         if self._queue:                     # M8.8: 排队消息, 上轮收工(含中断)即续发队首
             self._launch(self._queue.pop(0))
             self._refresh_queue_label()
+
+
+# chips 治理阈值: ≤12 平铺如旧(小清单/冒烟走这条); 超了才上搜索框+折叠分组.
+# 展开/搜索单次最多建这么多按钮(几百个 Button 会钝); 更多靠搜索缩小.
+CHIP_FLAT_MAX = 12
+CHIP_RENDER_MAX = 300
 
 
 class ModelPanel:
@@ -1021,15 +1380,21 @@ class ModelPanel:
     key 与模型条目都存 ~/.agent-term/ 下(仓库外); 官方家连接配置仍以 providers.json
     为准; "设默认"存 settings.json(不动共享的 providers.json)."""
 
-    def __init__(self, parent, providers, on_change, cache=None):
+    def __init__(self, parent, providers, on_change, cache=None, chips_ui=None):
         self.parent = parent
         self.providers = providers
         self.on_change = on_change
         self.cache = cache if cache is not None else {}   # 家名→{ids|err}; AppShell 持有
+        # chips 展示态(搜索词/展开)挂 AppShell —— show("models") 每次整页重建,
+        # 面板实例态活不过翻页; 几百个模型时展开态是刚需, 必须房客之外保管
+        self.chip_ui = chips_ui if chips_ui is not None else {}
         self.q: queue.Queue = queue.Queue()      # 后台线程 → UI(同一条线程铁律)
         self.entries = {}
-        self.tests = {}
+        self.tests = {}          # 键 = 家名(家级) 或 (家名, 槽label)(槽级测试结果)
         self._chip_holders = {}
+        self._chip_results = {}  # 家名 → 结果区 Frame(搜索/展开只重绘这里)
+        self._chip_w = {}        # 家名 → 上次重排时的容器宽(窄窗重排防抖)
+        self._key_mode = "home"  # 新增模型表单: "home" | ("slot", label) | "manual"
         self._pick = next((n for n, p in providers.items() if p.key_env), "")
         self._build()
         parent.after(200, self._drain)
@@ -1075,15 +1440,20 @@ class ModelPanel:
 
     # ---- 我的模型 ----
     def _entries(self):
-        """清单 = 官方家有 key 的默认档 + 家内自增档 + 中转站条目."""
+        """清单 = 官方家有 key 的默认档 + 家内自增档 + 中转站条目.
+
+        默认档 = **真正的家默认**(settings 设过就用它, 否则 providers.json 配置档) ——
+        与「可调用 agent」条同口径: 在哪条点过「设为默认」, 这张卡就换成哪条."""
         out = []
         models = provider_mod.load_models()
+        defaults = (provider_mod.load_settings().get("defaults") or {})
         listed = {(m["provider"], m["model"]) for m in models}
         for name, p in self.providers.items():
             if not p.key_env or not p.available:      # 官方家+有 key 才列默认档
                 continue
-            if (name, p.model) not in listed:
-                out.append({"provider": name, "model": p.model,
+            dm = defaults.get(name) or p.model
+            if (name, dm) not in listed:
+                out.append({"provider": name, "model": dm,
                             "kind": "default", "name": name})
         for m in models:
             if m["provider"] == "custom" and m.get("base_url"):
@@ -1092,7 +1462,7 @@ class ModelPanel:
             elif m["provider"] in self.providers:
                 out.append({"provider": m["provider"], "model": m["model"],
                             "kind": "user", "name": m["provider"],
-                            "label": m.get("label") or ""})
+                            "label": m.get("label") or "", "entry": m})
         return out
 
     def _model_card(self, e):
@@ -1110,6 +1480,12 @@ class ModelPanel:
         kind_txt = {"default": "默认档", "user": "自增", "custom": "中转站"}[e["kind"]]
         tk.Label(row, text="%s · %s" % (e["name"], family), bg=C["asstbg"],
                  fg=C["dim"], font=F(9)).pack(side="left", padx=(10, 0))
+        fam_hint = provider_mod.model_family(e["model"])
+        fam_home = provider_mod.model_family(family or "")
+        if fam_hint and fam_home and fam_hint != fam_home:
+            # 通道≠族: qwen 通道托管 deepseek 这类, 标出实际族(选择/研究口径都靠它)
+            tk.Label(row, text="· 实际 %s 族" % fam_hint, bg=C["asstbg"],
+                     fg=C["yellow"], font=F(9)).pack(side="left", padx=(8, 0))
         if e["kind"] == "default":
             tk.Label(row, text=kind_txt, bg=C["asstbg"], fg=C["dim"],
                      font=F(9)).pack(side="right")
@@ -1119,12 +1495,24 @@ class ModelPanel:
         if e["kind"] != "custom":              # 官方家档可设默认(中转站条目自带配置)
             mk_btn(row, "设为默认", lambda e=e: self._set_default(e)
                    ).pack(side="right", padx=(0, 6))
-        src = provider_mod.key_source(p) if p is not None else (
-            "store" if e["kind"] == "custom" else "")
-        badge = {"env": ("● 环境变量", C["green"]), "store": ("● 可用", C["accent"]),
-                 "": ("● 缺 key", C["dim"])}[src]
+        ks = (e.get("entry") or {}).get("key_slot") or ""
+        if ks:                                  # 绑槽条目: 徽标显示用哪把 key
+            alive = bool(provider_mod.slot_key(e["name"], ks))
+            badge = (("● key:%s" % ks, C["accent"]) if alive
+                     else ("● 槽已失效→家key", C["yellow"]))
+        else:
+            src = provider_mod.key_source(p) if p is not None else (
+                "store" if e["kind"] == "custom" else "")
+            badge = {"env": ("● 环境变量", C["green"]), "store": ("● 可用", C["accent"]),
+                     "": ("● 缺 key", C["dim"])}[src]
         tk.Label(row, text=badge[0], bg=C["asstbg"], fg=badge[1],
                  font=F(9)).pack(side="right", padx=(0, 12))
+        if e["kind"] == "default":
+            tk.Label(card, bg=C["asstbg"], fg=C["dim"], font=F(8), anchor="w",
+                     justify="left", wraplength=520,
+                     text="· 家的代表条目(不能删) —— 换默认请在其他条目点「设为默认」; "
+                          "不想用这个家就到下面 API Key 节删它的 key"
+                     ).pack(anchor="w", fill="x", padx=14, pady=(0, 6))
 
     def _set_default(self, e):
         """设为默认: 家成为优先选家, 该型号为该家默认档, 立即热生效(免重启).
@@ -1189,6 +1577,20 @@ class ModelPanel:
         mk_btn(r2, "保存", self._do_add, "accent").pack(side="left", padx=(8, 0))
         self.add_msg = tk.Label(r2, text="", bg=C["asstbg"], fg=C["dim"], font=F(9))
         self.add_msg.pack(side="left", padx=(10, 0))
+        # key 来源 pills(多槽家): 家的默认 / 各命名槽 / 手动粘贴 —— 选槽=条目绑槽引用
+        r25 = tk.Frame(card, bg=C["asstbg"])
+        r25.pack(fill="x", padx=14, pady=(0, 8))
+        self._km_row = r25
+        tk.Label(r25, text="key 用", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left")
+        self._km_holder = tk.Frame(r25, bg=C["asstbg"])
+        self._km_holder.pack(side="left", padx=(8, 0))
+        self._km_note = tk.Label(r25, text="", bg=C["asstbg"], fg=C["dim"], font=F(8))
+        self._km_note.pack(side="left", padx=(8, 0))
+        self._km_btns = {}
+        self._key_mode = "home"
+        self.ent_key.bind("<KeyRelease>", self._key_typed)
+        self._render_key_pills()
 
     def _hint(self, ent, hint):
         ent.insert(0, hint)
@@ -1208,6 +1610,79 @@ class ModelPanel:
     def _sel(self, name):
         self._pick = name
         self._style_prov()
+        self._render_key_pills()           # 槽随家变, pills 重建
+
+    # ---- 新增模型: key 来源 pills ----
+    def _render_key_pills(self):
+        """官方家: [家的默认 | 各命名槽 | 手动粘贴]; 中转站整行隐藏(自带 key)."""
+        for w in self._km_holder.winfo_children():
+            w.destroy()
+        self._km_btns = {}
+        name = self._pick
+        if name == "__custom__":
+            self._key_mode = "manual"
+            self._km_row.pack_forget()
+            return
+        self._km_row.pack(fill="x", padx=14, pady=(0, 8))
+        slots = (provider_mod.load_key_slots().get(name) or []) if name in self.providers else []
+        opts = ([("home", "家的默认")]
+                + [("slot:" + s["label"], s["label"]) for s in slots if s["label"]]
+                + [("manual", "手动粘贴")])
+        for key, txt in opts:
+            b = tk.Button(self._km_holder, text=txt,
+                          command=lambda k=key: self._pick_key_mode(k),
+                          relief="flat", borderwidth=0, highlightthickness=0,
+                          font=F(9), padx=10, pady=2, cursor="hand2")
+            b.pack(side="left", padx=(0, 6))
+            self._km_btns[key] = b
+        if isinstance(self._key_mode, tuple) and \
+                ("slot:" + self._key_mode[1]) not in self._km_btns:
+            self._key_mode = "home"        # 槽没了(换了家/槽被删): 回退
+        self._style_key_pills()
+
+    def _pick_key_mode(self, key):
+        if key == "manual":
+            self._key_mode = "manual"
+            self._set_key_entry_enabled(True)
+            try:
+                self.ent_key.focus_set()
+            except Exception:
+                pass
+        elif key == "home":
+            self._key_mode = "home"
+            self._set_key_entry_enabled(True)
+        else:                              # "slot:标签"
+            self._key_mode = ("slot", key.split(":", 1)[1])
+            self.ent_key.delete(0, "end")
+            self._set_key_entry_enabled(False)
+        self._style_key_pills()
+
+    def _set_key_entry_enabled(self, on):
+        try:
+            self.ent_key.configure(state="normal" if on else "disabled")
+        except Exception:
+            pass
+
+    def _key_typed(self, _e=None):
+        """手打 key 即切"手动粘贴"(与绑槽互斥, 防两套 key 来源打架)."""
+        if isinstance(self._key_mode, tuple) and self._val(self.ent_key):
+            self._key_mode = "manual"
+            self._style_key_pills()
+
+    def _style_key_pills(self):
+        cur = ("slot:" + self._key_mode[1]) if isinstance(self._key_mode, tuple) \
+            else self._key_mode
+        for key, b in self._km_btns.items():
+            on = key == cur
+            b.configure(bg=C["accent"] if on else C["input"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
+        self._km_note.configure(text=(
+            "用槽「%s」的 key —— 不复制明文, 改槽即同步" % self._key_mode[1]
+            if isinstance(self._key_mode, tuple) else
+            "留空 = 用家的 key; 填了 = 此条专用(同模型多 api)" if cur == "manual" else
+            "用家的默认 key(env 优先 > 首槽)"))
 
     def _style_prov(self):
         for name, b in self._prov_btns.items():
@@ -1243,7 +1718,11 @@ class ModelPanel:
                 self.add_msg.configure(text="先选家", fg=C["yellow"])
                 return
             label = self._val(self.ent_label)   # 备注(可空): 同模型多 key 时区分
-            provider_mod.add_model(name, model, label=label, key=key)
+            if isinstance(self._key_mode, tuple):     # 绑槽: 存引用不存明文
+                provider_mod.add_model(name, model, label=label,
+                                       key_slot=self._key_mode[1])
+            else:
+                provider_mod.add_model(name, model, label=label, key=key)
             # 家级 key 导入走本页"API Key"节; 这里填的 key 只给这一条用(同模型多 api)
         self.on_change()
         self._rebuild()
@@ -1258,73 +1737,186 @@ class ModelPanel:
         self.on_change()
         self._rebuild()
 
-    # ---- API Key ----
+    # ---- API Key(官方家; 多 key 槽: 公司/个人…各一把, 每把=一个会话入口) ----
     def _key_row(self, name, p):
         card = tk.Frame(self.parent, bg=C["asstbg"])
         card.pack(fill="x", padx=30, pady=3)
-        row = tk.Frame(card, bg=C["asstbg"])
-        row.pack(fill="x", padx=14, pady=7)
-        tk.Label(row, text=name, bg=C["asstbg"], fg=C["text"],
+        head = tk.Frame(card, bg=C["asstbg"])
+        head.pack(fill="x", padx=14, pady=(7, 2))
+        tk.Label(head, text=name, bg=C["asstbg"], fg=C["text"],
                  font=F(10, "bold"), width=12, anchor="w").pack(side="left")
         src = provider_mod.key_source(p)
-        badge = {"env": ("● 环境变量", C["green"]), "store": ("● 本地导入", C["accent"]),
+        badge = {"env": ("● 环境变量(优先)", C["green"]),
+                 "store": ("● 本地导入", C["accent"]),
                  "": ("● 未配置", C["dim"])}[src]
-        tk.Label(row, text=badge[0], bg=C["asstbg"], fg=badge[1],
-                 font=F(9), width=10, anchor="w").pack(side="left")
-        ent = tk.Entry(row, show="•", bg=C["input"], fg=C["text"],
-                       insertbackground=C["text"], relief="flat", font=(MONO, 10),
-                       width=34, highlightthickness=1,
-                       highlightbackground=C["border"], highlightcolor=C["accent"])
-        ent.pack(side="left", ipady=4, ipadx=6)
-        self._hint(ent, "粘贴 %s" % p.key_env)
-        self.entries[name] = ent
-        mk_btn(row, "保存", lambda n=name, w=ent: self._save_key(n, w), "accent"
-               ).pack(side="left", padx=(8, 0))
-        if src == "store":
-            mk_btn(row, "删除", lambda n=name: self._del_key(n), "danger"
-                   ).pack(side="left", padx=(5, 0))
-        mk_btn(row, "测试", lambda n=name: self._test(n)).pack(side="left", padx=(5, 0))
+        tk.Label(head, text=badge[0], bg=C["asstbg"], fg=badge[1],
+                 font=F(9), width=14, anchor="w").pack(side="left")
+        mk_btn(head, "测试", lambda n=name: self._test(n)).pack(side="left", padx=(5, 0))
+        note = {
+            "env": "环境变量 %s 在场 —— 家默认 key 恒为它; 置顶/首槽只影响无环境变量时的家默认(CLI/批跑)"
+                   % p.key_env,
+            "store": "家默认 key = 首槽(置顶那把) —— CLI/批跑也用它; 「可调用 agent」每把 key 各有一条入口",
+            "": "还没有可用 key —— 在下面「＋加一把 key」粘贴导入(存在本机 ~/.agent-term, 不进仓库)",
+        }[src]
+        tk.Label(card, text=note, bg=C["asstbg"], fg=C["dim"], font=F(8),
+                 wraplength=520, justify="left", anchor="w"
+                 ).pack(anchor="w", fill="x", padx=14, pady=(0, 2))
+        for i, s in enumerate(provider_mod.load_key_slots().get(name) or []):
+            self._slot_row(card, name, s, first=(i == 0))
+        self._add_slot_form(card, name)
         lab = tk.Label(card, text="", bg=C["asstbg"], fg=C["dim"], font=F(9),
                        wraplength=520, justify="left", anchor="w")
-        lab.pack(anchor="w", fill="x", padx=14, pady=(0, 6))
+        lab.pack(anchor="w", fill="x", padx=14, pady=(2, 6))
         self.tests[name] = lab
         holder = tk.Frame(card, bg=C["bg"])    # 该家的"真实可调模型"chips 容器
         holder.pack(fill="x", padx=14, pady=(0, 6))
+        holder.bind("<Configure>", lambda e, n=name: self._on_chip_resize(n, e.width))
         self._chip_holders[name] = holder
 
-    def _save_key(self, name, ent):
-        key = self._val(ent)
-        if not key:
-            self.tests[name].configure(text="先粘贴 key 再保存", fg=C["yellow"])
+    def _slot_row(self, card, name, slot, first):
+        """一把 key 一行: 名 | 掩码 | 引用条数 | [✕][设为默认 key][测试]."""
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=1)
+        tk.Label(row, text=slot["label"] or "(默认)", bg=C["asstbg"], fg=C["text"],
+                 font=F(9), width=10, anchor="w").pack(side="left")
+        tk.Label(row, text=provider_mod.mask_key(slot["key"]), bg=C["asstbg"],
+                 fg=C["dim"], font=(MONO, 9)).pack(side="left")
+        refs = provider_mod.slot_refs(name, slot["label"])
+        tk.Label(row, text=("· %d 个条目引用" % len(refs)) if refs else
+                 ("· 默认" if first else ""), bg=C["asstbg"],
+                 fg=C["dim"] if refs else C["green"], font=F(8)
+                 ).pack(side="left", padx=(8, 0))
+        lab = tk.Label(row, text="", bg=C["asstbg"], fg=C["dim"], font=F(8))
+        lab.pack(side="left", padx=(8, 0))
+        self.tests[(name, slot["label"])] = lab
+        mk_btn(row, "✕", lambda n=name, l=slot["label"]: self._del_slot(n, l), "danger"
+               ).pack(side="left", padx=(8, 0))
+        if not first:
+            # 文案带"key"后缀 —— 冒烟走查按精确 "设为默认" 收集按钮(模型卡的), 别撞
+            mk_btn(row, "设为默认 key",
+                   lambda n=name, l=slot["label"]: self._promote_slot(n, l)
+                   ).pack(side="left", padx=(5, 0))
+        mk_btn(row, "测试", lambda n=name, l=slot["label"]: self._test(n, l)
+               ).pack(side="left", padx=(5, 0))
+
+    def _add_slot_form(self, card, name):
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=(1, 1))
+        tk.Label(row, text="＋ 加一把 key", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left")
+        ent_lab = tk.Entry(row, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                           relief="flat", font=(MONO, 10), width=10, highlightthickness=1,
+                           highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent_lab.pack(side="left", padx=(8, 0), ipady=3, ipadx=6)
+        self._hint(ent_lab, "名称(如 公司)")
+        ent_key = tk.Entry(row, show="•", bg=C["input"], fg=C["text"],
+                           insertbackground=C["text"], relief="flat", font=(MONO, 10),
+                           width=30, highlightthickness=1,
+                           highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent_key.pack(side="left", padx=(6, 0), ipady=3, ipadx=6)
+        self._hint(ent_key, "粘贴 key")
+        mk_btn(row, "保存", lambda: self._add_slot(name, ent_lab, ent_key), "accent"
+               ).pack(side="left", padx=(6, 0))
+        tk.Label(row, text="(两把以上 = 可调用条每个 key 一条入口)", bg=C["asstbg"],
+                 fg=C["dim"], font=F(8)).pack(side="left", padx=(8, 0))
+
+    # ---- 槽操作 ----
+    def _add_slot(self, name, ent_lab, ent_key):
+        label, key = self._val(ent_lab), self._val(ent_key)
+        try:
+            provider_mod.add_slot(name, label, key)
+        except ValueError as ex:
+            self.tests[name].configure(text=str(ex), fg=C["yellow"])
             return
-        provider_mod.save_key(name, key)
-        p = self.providers[name]
-        if provider_mod.key_source(p) != "env":
-            p.key, p.available, p.key_from_store = key, True, True
+        self._after_slot_change(name)
+        self.tests[name].configure(
+            text="✓ 已加 key「%s」—— 可调用条多一条入口; 想换家默认点它那行「设为默认 key」"
+                 % label, fg=C["green"])
+
+    def _after_slot_change(self, name):
+        """槽增/删/置顶后的统一收尾: 家级 Provider 重合成 + chips 重拉 + 热刷."""
+        p = self.providers.get(name)
+        if p is not None:
+            provider_mod.refresh_provider_key(p)
+        self.cache.pop(name, None)           # key 换了: 可调清单可能不同, 重拉
         self.on_change()
         self._rebuild()
 
-    def _del_key(self, name):
-        provider_mod.delete_key(name)
-        p = self.providers[name]
-        if provider_mod.key_source(p) != "env":
-            p.key, p.available, p.key_from_store = None, False, False
-        self.on_change()
-        self._rebuild()
-
-    def _test(self, name):
-        p = self.providers[name]
-        if not p.available:
-            self.tests[name].configure(text="未配置 key", fg=C["yellow"])
+    def _del_slot(self, name, label):
+        refs = provider_mod.slot_refs(name, label)
+        tip = ("\n\n注意: %d 个模型条目引用了这把 key, 删后它们回退用家默认 key。"
+               % len(refs)) if refs else ""
+        if not self._confirm("删除 key",
+                             "把 %s 的 key「%s」删掉?%s" % (name, label or "(默认)", tip)):
             return
-        self.tests[name].configure(text="测试中…", fg=C["dim"])
+        provider_mod.delete_slot(name, label)
+        self._after_slot_change(name)
+
+    def _promote_slot(self, name, label):
+        provider_mod.promote_slot(name, label)
+        self._after_slot_change(name)
+        self.tests[name].configure(
+            text="✓ key「%s」已置顶 = 家默认(环境变量在场时仍优先于本地槽)" % label,
+            fg=C["green"])
+
+    def _confirm(self, head, body_text):
+        """两键确认(默认取消, 关窗=取消). 不用 grab_set(同权限框的坑)."""
+        box = tk.Toplevel(self.parent)
+        box.title(head)
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        result = {"v": False}
+        try:
+            box.update_idletasks()
+            x = self.parent.winfo_rootx() + (self.parent.winfo_width() - box.winfo_width()) // 2
+            y = self.parent.winfo_rooty() + (self.parent.winfo_height() - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text=head, bg=C["panel"], fg=C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text=body_text, bg=C["panel"], fg=C["red"], font=F(9),
+                 justify="left", wraplength=380).pack(anchor="w", pady=(8, 10))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, "取消", lambda: pick(False)).pack(side="left", padx=4)
+        mk_btn(row, "删除", lambda: pick(True), "danger").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.wait_window()
+        return result["v"]
+
+    # ---- 连通探针(槽版: slot 不给 = 测家默认 key) ----
+    def _test(self, name, slot=None):
+        p = self.providers[name]
+        lab = self.tests.get((name, slot) if slot is not None else name)
+        if slot is not None:
+            key = provider_mod.slot_key(name, slot)
+            if not key:
+                if lab is not None:
+                    lab.configure(text="该槽没了", fg=C["yellow"])
+                return
+            pc = copy.copy(p)
+            pc.key, pc.available, pc.key_from_store = key, True, True
+        else:
+            pc = p
+        if not pc.available:
+            if lab is not None:
+                lab.configure(text="未配置 key", fg=C["yellow"])
+            return
+        if lab is not None:
+            lab.configure(text="测试中…", fg=C["dim"])
 
         def run():
             try:
-                out = provider_mod.probe({name: self.providers[name]}, name)
+                out = provider_mod.probe({name: pc}, name)
             except Exception as ex:
                 out = "%s: %s" % (type(ex).__name__, ex)
-            self.q.put({"kind": "test", "name": name, "out": out})
+            self.q.put({"kind": "test", "name": name, "slot": slot, "out": out})
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -1352,7 +1944,11 @@ class ModelPanel:
         threading.Thread(target=run, daemon=True).start()
 
     def _fill_chips(self, name):
-        """渲染某家的模型 chips: 点亮 = 已加入(会出现在会话页「可调用 agent」)."""
+        """渲染某家的模型 chips: 点亮 = 已加入「我的模型」.
+
+        小清单(≤CHIP_FLAT_MAX)平铺如旧; 大清单分治: 本族前 12 + 「展开全部」+
+        搜索框; 异族(qwen 通道托管 deepseek 这类, 通道≠族)收「其它来源」折叠组,
+        展开后按推断族分子标题. 展示态存 AppShell.chips_ui(翻页不丢)."""
         holder = self._chip_holders.get(name)
         if holder is None:
             return
@@ -1372,15 +1968,153 @@ class ModelPanel:
                 side="left", padx=(8, 0))
             return
         ids = got.get("ids") or []
+        st = self.chip_ui.setdefault(name, {"query": "", "expanded": False,
+                                            "others": None})
+        if len(ids) > CHIP_FLAT_MAX:
+            bar = tk.Frame(holder, bg=C["bg"])
+            bar.pack(anchor="w", fill="x", pady=(0, 2))
+            tk.Label(bar, text="共 %d 个 · 搜索:" % len(ids), bg=C["bg"], fg=C["dim"],
+                     font=F(9)).pack(side="left")
+            ent = tk.Entry(bar, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                           relief="flat", font=(MONO, 9), width=22, highlightthickness=1,
+                           highlightbackground=C["border"], highlightcolor=C["accent"])
+            ent.pack(side="left", padx=(6, 4), ipady=2, ipadx=4)
+            if st.get("query"):
+                ent.insert(0, st["query"])
+            ent.bind("<KeyRelease>",
+                     lambda _e, n=name, w=ent: self._chip_search(n, w.get()))
+        results = tk.Frame(holder, bg=C["bg"])
+        results.pack(anchor="w", fill="x")
+        self._chip_results[name] = results
+        self._render_results(name)
+
+    def _chip_search(self, name, q):
+        """搜索框按键: 只重绘结果区(Entry 不重建 → 焦点/光标不丢)."""
+        self.chip_ui.setdefault(name, {"query": "", "expanded": False,
+                                       "others": None})["query"] = q
+        self._render_results(name)
+
+    def _chip_toggle(self, name, key):
+        st = self.chip_ui.setdefault(name, {"query": "", "expanded": False,
+                                            "others": None})
+        st[key] = not st.get(key)
+        self._render_results(name)
+
+    def _render_results(self, name):
+        res = self._chip_results.get(name)
+        ids = (self.cache.get(name) or {}).get("ids") or []
+        if res is None or not ids:
+            return
+        st = self.chip_ui.setdefault(name, {"query": "", "expanded": False,
+                                            "others": None})
+        for w in res.winfo_children():
+            w.destroy()
+        q = (st.get("query") or "").strip().lower()
+        if len(ids) <= CHIP_FLAT_MAX:
+            self._render_chip_rows(res, name, ids)
+        elif q:                             # 搜索态: 全量命中平铺 + 异族后缀标注
+            hits = [i for i in ids if q in i.lower()]
+            self._render_chip_rows(res, name, hits[:CHIP_RENDER_MAX], annotate=True)
+            if not hits:
+                tk.Label(res, text="没有匹配「%s」的型号" % st["query"], bg=C["bg"],
+                         fg=C["dim"], font=F(9)).pack(anchor="w")
+            elif len(hits) > CHIP_RENDER_MAX:
+                tk.Label(res, text="(命中 %d 个, 只显示前 %d —— 多打几个字缩小)"
+                                   % (len(hits), CHIP_RENDER_MAX),
+                         bg=C["bg"], fg=C["dim"], font=F(8)).pack(anchor="w")
+        else:
+            mine, others = self._split_mine(name, ids)
+            show = mine if st.get("expanded") else mine[:CHIP_FLAT_MAX]
+            if show:
+                self._render_chip_rows(res, name, show)
+            if len(mine) > CHIP_FLAT_MAX:
+                mk_btn(res, ("收起" if st.get("expanded")
+                             else "展开全部 %d" % len(mine)),
+                       lambda n=name: self._chip_toggle(n, "expanded")
+                       ).pack(anchor="w", pady=(2, 0))
+            self._render_others(res, name, others, st, has_mine=bool(mine))
+        tk.Label(res, text="点亮 = 加入「我的模型」(会话页「可调用 agent」出现, 即点即用)",
+                 bg=C["bg"], fg=C["dim"], font=F(8)).pack(anchor="w", pady=(2, 0))
+
+    def _split_mine(self, name, ids):
+        """(本族, 其它): 推断族 == 家的族才算本族; 家族认不出(聚合平台)→ 全归其它."""
+        p = self.providers.get(name)
+        hfam = provider_mod.model_family(getattr(p, "family", "") or "")
+        if not hfam:
+            return [], list(ids)
+        mine = [i for i in ids if provider_mod.model_family(i) == hfam]
+        myset = set(mine)
+        return mine, [i for i in ids if i not in myset]
+
+    def _render_others(self, res, name, others, st, has_mine=True):
+        """「其它来源」折叠组: 组头带族名预览, 展开后按族分子标题."""
+        if not others:
+            return
+        if st.get("others") is None:
+            # 默认开合: 有本族 → 收起(用户拍板); 本族为空(聚合平台) → 展开, 防整节空白
+            st["others"] = not has_mine
+        fams = {}
+        for mid in others:
+            fams.setdefault(provider_mod.model_family(mid) or "其他", []).append(mid)
+        head = "%s 其它来源 %d 个（%s）" % ("▾" if st["others"] else "▸", len(others),
+                                            " · ".join(list(fams)[:4]))
+        mk_btn(res, head, lambda n=name: self._chip_toggle(n, "others")
+               ).pack(anchor="w", pady=(2, 0))
+        if not st["others"]:
+            return
+        for fam, mids in fams.items():
+            tk.Label(res, text=("%s 族 · %d 个:" % (fam, len(mids))) if fam != "其他"
+                     else ("其它 · %d 个:" % len(mids)),
+                     bg=C["bg"], fg=C["dim"], font=F(8)).pack(anchor="w", pady=(2, 0))
+            self._render_chip_rows(res, name, mids[:CHIP_RENDER_MAX])
+
+    def _on_chip_resize(self, name, width):
+        """容器宽度变了重排 chips(用户实报: 原先固定每行 6 个, 窄窗右侧被裁).
+        防抖: 与上次重排宽度差 <16px 不动; 渲染只改高度不改宽度 → 不会自激."""
+        last = self._chip_w.get(name)
+        if last is not None and abs(width - last) < 16:
+            return
+        self._chip_w[name] = width
+        if name in self._chip_results:
+            self._render_results(name)
+
+    def _render_chip_rows(self, res, name, mids, annotate=False):
+        """按容器宽贪婪换行(像素级: tkinter.font 量真实文字宽, 同 AgentBar 口径);
+        annotate=搜索态给异族加后缀标注(点击仍传原 id)."""
+        import tkinter.font as tkfont
         listed = {(m["provider"], m["model"]) for m in provider_mod.load_models()
-                  if not m.get("label") and not m.get("key")}   # 点亮只看裸条目
-        row = None
-        for i, mid in enumerate(ids):
-            if i % 6 == 0:
-                row = tk.Frame(holder, bg=C["bg"])
-                row.pack(anchor="w", pady=(1, 0))
+                  if not m.get("label") and not m.get("key")
+                  and not m.get("key_slot")}   # 点亮只看裸条目(带槽的也不误伤)
+        try:
+            f9 = tkfont.Font(font=F(9))        # 与 chip 同字体, 量真实像素
+        except Exception:
+            f9 = None
+        avail = 0
+        holder = self._chip_holders.get(name)
+        if holder is not None:
+            try:
+                avail = holder.winfo_width() - 6
+            except tk.TclError:
+                avail = 0
+        if avail < 200:                        # 首帧未映射/异常: 父页宽兜底(Configure 后重排)
+            try:
+                avail = max(600, self.parent.winfo_width() - 120)
+            except tk.TclError:
+                avail = 900
+        row, used = None, 0
+        for mid in mids:
             on = (name, mid) in listed
-            b = tk.Button(row, text=mid, relief="flat", borderwidth=0,
+            txt = mid
+            if annotate:
+                fam = provider_mod.model_family(mid)
+                if fam:
+                    txt = "%s ·%s" % (mid, fam)
+            wpx = (f9.measure(txt) if f9 is not None else 9 * len(txt)) + 26
+            if row is None or (used > 0 and used + wpx > avail):
+                row = tk.Frame(res, bg=C["bg"])
+                row.pack(anchor="w", pady=(1, 0))
+                used = 0
+            b = tk.Button(row, text=txt, relief="flat", borderwidth=0,
                           highlightthickness=0, font=F(9), padx=9, pady=2,
                           cursor="hand2",
                           command=lambda n=name, m=mid: self._toggle_model_pick(n, m))
@@ -1389,8 +2123,7 @@ class ModelPanel:
                         activebackground=C["accent2"] if on else "#e4e7ec",
                         activeforeground="#ffffff" if on else C["text"])
             b.pack(side="left", padx=(0, 4))
-        tk.Label(holder, text="点亮 = 加入「我的模型」(会话页「可调用 agent」出现, 即点即用)",
-                 bg=C["bg"], fg=C["dim"], font=F(8)).pack(anchor="w", pady=(2, 0))
+            used += wpx
 
     def _retry_fetch(self, name):
         self.cache.pop(name, None)
@@ -1402,12 +2135,14 @@ class ModelPanel:
         带备注的条目(同模型多 api)请在上方卡片上管理, 不在此处误伤."""
         listed = provider_mod.load_models()
         bare = any(m["provider"] == name and m["model"] == model
-                   and not m.get("label") and not m.get("key") for m in listed)
+                   and not m.get("label") and not m.get("key")
+                   and not m.get("key_slot") for m in listed)
         if bare:
             provider_mod.save_models(
                 [m for m in listed
                  if not (m["provider"] == name and m["model"] == model
-                         and not m.get("label") and not m.get("key"))])
+                         and not m.get("label") and not m.get("key")
+                         and not m.get("key_slot"))])
         else:
             provider_mod.add_model(name, model)
         self.on_change()                       # 热刷: 导航 + 「可调用 agent」条
@@ -1418,7 +2153,9 @@ class ModelPanel:
             while True:
                 msg = self.q.get_nowait()
                 if msg.get("kind") == "test":
-                    lab = self.tests.get(msg["name"])
+                    tk_ = (msg["name"], msg.get("slot")) if msg.get("slot") is not None \
+                        else msg["name"]
+                    lab = self.tests.get(tk_)
                     if lab is not None:
                         out = msg.get("out") or ""
                         ok = "ok" in out[:40]
@@ -1693,6 +2430,8 @@ class SettingsPanel:
     START_PAGES = (("chat", "会话"), ("models", "模型"), ("memlib", "忆库"),
                    ("factory", "组装厂"), ("voice", "语音转文字"))
     ON_OFF = (("on", "开"), ("off", "关"))
+    MEM_LEVELS = (("quiet", "保守"), ("standard", "标准"), ("eager", "积极"))
+    MEM_OVERWRITE = (("ask", "先问"), ("keep", "不覆盖·另存"), ("auto", "直接覆盖"))
 
     def __init__(self, parent):
         self.parent = parent
@@ -1767,6 +2506,26 @@ class SettingsPanel:
         self._pills(row, self.ON_OFF, "on" if am else "off", self._set_auto_memory)
         tk.Label(row, text="关=新开的窗不做轮末记忆整理(已开窗不变; M9.3)",
                  bg=C["asstbg"], fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
+        row2 = tk.Frame(card, bg=C["asstbg"])
+        row2.pack(fill="x", padx=14, pady=(0, 10))
+        tk.Label(row2, text="轮末记忆的激进度", bg=C["asstbg"], fg=C["text"],
+                 font=F(10)).pack(side="left")
+        lv = (s.get("chat") or {}).get("memory_digest", "standard")
+        self._pills(row2, self.MEM_LEVELS, lv, self._set_memory_digest)
+        tk.Label(row2, text="生成记忆卡的\"阈值\": 保守=只记长期事实; 积极=任务成果/"
+                            "流程/进展也记(卡更多); 改后下一轮起对所有窗生效",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9),
+                 wraplength=420, justify="left").pack(side="left", padx=(12, 0))
+        row3 = tk.Frame(card, bg=C["asstbg"])
+        row3.pack(fill="x", padx=14, pady=(0, 10))
+        tk.Label(row3, text="同名覆盖策略", bg=C["asstbg"], fg=C["text"],
+                 font=F(10)).pack(side="left")
+        ow = (s.get("chat") or {}).get("memory_overwrite", "ask")
+        self._pills(row3, self.MEM_OVERWRITE, ow, self._set_memory_overwrite)
+        tk.Label(row3, text="先问=覆盖前弹卡确认(默认); 不覆盖·另存=同名一律存成"
+                            "「X（更新）」; 覆盖永远留底, 聊天流可一键撤回",
+                 bg=C["asstbg"], fg=C["dim"], font=F(9),
+                 wraplength=420, justify="left").pack(side="left", padx=(12, 0))
 
         self._msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
                              font=F(9), justify="left")
@@ -1786,6 +2545,20 @@ class SettingsPanel:
         provider_mod.save_settings(s)
         self._msg.configure(text="✓ 新窗口轮末自动记忆: %s —— 新开的聊天窗生效"
                              % ("开" if on_off == "on" else "关"))
+
+    def _set_memory_digest(self, key):
+        s = provider_mod.load_settings()
+        s.setdefault("chat", {})["memory_digest"] = key
+        provider_mod.save_settings(s)
+        name = dict(self.MEM_LEVELS).get(key, key)
+        self._msg.configure(text="✓ 轮末记忆激进度: %s —— 下一轮起对所有聊天窗生效" % name)
+
+    def _set_memory_overwrite(self, key):
+        s = provider_mod.load_settings()
+        s.setdefault("chat", {})["memory_overwrite"] = key
+        provider_mod.save_settings(s)
+        name = dict(self.MEM_OVERWRITE).get(key, key)
+        self._msg.configure(text="✓ 同名覆盖策略: %s —— 下一轮起对所有聊天窗生效" % name)
 
 
 class VoicePanel:
@@ -2535,10 +3308,16 @@ class VersionPanel:
         return "" if v == getattr(ent, "_hint", "") else v
 
     def _agent_btn_text(self):
-        """选择器按钮文案: 标签过长截断(带备注的长条目别把输入框挤没)."""
+        """选择器按钮文案: 标签过长中部截断, **保住尾部全角括号段** ——
+        「（公司）/（个人）」是区分多 key 入口的关键后缀, 截没了两个按钮文案就一样了."""
         lab = self.agent_var.get() or "agent…"
         if len(lab) > 24:
-            lab = lab[:23] + "…"
+            tail = ""
+            if lab.endswith("）"):
+                i = lab.rfind("（")
+                if i > 0 and len(lab) - i <= 10:      # 尾部括号段短, 整段保留
+                    tail = lab[i:]
+            lab = lab[:max(24 - len(tail) - 1, 8)] + "…" + tail
         return lab + "  ▾"
 
     def _pick_agent(self):
@@ -2682,6 +3461,11 @@ class VersionPanel:
             return "deny" if version_mod.is_protected(path) else "allow"
         if name == "memory_write":
             return "allow"
+        if name == "bash":
+            # M13.7 版本库硬防线(用户拍板): 命中 ~/.agent-term / versions 路径 →
+            # 直接拒(不弹框) —— 防 bash 绕道删掉回滚保险本身; deny 回喂模型自纠
+            if version_mod.guard_bash_command(args.get("command") or ""):
+                return "deny"
         answer = {"v": "deny"}
         done = threading.Event()
         self.q.put({"type": "_perm_ask", "tool": tool, "args": args or {},
@@ -2874,6 +3658,7 @@ class AppShell:
         self.settings = provider_mod.load_settings()   # 默认家/档(M8.4)
         self.chats = {}          # (label, 序号) → SessionPanel: 同模型可开多扇(M8.7)
         self.models_cache = {}   # 家名 → /models 拉取结果(模型页免重复拉)
+        self.chips_ui = {}       # 家名 → {query, expanded, others}: chips 展示态(跨翻页保留)
         self.frames = {}
         self.current = None
         try:
@@ -2980,8 +3765,8 @@ class AppShell:
             if old is not None:
                 old.destroy()
             fr = ScrollFrame(self.content)      # 长页面: 内容超高时滚动条可拖
-            ModelPanel(fr.inner, self.providers, self.on_models_changed,
-                       cache=self.models_cache)
+            fr.panel = ModelPanel(fr.inner, self.providers, self.on_models_changed,
+                                  cache=self.models_cache, chips_ui=self.chips_ui)
             self.frames["models"] = fr
         if mod == "memlib":     # 忆库页(M9.1): 每次进重建, 两区卡集随操作刷新
             old = self.frames.pop("memlib", None)
@@ -3011,15 +3796,21 @@ class AppShell:
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.panel = SettingsPanel(fr)
             self.frames["settings"] = fr
-        if mod == "factory":    # 组装厂(M10+M11.1): 编辑器 + 底部智能组装抽屉
-            old = self.frames.pop("factory", None)
-            if old is not None:
-                old.destroy()
+        if mod == "factory":
+            # 组装厂(M10+M11.1): **只建一次** —— 画布是内存态, 原先每次进页重建,
+            # 切走再回来东西全没(2026-10-13 用户实测); 常驻后画布原样保留
             import factory as factory_mod
-            fr = tk.Frame(self.content, bg=C["bg"])
-            fr.editor = factory_mod.FactoryEditor(fr, agents_fn=self.available_models,
-                                                  theme={"C": C, "F": F}, shell=self)
-            self.frames["factory"] = fr
+            fr = self.frames.get("factory")
+            if fr is None:
+                fr = tk.Frame(self.content, bg=C["bg"])
+                fr.editor = factory_mod.FactoryEditor(fr, agents_fn=self.available_models,
+                                                      theme={"C": C, "F": F}, shell=self)
+                self.frames["factory"] = fr
+            else:
+                try:
+                    fr.editor.bar.reflow()   # 回页顺手刷 agent 条(模型可能增删过)
+                except Exception:
+                    pass
         fr = self.frames[mod]
         fr.pack(fill="both", expand=True)
         self._refresh_nav()
@@ -3103,7 +3894,16 @@ class AppShell:
                        resume=resume, mode="frontend", stream=True,
                        # M9.3 轮末自动记忆默认开; 设置页可关(settings.json chat 节)
                        auto_memory=(provider_mod.load_settings()
-                                    .get("chat") or {}).get("auto_memory", True))
+                                    .get("chat") or {}).get("auto_memory", True),
+                       # M13.3: 轮末记忆激进度 —— 传 callable, 每轮现读 settings,
+                       # 设置一改下一轮起对所有窗生效(不用新开窗; 当天实锤踩过这个坑)
+                       memory_level=(lambda: (provider_mod.load_settings()
+                                              .get("chat") or {})
+                                     .get("memory_digest") or "standard"),
+                       # M13.6: 同名覆盖策略(ask/keep/auto) —— 同样实时读
+                       memory_overwrite=(lambda: (provider_mod.load_settings()
+                                                  .get("chat") or {})
+                                         .get("memory_overwrite") or "ask"))
         app.attach_mcp()
         key = (label, self._next_chat_no(label))
         top = tk.Toplevel(self.root)
@@ -3117,6 +3917,12 @@ class AppShell:
         app.subscribe(panel.sink)
         if app.perms is not None:
             app.perms.ask_fn = panel.ask_perm   # 每窗独立权限门, 确认框归属清晰
+        # M-k2: ask_user 工具的选择通道; 挂在 app 上 —— resume/clear 重建 loop 也带上
+        app.ask_user = panel.ask_user
+        app.loop.ctx.ask_user = panel.ask_user
+        # M13.2: platform 工具的界面直控通道(跳页/生成流水线)
+        app.platform = panel.platform
+        app.loop.ctx.platform = panel.platform
         top.protocol("WM_DELETE_WINDOW", lambda k=key: self._close_chat(k))
         self.chats[key] = panel
         self._relabel_chats(label)             # 组内 ≥2 扇: 每扇名补 (1)(2)(含本扇)
@@ -3183,32 +3989,66 @@ class AppShell:
         pc = copy.copy(p)
         pc.model = m["model"]
         entry = m.get("entry") or {}
-        if entry.get("key"):                   # 条目专用 key(同模型多 api 时用)
+        slot = m.get("key_slot") or entry.get("key_slot") or ""
+        if slot:                               # 绑槽条目: 开窗时现查槽 key(改槽即同步)
+            k = provider_mod.slot_key(m["name"], slot)
+            if k:
+                pc.key, pc.available, pc.key_from_store = k, True, True
+            # 悬空槽 → 不动 = 回退家默认 key(与"条目无 key"行为一致)
+        elif entry.get("key"):                 # 条目专用 key(同模型多 api 时用)
             pc.key, pc.available, pc.key_from_store = entry["key"], True, True
         return pc
 
     # ---- 可调用 agent 清单(M8.4: 「可调用 agent」条的数据源) ----
     def available_models(self):
-        """可调用 agent = 官方家(有 key: 默认档+自增档) + 中转站条目. label = 家/型号.
+        """可调用 agent = 官方家每把 key(env + 命名槽)各一条 + 自增档 + 中转站. label = 家/型号（备注|槽名）.
 
         官方家的"默认档"看 settings 里的用户默认(设过默认立即反映), 否则用配置档.
-        自增档带备注/专用 key: label 附「（备注）」(同模型多 api 区分), entry 透传给
-        open_chat 使用."""
-        out = []
+        每把 key 一条入口: env 在场出裸条(现状); 命名槽出「家/型号（槽名）」条(带
+        key_slot, 开窗时现查槽 key); 无 env 时首槽顶家默认档(无名首槽=裸条, 兼容存量).
+        自增档带备注/专用 key/绑槽: label 附「（备注）」(同模型多 api 区分), entry 透传.
+        label 撞名(槽名撞备注名)时后到者加 ·N —— AgentBar 以 label 为键, 防互相覆盖."""
+        out, seen = [], set()
         models = provider_mod.load_models()
+        slots_map = provider_mod.load_key_slots()
         for name, p in self.providers.items():
             if not p.available:
                 continue
             dm = (self.settings.get("defaults") or {}).get(name) or p.model
-            out.append({"label": "%s/%s" % (name, dm), "name": name, "model": dm})
+            base = "%s/%s" % (name, dm)
+
+            def emit(label, model, **extra):
+                lab, n = label, 1
+                while lab in seen:              # 撞名兜底: 后缀 ·2 ·3 …
+                    n += 1
+                    lab = "%s·%d" % (label, n)
+                seen.add(lab)
+                out.append({"label": lab, "name": name, "model": model, **extra})
+
+            slots = slots_map.get(name) or []
+            if p.key_env and provider_mod.key_source(p) == "env":
+                emit(base, dm)                  # env 裸入口(现状)
+                for s in slots:
+                    if s["label"]:
+                        emit("%s（%s）" % (base, s["label"]), dm, key_slot=s["label"])
+            elif slots:                         # 无 env: 首槽 = 家默认档入口
+                first = slots[0]
+                if first["label"]:
+                    emit("%s（%s）" % (base, first["label"]), dm, key_slot=first["label"])
+                else:
+                    emit(base, dm)
+                for s in slots[1:]:
+                    emit("%s（%s）" % (base, s["label"] or "未命名"), dm,
+                         key_slot=s["label"])
+            else:                               # 中转站/自定义(无 key_env 无槽): 自带 key
+                emit(base, dm)
             if p.key_env:                       # 官方家: 家内自增档也算可选
                 for m in models:
                     if m["provider"] == name and m["model"] != dm:
                         lab = m.get("label") or ""
-                        out.append({"label": "%s/%s%s" % (
-                                        name, m["model"],
-                                        ("（%s）" % lab) if lab else ""),
-                                    "name": name, "model": m["model"], "entry": m})
+                        emit("%s/%s%s" % (name, m["model"],
+                                          ("（%s）" % lab) if lab else ""),
+                             m["model"], entry=m)
         return out
 
     def on_models_changed(self):

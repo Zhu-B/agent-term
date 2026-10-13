@@ -35,7 +35,8 @@ VERSION_DIR = os.environ.get("AT_VERSIONS_DIR") or os.path.join(
     os.path.expanduser("~"), ".agent-term", "versions")
 # 跟踪范围: 仓库根一层(非递归). providers.json/mcp.json(本地配置)、run/tmp/
 # wechat-eye(子模块) 天然不在内.
-_EXTRA = ("README.md", "start.bat", "providers.example.json", "mcp.example.json")
+_EXTRA = ("README.md", "start.bat", "start-gui.bat",
+          "providers.example.json", "mcp.example.json")
 
 # ------ 客制化防护(M12b): agent 改软件的"绝不能碰"清单 ------
 # 铁律来源=用户拍板"一定不能改动回滚功能和其他核心的功能". 行为层(提示词点名)+

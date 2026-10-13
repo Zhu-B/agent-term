@@ -8,20 +8,28 @@
 
 ## 🚀 新用户从这里开始
 
-### 1. 装 & 跑（零配置也能进）
+### 1. 下载 & 启动（零配置也能进）
+
+**下载（两个平台同一条命令）**
 
 ```bash
-# clone(wechat-eye 是内置 submodule, 一条命令全下来; 忘了 --recurse 就补一句
-#    git submodule update --init)
+# clone(wechat-eye 是内置 submodule=微信工具, 一条命令全下来; 忘了 --recurse 就补一句
+#    git submodule update --init —— Mac 不补也行, 缺的只是微信工具)
 git clone --recurse-submodules https://github.com/Zhu-B/agent-term && cd agent-term
-
-# 跑图形界面(日常主力): 双击 start.bat, 或
-python frontend.py
 ```
 
+**Windows 启动**（命令用 `python`；前置 Python 3.8+，开发机 3.13）
+
+- 图形界面（日常主力）：**双击 `start-gui.bat`**，或 `python frontend.py`
+- 终端 REPL（命令行/研究/批跑）：**双击 `start.bat`**，或 `python at.py`
+
+**macOS 启动**（命令一律 `python3`；用 [python.org](https://www.python.org/downloads/) 版 Python 3.13，自带 tkinter）
+
+- 图形界面（日常主力）：`python3 frontend.py`
+- 终端 REPL：`python3 at.py`
+- 微信工具 / 文件拖放 / 🎤 语音在 Mac 上自动跳过（不影响其余功能，详见文末「环境备注」）
+
 - **什么都不配也能进**：没有 `providers.json` 时会自动使用内置示例配置（启动时有一行提示），直接落在「模型」页。
-- 前置条件：Windows + Python 3.8+（开发机 3.13；Mac 装 python.org 版即可）。
-- 终端 REPL（研究/批跑用）见文末「后端初期开发」段。
 
 > **打不开 / 被改崩了？** 在终端跑 `python version.py list` 看版本账，再 `python version.py rollback vNNNN` 一键恢复——这条救命命令不依赖界面（纯标准库），界面打不开也照样能用。
 

@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 
+import instr
 import tools
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -194,13 +195,23 @@ class McpClient:
                                  % (self.name, tool, self.last_error))
         parts = result.get("content") or []
         texts = [p.get("text", "") for p in parts if p.get("type") == "text"]
-        n_img = sum(1 for p in parts if p.get("type") == "image")
         text = "\n".join(x for x in texts if x)
         if result.get("isError"):
             return tools.ToolRet(False, text or "MCP error (无文本)")
-        if n_img:
-            text += "\n(响应附图 %d 张, 文本通道不可见, 已略过)" % n_img
-        return tools.ToolRet(True, text or "(空响应)")
+        # M15: 图像不再丢 —— 本体落媒体池(红线 4), 引用随 ToolRet 上走;
+        # 附不附图(喂不喂模型)由回填缝按当前模型是否视觉档决定
+        imgs = []
+        for p in parts:
+            if p.get("type") != "image":
+                continue
+            ref = instr.save_media(p.get("data") or "", p.get("mimeType") or "image/png")
+            if ref:
+                imgs.append(ref)
+            else:
+                text += "\n(1 张附图解码失败, 已丢弃)"
+        if imgs:
+            text += "\n(附图 %d 张)" % len(imgs)
+        return tools.ToolRet(True, text or "(空响应)", images=imgs or None)
 
 
 # ------ Manifest ------

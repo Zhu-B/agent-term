@@ -1,0 +1,6 @@
+{"type": "mcp", "manifest": "mcp_image.json"}
+{"type": "vision"}
+{"type": "prompt", "text": "调 echo_image 拿一张图, 然后说你收到了什么"}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "i1", "type": "function", "function": {"name": "mcp__imgmcp__echo_image", "arguments": "{\"text\": \"x\"}"}}]}}
+{"type": "step", "message": {"content": "收到了一张图"}}
+{"type": "expect", "iterations": 2, "tool_calls": 1, "tool_oks": [true], "final_contains": "图"}

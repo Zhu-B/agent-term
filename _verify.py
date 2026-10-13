@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+import base64
 import glob
 import json
 import os
@@ -139,6 +140,7 @@ _SUB_SP = "verify-sub"
 # ------ Scenario ------
 def load_scenario(path):
     prompt, setup, asks, steps, expect, mcp = "", {}, [], [], {}, ""
+    vision = False
     with open(path, encoding="utf-8") as f:
         for ln in f:
             ln = ln.strip()
@@ -158,9 +160,11 @@ def load_scenario(path):
                 mcp = d.get("manifest") or ""
             elif t == "expect":
                 expect.update(d)
+            elif t == "vision":            # M15: 本场景的模型是视觉档(附图为默认行为)
+                vision = True
     return {"name": os.path.splitext(os.path.basename(path))[0], "prompt": prompt,
             "setup": setup, "asks": asks, "steps": steps, "expect": expect,
-            "mcp": mcp}
+            "mcp": mcp, "vision": vision}
 
 
 def run_scenario(sc):
@@ -188,18 +192,27 @@ def run_scenario(sc):
         mcp = mcpclient.boot_mcp(registry, os.path.join(REQ, sc["mcp"]))
     old_sub_sp = agent.build_sub_sysprompt      # M14: 子系统提示词打桩(日期漂移破 golden)
     agent.build_sub_sysprompt = lambda cwd, registry=None, provider="", model="", agent_md=None: _SUB_SP
+    old_media = os.environ.get("AT_MEDIA_DIR")  # M15: 媒体落沙箱 → 路径 <SB> 归一
+    os.environ["AT_MEDIA_DIR"] = os.path.join(sb, "media")
     try:
-        loop = agent.AgentLoop(FakeProvider(sc["steps"]), registry, bus,
+        fp = FakeProvider(sc["steps"])
+        fp.vision = bool(sc.get("vision"))
+        loop = agent.AgentLoop(fp, registry, bus,
                                sysprompt="verify", cwd=sb, session=sess,
                                perms=perms_mod.Perms(ask_fn=ask_fn))
         summary = loop.run_turn(sc["prompt"])
     finally:
         agent.build_sub_sysprompt = old_sub_sp
+        if old_media is None:
+            os.environ.pop("AT_MEDIA_DIR", None)
+        else:
+            os.environ["AT_MEDIA_DIR"] = old_media
         for c in mcp:
             c.shutdown()
 
     with open(trace_path, encoding="utf-8") as f:
-        events = [json.loads(ln) for ln in f if ln.strip()]
+        raw_trace = f.read()
+    events = [json.loads(ln) for ln in raw_trace.splitlines() if ln.strip()]
     canon = [canon_line(ev, sb) for ev in events]
 
     ex = sc["expect"]
@@ -210,6 +223,10 @@ def run_scenario(sc):
 
     chk("iterations", summary.iterations == ex.get("iterations"),
         "%s != %s" % (summary.iterations, ex.get("iterations")))
+    if sc.get("vision"):
+        # M15 红线: 图像本体绝不进 trace —— 落盘原文里不许出现 base64, 只许 media 占位
+        chk("trace_no_b64", ("base64" not in raw_trace) and ("media:" in raw_trace),
+            "base64在=%s" % ("base64" in raw_trace))
     tcs = [e for e in events if e["type"] == "tool_call"]
     chk("tool_calls", len(tcs) == ex.get("tool_calls"),
         "%s != %s" % (len(tcs), ex.get("tool_calls")))
@@ -241,7 +258,9 @@ def run_scenario(sc):
 
 # ------ Normalize ------
 def canon_line(ev, sandbox):
-    """事件归一化: 剥随机键 + 沙箱路径(正反斜杠两种形态)替换成 <SB>, 再排序键输出."""
+    """事件归一化: 剥随机键 + 沙箱路径(原样/正斜杠/JSON转义双反斜杠 三种形态)替换成
+    <SB>, 再排序键输出. 双反斜杠变体是 M15 补的: 媒体引用 path 是 Windows 绝对路径,
+    json.dumps 后成 `C:\\\\...\\\\at_v_x`, 前两种变体都匹配不到(M15 视觉场景实测)."""
     def strip(o):
         if isinstance(o, dict):
             return {k: strip(v) for k, v in sorted(o.items()) if k not in VOLATILE}
@@ -249,7 +268,7 @@ def canon_line(ev, sandbox):
             return [strip(x) for x in o]
         return o
     s = json.dumps(strip(ev), ensure_ascii=False, sort_keys=True)
-    for variant in (sandbox, sandbox.replace("\\", "/")):
+    for variant in (sandbox, sandbox.replace("\\", "/"), sandbox.replace("\\", "\\\\")):
         s = s.replace(variant, "<SB>")
     return s
 
@@ -1120,6 +1139,7 @@ def custom_selfcheck() -> list:
 
     cases = [("version.py", True), ("VERSION.PY", True), ("C:\\x\\version.py", True),
              ("/a/b/driver.py", True), ("sub\\tools.py", True), ("a/b/version.py", True),
+             ("vision.py", True),                       # M15: 视觉管道入受保护核心
              ("frontend.py", False), ("voice.py", False), ("readme.md", False),
              ("version2.py", False), ("", False)]
     checks.append(("custom:is_protected 形态归一判定",
@@ -1962,6 +1982,167 @@ def spawn_selfcheck() -> list:
     return checks
 
 
+# ------ 视觉层 self-check (M15) ------
+PNG_1PX = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8"
+           "z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+
+def vision_selfcheck() -> list:
+    """视觉: 媒体池落盘去重 / 发送视图两形态 / 缺失与体积闸降级 / trace 脱敏 /
+    画图三路(打桩 HTTP) + image_gen 事件红线(key 不进)."""
+    import vision as vm
+    checks = []
+    d = tempfile.mkdtemp(prefix="at_v_vis_")
+    old_media = os.environ.get("AT_MEDIA_DIR")
+    os.environ["AT_MEDIA_DIR"] = d
+    try:
+        # ① 媒体池: 落盘/去重/扩展名/坏 b64
+        r1 = instr.save_media(PNG_1PX, "image/png")
+        r2 = instr.save_media(PNG_1PX, "image/png")
+        checks.append(("vision:媒体池落盘+sha1去重+扩展名+坏b64拒",
+                       bool(r1 and r2) and r1["sha1"] == r2["sha1"]
+                       and r1["path"].endswith(".png") and os.path.isfile(r1["path"])
+                       and instr.save_media("!!!", "image/png") is None, ""))
+        # ② 发送视图: 视觉档块后注入 user 图消息 / 非视觉注记 / 原列表不动
+        msgs = [{"role": "user", "content": "go"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "t1", "type": "function",
+                                 "function": {"name": "x", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": "图来了",
+                 "_images": [r1]}]
+        va = vm.api_messages(msgs, True)
+        vb = vm.api_messages(msgs, False)
+        checks.append(("vision:发送视图(视觉档注入user图消息/非视觉注记/原列表不动)",
+                       va[-1]["role"] == "user"
+                       and [p["type"] for p in va[-1]["content"]] == ["text", "image_url"]
+                       and va[2]["content"] == "图来了"
+                       and "_images" not in va[2] and "_images" not in vb[2]
+                       and "不支持看图" in vb[2]["content"]
+                       and "_images" in msgs[2], ""))
+        # ③ 图缺失静默降级 + 超体积闸(注记不附)
+        ghost = dict(r1, path=os.path.join(d, "ghost.png"))
+        big = dict(r1, path=os.path.join(d, "big.png"))
+        with open(big["path"], "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"0" * vm.IMG_CAP_B64)     # 超闸
+        vg = vm.api_messages([{"role": "user", "content": "x"},
+                              {"role": "tool", "tool_call_id": "t", "content": "y",
+                               "_images": [ghost]}], True)
+        vbig = vm.api_messages([{"role": "user", "content": "x"},
+                                {"role": "tool", "tool_call_id": "t", "content": "y",
+                                 "_images": [big]}], True)
+        no_uri = lambda v: not any(           # 没附"图"(注记文本消息不算附图)
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url"
+                    for p in m["content"]) for m in v)
+        noted = lambda v: any(isinstance(m.get("content"), list)
+                              and "上限" in m["content"][0]["text"] for m in v)
+        checks.append(("vision:图缺失静默降级+超体积闸(注记不附)",
+                       no_uri(vg) and no_uri(vbig) and noted(vg) and noted(vbig), ""))
+        # ④ trace 脱敏: 副本无 b64 且 media 占位 / 原件仍真 / refs 对得上
+        payload = {"model": "m", "messages": vm.api_messages(msgs, True)}
+        scp, refs = vm.scrub_images(payload)
+        dump_sc = json.dumps(scp, ensure_ascii=False)
+        dump_or = json.dumps(payload, ensure_ascii=False)
+        checks.append(("vision:trace脱敏(副本无b64+media占位/原件真/refs对齐)",
+                       "base64" not in dump_sc and "media:" in dump_sc
+                       and "base64" in dump_or and refs
+                       and refs[0]["sha1"] == r1["sha1"], ""))
+        # ⑤ 画图三路(打桩 HTTP) + 事件红线(key 绝不进事件)
+        calls = {}
+        def post_stub(url, key, body, timeout=180):
+            calls.update(url=url, key=key, body=body)
+            if body.get("prompt") == "boom":
+                return False, "HTTP 400: bad"
+            if body.get("prompt") == "viaurl":
+                return True, {"data": [{"url": "http://x.invalid/a.png"}]}
+            return True, {"data": [{"b64_json": PNG_1PX}]}
+        old_post, old_fetch = vm.post_generation, vm.fetch_url
+        vm.post_generation = post_stub
+        vm.fetch_url = lambda u, timeout=180: (True, base64.b64decode(PNG_1PX))
+        try:
+            target = {"base_url": "https://x.invalid/api", "key": "sk-SECRET-NOLEAK",
+                      "model": "cogview-x"}
+
+            def run_gen(args, resolver):
+                fp = FakeProvider([
+                    {"content": "", "tool_calls": [{"id": "g1", "type": "function",
+                        "function": {"name": "image_gen",
+                                     "arguments": json.dumps(args)}}]},
+                    {"content": "画好了"}])
+                evs = []
+                loop = agent.AgentLoop(fp, build_registry(),
+                                       instr.EventBus("v_ig", [evs.append]),
+                                       sysprompt="v", cwd=d)
+                loop.set_image_gen(resolver)
+                loop.run_turn("画图")
+                tm = [m for m in loop.messages if m.get("role") == "tool"]
+                ev = [e["data"] for e in evs if e["type"] == "image_gen"]
+                return tm, ev, json.dumps(evs, ensure_ascii=False)
+
+            tm1, ev1, dump1 = run_gen({"prompt": "一只猫"}, lambda s: target)
+            tm2, ev2, _ = run_gen({"prompt": "viaurl"}, lambda s: target)
+            tm3, ev3, _ = run_gen({"prompt": "boom"}, lambda s: target)
+            tm4, ev4, _ = run_gen({"prompt": "x"}, None)
+            checks.append(("vision:image_gen三路(b64/url下载/失败回喂)+无解析器指路",
+                           tm1 and tm1[0].get("_images") and ev1 and ev1[0]["ok"]
+                           and calls["url"].endswith("/images/generations")
+                           and tm2 and tm2[0].get("_images")
+                           and tm3 and "失败" in tm3[0]["content"]
+                           and ev3 and ev3[0]["ok"] is False
+                           and tm4 and "没配画图模型" in tm4[0]["content"]
+                           and not ev4, ""))
+            checks.append(("vision:image_gen 事件红线(key 绝不进事件/带图元数据)",
+                           "SECRET" not in dump1 and "key" not in ev1[0]
+                           and ev1[0]["images"] and ev1[0]["images"][0]["sha1"]
+                           == r1["sha1"]
+                           and ev1[0]["model"] == "cogview-x", ""))
+        finally:
+            vm.post_generation, vm.fetch_url = old_post, old_fetch
+    finally:
+        if old_media is None:
+            os.environ.pop("AT_MEDIA_DIR", None)
+        else:
+            os.environ["AT_MEDIA_DIR"] = old_media
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# ------ 存储守卫 / key 探测 self-check (M15) ------
+def secret_guard_selfcheck() -> list:
+    """存 api 的地方 agent 不许碰(read/grep/write/edit 硬拒 + bash 文本扫描);
+    发送前 key 探测器(宁可多问, 中文/纯数字不误报)."""
+    checks = []
+    home = os.path.expanduser("~")
+    ctx = tools.ToolCtx(cwd=BASE)
+    store_paths = [os.path.join(home, ".agent-term", n)
+                   for n in ("keys.json", "models.json", "settings.json")]
+    store_paths.append(os.path.join(home, "providers.json"))
+    reads = [tools.run_read({"path": p}, ctx) for p in store_paths]
+    writes = [tools.run_write({"path": p, "content": "x"}, ctx)
+              for p in (store_paths[0],)]
+    edits = [tools.run_edit({"path": store_paths[0],
+                             "old_string": "a", "new_string": "b"}, ctx)]
+    checks.append(("guard:read/write/edit 拒 .agent-term 树与 providers.json",
+                   all(not r.ok and "不许读" in r.content for r in reads)
+                   and all(not w.ok and "不许写" in w.content for w in writes)
+                   and all(not e.ok and "不许改" in e.content for e in edits), ""))
+    g = tools.run_grep({"pattern": "sk-", "path": os.path.join(home, ".agent-term")}, ctx)
+    b1 = tools.run_bash({"command": "cat ~/.agent-term/keys.json"}, ctx)
+    b2 = tools.run_bash({"command": "echo ok_guard"}, ctx)
+    checks.append(("guard:grep 存储目录拒 + bash 文本扫描(硬拒/正常命令放行)",
+                   (not g.ok) and (not b1.ok) and b2.ok
+                   and "ok_guard" in b2.content, ""))
+    import provider as pm2
+    hit = pm2.looks_like_key("我的 sk-d911bf73946f483f9f3928342f74a54a 记一下")
+    checks.append(("guard:发送前 key 探测(sk-/裸hex/智谱形命中; 中文纯数字路径不误报)",
+                   len(hit) == 1 and hit[0].startswith("sk-")
+                   and pm2.looks_like_key("这是 key: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6")
+                   and pm2.looks_like_key("95416b5f8c7d4e0f9a1b.3F9aQwErTyyyyyyyyyyyyy")
+                   and not pm2.looks_like_key("普通中文消息 1234567890123456789012345678901234567890")
+                   and not pm2.looks_like_key("路径 D:/x/y/z https://api.example.com/v1"), ""))
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -2122,6 +2303,18 @@ def main(argv):
 
     print("== spawn 分身自检 (M14) ==")
     for name, ok, detail in spawn_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 视觉层自检 (M15) ==")
+    for name, ok, detail in vision_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 存储守卫/key 探测自检 (M15) ==")
+    for name, ok, detail in secret_guard_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

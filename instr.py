@@ -9,6 +9,7 @@ token 记账 / 将来的实验采集器都只是挂上来的 sink —— 这是�
   1. sink 异常绝不向上抛 —— 插桩/渲染坏掉不能伤 agent 主流程(最多 stderr 提醒一句).
   2. 真实 API key 永不入事件流; 事件里只允许出现 env 名, 不允许出现值.
   3. trace 是 append-only JSONL, 每行独立完整 JSON 且即时 flush —— 断电后没有半行损坏.
+  4. 图像本体永不入 trace/事件流(M15): 媒体落 media_dir(), 事件只记 sha1/路径/字节数.
 
 事件 data 里的私有字段约定: 下划线开头的键(如 _raw/_content)只供消费型 sink 使用,
 jsonl_sink 落盘前一律剥掉 —— 大对象走 raw_store_sink 单独落文件, 主 trace 不膨胀.
@@ -16,6 +17,7 @@ sink 挂载顺序必须保证消费型在前: [raw_store_sink, jsonl_sink, plain
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -33,6 +35,39 @@ RAW_DIR = os.path.join(TRACE_DIR, "raw")
 def _cache_dir() -> str:
     """回放缓存目录. AT_CACHE_DIR 可重定向(_verify 自检用), 惰性取值."""
     return os.environ.get("AT_CACHE_DIR") or os.path.join(RUN_DIR, "cache")
+
+
+def media_dir() -> str:
+    """图像/媒体池塘(M15). AT_MEDIA_DIR 可重定向(自检/场景沙箱), 惰性取值."""
+    return os.environ.get("AT_MEDIA_DIR") or os.path.join(RUN_DIR, "media")
+
+
+_MIME_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg",
+             "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp"}
+
+
+def save_media(b64_data: str, mime: str = "image/png"):
+    """base64 图像落媒体池(按内容 sha1 去重), 返回引用 ref={mime,sha1,bytes,path}.
+
+    红线 4(M15): 本体只活在 media_dir(), trace/事件流/会话档只见引用。
+    解码失败/空内容返回 None(调用方如实注记, 不炸)。"""
+    try:
+        raw = base64.b64decode(b64_data or "", validate=False)
+    except Exception:
+        return None
+    if not raw:
+        return None
+    sha = hashlib.sha1(raw).hexdigest()
+    ext = _MIME_EXT.get((mime or "").lower(), ".png")
+    path = os.path.join(media_dir(), sha + ext)
+    if not os.path.exists(path):
+        try:
+            os.makedirs(media_dir(), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(raw)
+        except OSError:
+            return None
+    return {"mime": mime or "image/png", "sha1": sha, "bytes": len(raw), "path": path}
 
 
 def cache_get(sha: str):

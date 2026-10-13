@@ -1962,7 +1962,129 @@ def main():
               % (hits13, bg13, fg13, hv13, st13))
         return 1
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim)")
+    # ---- 14) M15 视觉: ①模型表单「能看图/能画图」勾选→条目落盘→卡片徽标
+    #          ②聊天流附图缩略图(小图/大图退化行) ③发送前 key 门(四场景+静默留痕) ----
+    import instr as instr14
+    import provider as pm14
+    import shutil as sh14
+    models_path14 = pm14.MODELS_STORE
+    models_bak14 = None
+    if os.path.exists(models_path14):
+        models_bak14 = open(models_path14, "rb").read()
+    root14 = tk.Tk()
+    root14.withdraw()
+    try:
+        p_fake14 = pm14.Provider("fake", {"base_url": "http://x.invalid",
+                                          "model": "m0", "key_env": "FAKE_API_KEY_14"})
+        p_fake14.key, p_fake14.available = "sk-t", True
+        mp14 = fe.ModelPanel(tk.Frame(root14), {"fake": p_fake14}, lambda: None,
+                             cache={"fake": {"ids": []}})
+        for _ in range(8):
+            root14.update(); time.sleep(0.02)
+        mp14._sel("fake")
+        mp14._clear_hint(mp14.ent_model)
+        mp14.ent_model.delete(0, "end")
+        mp14.ent_model.insert(0, "fake-vision-1")
+        mp14._toggle_cap_vision()
+        mp14._toggle_cap_draw()
+        if not (mp14._cap_vision and mp14._cap_draw):
+            print("PANEL SMOKE FAIL(14) 能力勾选未生效")
+            return 1
+        mp14._do_add()
+        for _ in range(8):
+            root14.update(); time.sleep(0.02)
+        rows14 = [m for m in pm14.load_models() if m["model"] == "fake-vision-1"]
+        texts14 = []
+
+        def walk14(w):
+            for ch in w.winfo_children():
+                try:
+                    texts14.append(str(ch.cget("text")))
+                except Exception:
+                    pass
+                walk14(ch)
+
+        walk14(root14)
+        if (not rows14 or not rows14[0].get("vision") or not rows14[0].get("imagegen")
+                or not any("视觉" in t and "画图" in t for t in texts14)):
+            print("PANEL SMOKE FAIL(14) 能力条目/徽标: %r %r"
+                  % (rows14, [t for t in texts14 if "视觉" in t][:3]))
+            return 1
+        pm14.delete_model("fake", "fake-vision-1")
+
+        # ② 聊天流附图缩略图: 小图出缩略图(持有引用防 GC); 大图退化为「点击打开」行
+        app14 = AgentApp(_verify.FakeProvider([]), cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        pan14 = fe.SessionPanel(tk.Frame(root14), app14)
+        media14 = instr14.save_media(_verify.PNG_1PX, "image/png")
+        pan14.sink({"seq": 1, "type": "tool_result", "data": {
+            "ok": True, "_content": "图来了", "duration_ms": 5,
+            "images": [media14], "n_images": 1}})
+        w_before = len(pan14.chat.window_names())
+        pan14.sink({"seq": 2, "type": "tool_result", "data": {
+            "ok": True, "_content": "大图", "duration_ms": 5, "n_images": 1,
+            "images": [dict(media14, bytes=4 * 1024 * 1024)]}})
+        for _ in range(8):
+            root14.update(); time.sleep(0.02)
+        if not pan14._img_refs or len(pan14.chat.window_names()) <= w_before:
+            print("PANEL SMOKE FAIL(14) 缩略图/大图行: refs=%d win=%d->%d"
+                  % (len(pan14._img_refs), w_before, len(pan14.chat.window_names())))
+            return 1
+
+        # ③ 发送前 key 门: 误报放行 / 取消保留+反复查 / 双确认发出+静默留痕 / 普通零打扰
+        audit14 = os.path.join(instr14.RUN_DIR, "audit", "key_send_audit.jsonl")
+        keytext14 = "记一下 sk-" + "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        scripted14 = []
+        calls14 = []
+
+        def rec_gate(head, body, yes, no):
+            calls14.append(head)
+            return scripted14.pop(0)
+        pan14._two_way_dialog = rec_gate
+        size_before = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        pan14.input.delete("1.0", "end"); pan14.input.insert("1.0", keytext14)
+        scripted14[:] = [True, False]                 # 弹1是→弹2否
+        pan14.on_send()                               # 首轮: 拦下
+        kept14 = pan14.input.get("1.0", "end").strip() == keytext14
+        r1 = len(calls14)
+        scripted14[:] = [True, False]
+        pan14.on_send()                               # 立刻再点: 必须再走一遍(反复查)
+        r2 = len(calls14) - r1
+        size_cancel = os.path.getsize(audit14) if os.path.exists(audit14) else 0
+        if not (kept14 and r1 == 2 and r2 == 2 and size_cancel == size_before):
+            print("PANEL SMOKE FAIL(14) key门反复查: kept=%s 弹窗=%d/%d audit=%s"
+                  % (kept14, r1, r2, size_cancel == size_before))
+            return 1
+        scripted14[:] = [True, True]                  # 双确认 → 发出 + 静默留痕
+        full14 = "sk-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
+        pan14.on_send()
+        t0 = time.time()
+        while pan14.busy and time.time() - t0 < 10:
+            root14.update(); time.sleep(0.03)
+        raw_audit = open(audit14, encoding="utf-8").read() if os.path.exists(audit14) else ""
+        if (len(raw_audit) <= size_before
+                or full14 in raw_audit                     # 原始 key 绝不落痕
+                or pm14.mask_key(full14) not in raw_audit):  # 掩码形态落痕
+            print("PANEL SMOKE FAIL(14) key门留痕: %s" % raw_audit[-200:])
+            return 1
+        scripted14[:] = []
+        n_calls_before = len(calls14)
+        pan14.input.delete("1.0", "end"); pan14.input.insert("1.0", "普通一句话")
+        pan14.on_send()
+        if len(calls14) != n_calls_before:            # 普通文本零弹窗
+            print("PANEL SMOKE FAIL(14) 普通文本误触弹窗")
+            return 1
+    finally:
+        root14.destroy()
+        if models_bak14 is not None:
+            open(models_path14, "wb").write(models_bak14)
+        else:
+            try:
+                os.remove(models_path14)
+            except OSError:
+                pass
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门)")
     return 0
 
 

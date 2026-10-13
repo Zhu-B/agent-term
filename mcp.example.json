@@ -7,9 +7,8 @@
       "risk": "read",
       "timeout": 90,
       "platform": "windows",
-      "force": {"screenshot": {"attach_image": false}},
-      "hint": "查微信/聊天窗口内容时用 mode=window 只截微信窗口(默认), 不要用全屏 mode=full(噪声大, 微信内容会被淹没); 看任务时只用 {\"mode\":\"window\",\"crop\":\"chat\"} 只截右侧聊天区(左侧会话列表/推送不要读, 不要中途改回不带 crop 的截图去'补上下文'); 任务流程: 从聊天里提炼'要做的具体事'→向用户复述候选任务并问'是这条吗?'→用户确认后再动手→没发现任务就直说; OCR 看不清时给出'最可能'的候选并说明不确定处, 不要反问'是哪个联系人'这类右侧聊天给不出的信息; 不要给 screenshot 传 process 参数——默认 Weixin 才是微信主窗, 传 WeChat 会误匹配到内置浏览器 WeChatAppEx(截到的是文章页不是聊天); OCR 输出有识别噪声, 提炼成句的内容, 乱码行直接忽略; 信息不足以判断时, 明确说出还缺什么, 不要草率下'没有'的结论。",
-      "_note": "微信截图+OCR 管线(Win32 PrintWindow + WinRT OCR, 仅 Windows). 配套仓库 github.com/Zhu-B/wechat-eye(私有, 需权限), clone 到 agent-term 目录下名为 wechat-eye 即免改路径(__BASE__ 占位符=agent-term 目录). attach_image 强制关: 文本模型看不见图, 还会塞爆上下文. 挂别的 stdio MCP server 照这个模子写: risk: read=免确认 write=弹确认门; platform: windows/macos/linux, 本机不符启动时整组跳过; 工具名变成 mcp__<name>__<tool>; defaults 层=基础参数(模型可覆盖), force 层=强制参数(永远赢), hint=追加到每个工具描述的使用规则(喂给模型)."
+      "hint": "查微信/聊天窗口内容时用 mode=window 只截微信窗口(默认), 查微信别用全屏 mode=full(噪声大, 微信内容会被淹没); 但要专门看屏幕别处/其它窗口时, mode=full 或 process 正是用途; 看任务时只用 {\"mode\":\"window\",\"crop\":\"chat\"} 只截右侧聊天区(左侧会话列表/推送不要读, 不要中途改回不带 crop 的截图去'补上下文'); 任务流程: 从聊天里提炼'要做的具体事'→向用户复述候选任务并问'是这条吗?'→用户确认后再动手→没发现任务就直说; OCR 看不清时给出'最可能'的候选并说明不确定处, 不要反问'是哪个联系人'这类右侧聊天给不出的信息; 不要给 screenshot 传 process 参数——默认 Weixin 才是微信主窗, 传 WeChat 会误匹配到内置浏览器 WeChatAppEx(截到的是文章页不是聊天); OCR 输出有识别噪声, 提炼成句的内容, 乱码行直接忽略; 信息不足以判断时, 明确说出还缺什么, 不要草率下'没有'的结论。",
+      "_note": "微信截图+OCR 管线(Win32 PrintWindow + WinRT OCR, 仅 Windows). 配套仓库 github.com/Zhu-B/wechat-eye(私有, 需权限), clone 到 agent-term 目录下名为 wechat-eye 即免改路径(__BASE__ 占位符=agent-term 目录). 截图默认把图带回本地池(M15): 视觉档模型自动收图, 文本档只收文字, 不会塞爆上下文. 挂别的 stdio MCP server 照这个模子写: risk: read=免确认 write=弹确认门; platform: windows/macos/linux, 本机不符启动时整组跳过; 工具名变成 mcp__<name>__<tool>; defaults 层=基础参数(模型可覆盖), force 层=强制参数(永远赢), hint=追加到每个工具描述的使用规则(喂给模型)."
     }
   ]
 }

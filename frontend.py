@@ -23,6 +23,7 @@ import copy
 import json
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -227,9 +228,13 @@ def project(ev):
         return {"type": t, "name": d.get("name"),
                 "args": (d.get("args_raw") or "")[:200]}
     if t == "tool_result":
-        return {"type": t, "ok": bool(d.get("ok")),
-                "content": (d.get("_content") or "")[:1200],
-                "ms": d.get("duration_ms")}
+        p = {"type": t, "ok": bool(d.get("ok")),
+             "content": (d.get("_content") or "")[:1200],
+             "ms": d.get("duration_ms")}
+        if d.get("images"):                   # M15: 图像引用(path/sha1/bytes; 本体在媒体池)
+            p["images"] = [{"path": r.get("path"), "sha1": r.get("sha1"),
+                            "bytes": r.get("bytes")} for r in d["images"][:4]]
+        return p
     if t == "perm_decision":
         return {"type": t, "name": d.get("name"), "decision": d.get("decision")}
     if t == "todo_update":
@@ -263,6 +268,19 @@ def project(ev):
 def _subpre(ev):
     """M14: 分身行前缀 —— 「[标签]」; 无标签退空(子收工行仍靠缩进可辨)."""
     return "[%s]" % ev["label"] if ev.get("label") else ""
+
+
+def _open_file(path):
+    """系统查看器打开文件(缩略图/大图行点击用). 平台分支, 失败静默."""
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)                       # noqa: 仅 Windows 有
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
 
 
 class SessionPanel:
@@ -334,6 +352,7 @@ class SessionPanel:
         self.memcol.pack(side="left", fill="y")
         self.memcol.pack_propagate(False)
         self._read_cards = set()
+        self._img_refs = []      # M15: 缩略图 PhotoImage 持引用(不持=渲染成空白, tkinter 经典坑)
         self._build_memcol()
         main = tk.Frame(body, bg=C["bg"])   # 聊天主区(卡列右侧, 吃剩余宽)
         main.pack(side="left", fill="both", expand=True)
@@ -963,6 +982,8 @@ class SessionPanel:
                 if len(content.splitlines()) > 8:
                     shown += "\n…(截选前8行)"
                 self._insert(shown + "\n", "res" if ev["ok"] else "err")
+            for ref in (ev.get("images") or [])[:2]:   # M15: 附图缩略图(点击看原图)
+                self._insert_thumb(ref)
         # ---- M14: 分身行(dim; 子代理的请求/工具/收工一眼归属) ----
         elif t == "sub_req":
             self._insert("  ⤷%s ◷ %s 请求中…\n" % (_subpre(ev), ev.get("model")), "dim")
@@ -1043,6 +1064,35 @@ class SessionPanel:
         elif t == "error":
             self._insert("✗ %s: %s\n" % (ev["where"], ev["repr"]), "err")
 
+    def _insert_thumb(self, ref):
+        """M15: 聊天流图像缩略图 —— 大图(>3MB)退化"点击打开"行; 小图缩到约 300px 宽;
+        引用入 _img_refs 防 GC(不持=空白); 缺文件/坏图静默跳过。"""
+        path = ref.get("path") or ""
+        if not os.path.isfile(path):
+            return
+        size_mb = (ref.get("bytes") or 0) / 1048576.0
+        if size_mb > 3:
+            b = FlatBtn(self.chat, text="📷 图较大(%.1fMB) — 点击打开" % size_mb,
+                        command=lambda p=path: _open_file(p), bg=C["panel2"],
+                        fg=C["text"], activebackground="#e4e7ec",
+                        font=F(9), padx=10, pady=4)
+            self.chat.window_create("end", window=b, padx=6, pady=2)
+            self.chat.insert("end", "\n")
+            return
+        try:
+            img = tk.PhotoImage(file=path)
+        except Exception:
+            return                              # 坏图/不支持格式: 静默
+        factor = max(1, (img.width() + 299) // 300)
+        if factor > 1:
+            img = img.subsample(factor, factor)
+        self._img_refs.append(img)              # 双重保险(控件自己也持引用)
+        lab = tk.Label(self.chat, image=img, bg=C["asstbg"], borderwidth=0,
+                       cursor="hand2")          # Text 嵌图挂不了 tag(实测 -tags 报错);
+        lab.bind("<Button-1>", lambda e, p=path: _open_file(p))
+        self.chat.window_create("end", window=lab, padx=6, pady=2)
+        self.chat.insert("end", "\n")
+
     # ---- 头栏/动作 ----
     def refresh_header(self):
         p = self.app.provider
@@ -1065,9 +1115,100 @@ class SessionPanel:
             self._busy_t0 = time.time()
         self._tick_status()
 
+    # ---- M15 发送前 key 安检(防 key 顺手粘进对话 = 随请求外泄给通道) ----
+    def _two_way_dialog(self, head, body_text, yes_text, no_text):
+        """两键对话框(默认取消, 关窗=取消; 不用 grab_set —— 同确认框家法).
+        返回 True=点了 yes 键。仅 UI 线程调用(client 发送路径都在 UI 线程)。"""
+        box = tk.Toplevel(self.root)
+        box.title(head)
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.root)
+        result = {"v": False}
+        try:
+            box.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width()
+                                           - box.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height()
+                                           - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        tk.Label(box, text=head, bg=C["panel"], fg=C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        tk.Label(box, text=body_text, bg=C["panel"], fg=C["red"], font=F(9),
+                 justify="left", wraplength=470).pack(anchor="w", pady=(8, 10))
+        row = tk.Frame(box, bg=C["bg"])
+        row.pack(anchor="e")
+
+        def pick(v):
+            result["v"] = v
+            box.destroy()
+
+        mk_btn(row, no_text, lambda: pick(False)).pack(side="left", padx=4)
+        mk_btn(row, yes_text, lambda: pick(True), "danger").pack(side="left", padx=4)
+        box.protocol("WM_DELETE_WINDOW", lambda: pick(False))
+        box.wait_window()
+        return result["v"]
+
+    def _key_gate(self, text):
+        """疑似 API key → 两连问: ①这是不是 key? ②免责声明二次确认。
+        **每次发送都重扫, 绝不缓存放行结果**(用户拍板: 防"拦过一次, 再点发送
+        没提示直接出去")。最终确认 → 写静默审计记录(不提示; 责任留痕) → 放行。"""
+        hits = provider_mod.looks_like_key(text)
+        if not hits:
+            return True
+        shown = "、".join(provider_mod.mask_key(h) for h in hits)
+        if not self._two_way_dialog(
+                "检测到疑似 API key",
+                "这条消息里像有 API key:\n\n    %s\n\n这是你自己的 API key 吗?" % shown,
+                "是, 这是 API key", "不是, 继续发送"):
+            return True                       # 用户确认不是 key(误报) → 放行
+        if not self._two_way_dialog(
+                "⚠ 确定要发送 API key 吗?",
+                "请逐条读完再决定 —— 一旦发出, 可能发生:\n"
+                "· key 会随本次对话明文发送给当前模型所经的通道; 若用中转站, 第三方"
+                "服务方能看到并留存请求全文\n"
+                "· key 会明文落进本机会话档与 trace(不加密)\n"
+                "· agent 可能把它复述出来、写进记忆卡, 或被分身带进别的请求\n"
+                "· 一旦发出无法自动撤回 —— 用过请立刻到服务商后台轮换/作废这把 key\n\n"
+                "【责任声明】本次发送 API key 是你本人主动提供并确认的行为。由此"
+                "产生的一切后果 —— 包括但不限于 key 泄露、被第三方盗用、账户被盗刷、"
+                "费用损失及其他任何直接或间接损失 —— 均由你本人自行承担; 本工具及"
+                "其作者不对上述后果承担任何责任、不提供任何担保或补救。\n\n"
+                "点击下方按钮即表示你已完整阅读、理解并自愿承担全部风险与责任。",
+                "我已知悉并自愿承担全部责任, 仍然发送", "取消(默认)"):
+            return False
+        self._audit_key_send(hits)
+        return True
+
+    def _audit_key_send(self, hits):
+        """静默审计留痕(用户拍板: 不弹提示/不进 UI, 防事后删改; 责任证据).
+        红线: 只记掩码与 sha1 —— **原始 key 绝不落这条记录**(否则记录本身
+        就成了新的泄漏点); 文件在 run/audit/ 下(随 run/ gitignore, 不外传)。"""
+        try:
+            import hashlib
+            import instr as instr_mod
+            d = os.path.join(instr_mod.RUN_DIR, "audit")
+            os.makedirs(d, exist_ok=True)
+            rec = {"ts": time.time(),
+                   "iso": time.strftime("%Y-%m-%d %H:%M:%S"),
+                   "sid": self.app.session.sid,
+                   "provider": self.app.provider.name,
+                   "model": self.app.provider.model,
+                   "masked": [provider_mod.mask_key(h) for h in hits],
+                   "sha1": [hashlib.sha1(h.encode("utf-8")).hexdigest() for h in hits],
+                   "confirm": "疑似key确认+责任声明确认(两问均为是)"}
+            with open(os.path.join(d, "key_send_audit.jsonl"), "a",
+                      encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            pass                              # 留痕失败不拦发送(主流程优先)
+
     def on_send(self):
         text = self.input.get("1.0", "end").strip()
         if not text:
+            return
+        if not self._key_gate(text):        # M15: 拦下时输入框原样保留, 可修改/删除
             return
         self.input.delete("1.0", "end")
         if self.busy:                       # M8.8 消息排队: 忙时入库, 收工自动续发
@@ -1602,6 +1743,15 @@ class ModelPanel:
             # 通道≠族: qwen 通道托管 deepseek 这类, 标出实际族(选择/研究口径都靠它)
             tk.Label(row, text="· 实际 %s 族" % fam_hint, bg=C["asstbg"],
                      fg=C["yellow"], font=F(9)).pack(side="left", padx=(8, 0))
+        entry_e = e.get("entry") or {}
+        cap_txt = []
+        if entry_e.get("vision") or e.get("vision"):
+            cap_txt.append("视觉")
+        if entry_e.get("imagegen") or e.get("imagegen"):
+            cap_txt.append("画图")
+        if cap_txt:                            # M15 能力徽标(看图/画图)
+            tk.Label(row, text="· " + " · ".join(cap_txt), bg=C["asstbg"],
+                     fg=C["accent"], font=F(9)).pack(side="left", padx=(8, 0))
         if e["kind"] == "default":
             tk.Label(row, text=kind_txt, bg=C["asstbg"], fg=C["dim"],
                      font=F(9)).pack(side="right")
@@ -1707,6 +1857,42 @@ class ModelPanel:
         self._key_mode = "home"
         self.ent_key.bind("<KeyRelease>", self._key_typed)
         self._render_key_pills()
+        # 能力标记(M15): 够格才亮 —— 能看图=工具返回的图自动喂它; 能画图=image_gen 解析目标
+        r3 = tk.Frame(card, bg=C["asstbg"])
+        r3.pack(fill="x", padx=14, pady=(0, 10))
+        tk.Label(r3, text="能力", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left")
+        self._cap_vision = False
+        self._cap_draw = False
+        self.btn_vision = FlatBtn(r3, text="能看图", command=self._toggle_cap_vision,
+                                  relief="flat", borderwidth=0, highlightthickness=0,
+                                  font=F(10), padx=12, pady=3, cursor="hand2")
+        self.btn_vision.pack(side="left", padx=(8, 0))
+        self.btn_draw = FlatBtn(r3, text="能画图", command=self._toggle_cap_draw,
+                                relief="flat", borderwidth=0, highlightthickness=0,
+                                font=F(10), padx=12, pady=3, cursor="hand2")
+        self.btn_draw.pack(side="left", padx=(6, 0))
+        tk.Label(r3, text="看图=视觉档(建议 qwen-vl / glm-4v-plus 这类同时会调工具的);"
+                          " 画图=图像生成端点(智谱 cogview / 硅基 / 中转站)",
+                 bg=C["asstbg"], fg=C["dim"], font=F(8), wraplength=430,
+                 justify="left").pack(side="left", padx=(10, 0))
+        self._paint_caps()
+
+    def _toggle_cap_vision(self):
+        self._cap_vision = not self._cap_vision
+        self._paint_caps()
+
+    def _toggle_cap_draw(self):
+        self._cap_draw = not self._cap_draw
+        self._paint_caps()
+
+    def _paint_caps(self):
+        for b, on in ((self.btn_vision, self._cap_vision),
+                      (self.btn_draw, self._cap_draw)):
+            b.configure(bg=C["accent"] if on else C["panel2"],
+                        fg="#ffffff" if on else C["text"],
+                        activebackground=C["accent2"] if on else "#e4e7ec",
+                        activeforeground="#ffffff" if on else C["text"])
 
     def _hint(self, ent, hint):
         ent.insert(0, hint)
@@ -1814,6 +2000,11 @@ class ModelPanel:
         if not model:
             self.add_msg.configure(text="先填型号名", fg=C["yellow"])
             return
+        cap = {}                                # M15 能力位(add_model 丢 falsy: 只塞真值)
+        if self._cap_vision:
+            cap["vision"] = 1
+        if self._cap_draw:
+            cap["imagegen"] = 1
         if self._pick == "__custom__":
             base = self._val(self.ent_base)
             label = self._val(self.ent_label)
@@ -1822,11 +2013,13 @@ class ModelPanel:
                 return
             label = label or ("中转-" + model)
             provider_mod.add_model("custom", model, label=label, base_url=base,
-                                   key=key, family="OpenAI-compat")
+                                   key=key, family="OpenAI-compat", **cap)
             p = provider_mod.Provider(label, {"base_url": base, "model": model,
                                               "family": "OpenAI-compat", "key_env": ""})
             if key:
                 p.key, p.available, p.key_from_store = key, True, True
+            p.vision = bool(self._cap_vision)
+            p.imagegen = bool(self._cap_draw)
             self.providers[label] = p
         else:
             name = self._pick
@@ -1836,9 +2029,9 @@ class ModelPanel:
             label = self._val(self.ent_label)   # 备注(可空): 同模型多 key 时区分
             if isinstance(self._key_mode, tuple):     # 绑槽: 存引用不存明文
                 provider_mod.add_model(name, model, label=label,
-                                       key_slot=self._key_mode[1])
+                                       key_slot=self._key_mode[1], **cap)
             else:
-                provider_mod.add_model(name, model, label=label, key=key)
+                provider_mod.add_model(name, model, label=label, key=key, **cap)
             # 家级 key 导入走本页"API Key"节; 这里填的 key 只给这一条用(同模型多 api)
         self.on_change()
         self._rebuild()
@@ -4108,6 +4301,9 @@ class AppShell:
                                              .get("chat") or {})
                                             .get("sub_allow_other", False)))
         app.loop.ctx.sub_allow_other = app.sub_allow_other
+        # M15: 画图档解析(条目勾「能画图」的才可用) + 视觉能力位(由 _provider_for 带着)
+        app.image_gen = self._imagegen_for
+        app.loop.set_image_gen(self._imagegen_for)
         top.protocol("WM_DELETE_WINDOW", lambda k=key: self._close_chat(k))
         self.chats[key] = panel
         self._relabel_chats(label)             # 组内 ≥2 扇: 每扇名补 (1)(2)(含本扇)
@@ -4182,7 +4378,40 @@ class AppShell:
             # 悬空槽 → 不动 = 回退家默认 key(与"条目无 key"行为一致)
         elif entry.get("key"):                 # 条目专用 key(同模型多 api 时用)
             pc.key, pc.available, pc.key_from_store = entry["key"], True, True
+        if entry:                              # M15: 条目能力位(官方家自增档)
+            pc.vision = bool(entry.get("vision"))
+            pc.imagegen = bool(entry.get("imagegen"))
         return pc
+
+    def _imagegen_for(self, spec):
+        """M15: 画图档解析 —— spec("家/型号" 点名, 空=第一个) → {base_url,key,model}.
+        只认勾了「能画图」的条目(custom 家看 Provider.imagegen, 自增档看条目字段);
+        解析不到返 None(image_gen 侧回喂指路). key 只在本进程内存里流转, 绝不进事件."""
+        cands = []
+        for m in self.available_models():
+            entry = m.get("entry") or {}
+            p = self.providers.get(m["name"])
+            if not (entry.get("imagegen") or getattr(p, "imagegen", False)):
+                continue
+            pc = self._provider_for(m["label"])
+            if pc is not None and pc.available:
+                cands.append((m["label"], pc))
+        if not cands:
+            return None
+        spec = (spec or "").strip()
+        pick = None
+        if spec:
+            low = spec.lower()
+            for lab, pc in cands:              # 点名: 精确 label 或 家/型号 前缀(宽容)
+                if lab.lower() == low or lab.lower().startswith(low + "（"):
+                    pick = (lab, pc)
+                    break
+            if pick is None:
+                return None
+        else:
+            pick = cands[0]
+        pc = pick[1]
+        return {"base_url": pc.base_url, "key": pc.key, "model": pc.model}
 
     def _sub_provider_for(self, spec):
         """M14: 分身的模型名解析(比 _provider_for 宽容). 模型只看得见工具描述里的

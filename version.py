@@ -43,10 +43,10 @@ _EXTRA = ("README.md", "start.bat", "start-gui.bat",
 # 结构层(check_protected 收工自动还原)双保险; 新建文件不受限(会照常入版).
 PROTECTED = frozenset([
     "version.py",    # 回滚本体 —— 它没了保险就没了
-    # 核心机械(agent loop/权限/工具/总线/会话/记忆/MCP/入口/批跑/底层件)
+    # 核心机械(agent loop/权限/工具/总线/会话/记忆/MCP/入口/批跑/底层件/视觉管道)
     "agent.py", "driver.py", "provider.py", "tools.py", "instr.py", "perms.py",
     "session.py", "memory.py", "mcpclient.py", "at.py", "tui.py", "usage.py",
-    "knobs.py", "runlab.py", "dropfiles.py", "extract_pdf.py",
+    "knobs.py", "runlab.py", "dropfiles.py", "extract_pdf.py", "vision.py",
 ])
 # 可改白名单 = 其余被跟踪文件(frontend/factory/voice/prompts/测试/README/start.bat)
 

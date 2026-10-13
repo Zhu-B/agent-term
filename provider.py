@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -178,6 +179,36 @@ def mask_key(key: str) -> str:
     return "•" * min(len(k), 8)
 
 
+# ------ M15 发送前 key 安检: 疑似 API key 探测(宁可多问) ------
+_KEY_PATTERNS = (
+    re.compile(r"sk-[A-Za-z0-9_\-\.]{10,}"),                # OpenAI/DeepSeek/硅基 系
+    re.compile(r"\b[0-9a-fA-F]{16,}\.[A-Za-z0-9]{8,}\b"),   # 智谱 id.secret 形
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),                    # 裸长十六进制
+    re.compile(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]{40,}(?![A-Za-z0-9_\-])"),  # 超长令牌
+)
+
+
+def looks_like_key(text: str) -> list:
+    """扫文本里疑似 API key 的片段 → 片段列表(去重 ≤3; 展示用 mask_key).
+    判定: sk- 前缀必中; 其余要字母+数字混合(纯词/纯数字不算); 已中片段包含的
+    子串不再重复报(如 sk- 串里嵌的 32hex). 误报由用户一句话放行,
+    真 key 靠发送前的两道确认拦(见 frontend._key_gate)."""
+    hits = []
+    for rx in _KEY_PATTERNS:
+        for m in rx.finditer(text or ""):
+            s = m.group(0)
+            if not s.startswith("sk-") and not (any(c.isdigit() for c in s)
+                                                and any(c.isalpha() for c in s)):
+                continue
+            low = s.lower()
+            if any(low in h.lower() or h.lower() in low for h in hits):
+                continue                       # 与已中片段互相包含 = 同一把, 不重复报
+            hits.append(s)
+            if len(hits) >= 3:
+                return hits
+    return hits
+
+
 def slot_refs(name: str, label: str) -> list:
     """引用该槽的模型条目(删槽前的"谁在用"提示用; models.json 里 key_slot==label)."""
     return [m for m in load_models()
@@ -330,6 +361,8 @@ def custom_providers() -> dict:
             if m.get("key"):
                 p.key, p.available = m["key"], True
                 p.key_from_store = True   # 口径: 非环境变量来源都算"本地"
+            p.vision = bool(m.get("vision"))       # M15: 条目能力位透传
+            p.imagegen = bool(m.get("imagegen"))
             out[name] = p
     return out
 
@@ -412,6 +445,8 @@ class Provider:
         self.available = self.key is not None
         self.key_from_store = False   # key 来自本地 key 库(GUI 导入)时为 True
         self.key_slot = ""            # 生效槽 label(本地库来源时; env 来源为空) — 展示用
+        self.vision = False           # M15: 能看图(models.json 条目勾选; 回填缝按它附图)
+        self.imagegen = False         # M15: 能画图(image_gen 工具的解析目标)
         self.last_error = ""
 
     # ------ Payload seam ------

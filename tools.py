@@ -24,10 +24,12 @@ import time
 
 # ------ Types ------
 class ToolRet:
-    def __init__(self, ok, content, truncated=False):
+    def __init__(self, ok, content, truncated=False, images=None):
         self.ok = ok
-        self.content = content
+        self.content = content        # 恒为字符串(全仓按 str 消费: len/sha1/splitlines)
         self.truncated = truncated
+        self.images = images          # M15: [ref{mime,sha1,bytes,path}] 图像引用(本体在
+                                      # run/media); 附不附图由模型能力在回填缝决定
 
 
 class ToolCtx:
@@ -36,7 +38,7 @@ class ToolCtx:
     def __init__(self, cwd, bus=None, abort=None, session=None, perms=None,
                  ask_user=None, platform=None, memory_overwrite=None,
                  spawn=None, sub=False, sub_provider_fn=None, sub_models=None,
-                 sub_allow_other=None):
+                 sub_allow_other=None, image_gen=None):
         self.cwd = cwd
         self.bus = bus
         self.abort = abort
@@ -53,6 +55,8 @@ class ToolCtx:
         self.sub_allow_other = sub_allow_other   # M14: 设置页「分身是否允许用非当前对话模型」
                                        # (bool 或 callable, 实时) —— 关时 spawn 点名 model 直接
                                        # 拒(回喂原因); 开时由模型自己按任务挑
+        self.image_gen = image_gen   # M15: loop 注入绑方法 (prompt,image,model)->ToolRet;
+                                     # None=本环境没配画图档(工具层报错指路)
         self.todos = []   # M5: todo 工具的会话内任务清单状态
 
 
@@ -199,6 +203,10 @@ def run_bash(args, ctx):
     except (TypeError, ValueError):
         timeout = 120
     timeout = max(5, min(timeout, 600))
+    if _cites_secret_store(cmd):
+        return ToolRet(False, "命令里提到本地 key/配置存储(.agent-term / keys.json / "
+                              "providers.json / models.json) —— 硬拒: key 绝不进对话"
+                              "(防随请求外泄给中转通道); 要看配置请在界面里操作.")
     argv, use_shell = _bash_argv(cmd)
     try:
         # stdin=DEVNULL 是铁律: 见模块 docstring / wechat-eye 的血泪注释
@@ -253,6 +261,9 @@ def run_read(args, ctx):
     full = _resolve(ctx, path)
     if not full:
         return ToolRet(False, "missing 'path'")
+    if _is_secret_store(full):
+        return ToolRet(False, "不许读本地存储(keys/模型库/配置) —— 防 key 经对话"
+                              "外泄给中转通道; 要看配置请在界面里操作.")
     if not os.path.exists(full):
         return ToolRet(False, "no such file: %s (cwd=%s)" % (full, ctx.cwd))
     if os.path.isdir(full):
@@ -316,6 +327,9 @@ def run_write(args, ctx):
     content = args.get("content")
     if not path:
         return ToolRet(False, "missing 'path'")
+    if _is_secret_store(path):
+        return ToolRet(False, "不许写本地存储(keys/模型库/配置) —— 防篡改 key 入口; "
+                              "要改配置请在界面里操作.")
     if not isinstance(content, str):
         return ToolRet(False, "missing 'content' (string)")
     parent = os.path.dirname(path)
@@ -341,6 +355,9 @@ def run_edit(args, ctx):
         return ToolRet(False, "'new_string' 必须是 string")
     if old == new:
         return ToolRet(False, "old_string 与 new_string 相同, 无需编辑")
+    if _is_secret_store(path):
+        return ToolRet(False, "不许改本地存储(keys/模型库/配置) —— 防篡改 key 入口; "
+                              "要改配置请在界面里操作.")
     if not os.path.isfile(path):
         return ToolRet(False, "no such file: %s" % orig)
     try:
@@ -405,9 +422,37 @@ SKIP_DIRS = {"run", "__pycache__", ".git", "node_modules", ".venv", "dist"}
 SKIP_SUFFIX = (".exe", ".dll", ".png", ".jpg", ".zip", ".pyc", ".pdf", ".xlsx")
 
 
+_BASE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _is_secret_store(path):
+    """"存 api 的地方"判定 —— 读工具家族硬拒(不弹框): key 绝不进任何档的家法扩围.
+    2026-10-13 双实锤: ①客制化 agent 用 read 把 keys.json 明文读进会话档;
+    ②用户拍板"严防中转站的模型盗用"—— 内容一旦进了对话, 就会随请求发到中转站
+    第三方通道的日志里. 覆盖: 任意 .agent-term 目录树(keys/models/settings/记忆/
+    版本库) + providers.json 两处(仓库级与用户主目录级; 可能被手填内联 key)."""
+    p = os.path.abspath(path or "").replace("\\", "/").lower()
+    if "/.agent-term/" in p or p.endswith("/.agent-term"):
+        return True
+    for pj in (os.path.join(os.path.expanduser("~"), "providers.json"),
+               os.path.join(_BASE, "providers.json")):
+        if p == pj.replace("\\", "/").lower():
+            return True
+    return False
+
+
+def _cites_secret_store(cmd):
+    """bash 命令文本扫描: 提到存储点就不许跑(严防绕道读 key; 宁可误伤也别漏)."""
+    c = (cmd or "").lower()
+    return any(s in c for s in (".agent-term", "keys.json", "providers.json",
+                                "models.json"))
+
+
 def _iter_files(root, glob_filter=None):
     """遍历 root 下文本文件(跳过 SKIP_DIRS/二进制后缀/大文件), 或 root 本身是文件时就它一个."""
     if os.path.isfile(root):
+        if _is_secret_store(root):
+            return                       # 存储点不参与 grep 内容遍历(见 _is_secret_store)
         yield root
         return
     for dirpath, dirnames, filenames in os.walk(root):
@@ -418,6 +463,8 @@ def _iter_files(root, glob_filter=None):
             if glob_filter and not fnmatch.fnmatch(fn, glob_filter):
                 continue
             full = os.path.join(dirpath, fn)
+            if _is_secret_store(full):
+                continue
             try:
                 if os.path.getsize(full) > 4 * 1024 * 1024:
                     continue
@@ -443,6 +490,9 @@ def run_grep(args, ctx):
         return ToolRet(False, "正则错误: %s" % ex)
     if not os.path.exists(root):
         return ToolRet(False, "no such path: %s" % root)
+    if _is_secret_store(root):
+        return ToolRet(False, "不许搜本地存储(keys/模型库/配置) —— 防 key 经对话"
+                              "外泄给中转通道; 要看配置请在界面里操作.")
     base = os.path.dirname(root) if os.path.isfile(root) else root
     hits, truncated = [], False
     for full in _iter_files(root, glob_filter):
@@ -994,9 +1044,50 @@ SPAWN = {
 }
 
 
+# ------ Tool: image_gen(画图: 文生图/图生图; M15) ------
+def run_image_gen_tool(args, ctx):
+    """壳: 校验入参 → loop 侧解析画图档并调用(vision.run_image_gen + 事件)."""
+    if ctx.image_gen is None:
+        return ToolRet(False, "本环境没配画图模型 —— 去「模型」页新增/编辑一个条目并勾选"
+                              "「能画图」(官方家如智谱 cogview, 或中转站填 base_url/key),"
+                              "再来调用.")
+    prompt = (args.get("prompt") or "").strip()
+    if not prompt:
+        return ToolRet(False, "image_gen: 缺 prompt(要画什么?)")
+    image = (args.get("image") or "").strip()
+    if image and not os.path.isfile(image):
+        return ToolRet(False, "image_gen: 找不到输入图 %r(图生图传本地图片路径)" % image)
+    model = (args.get("model") or "").strip()
+    return ctx.image_gen(prompt, image, model)
+
+
+IMAGE_GEN = {
+    "name": "image_gen",
+    "description": (
+        "生成图片(文生图/图生图): 给一句具体描述画一张图; 传 image(本地图片路径)则按描述"
+        "改这张图(图生图, 需所配画图档型号支持图像编辑, 不支持会报错). 生成的图存到本地"
+        "并显示在聊天流里, 后续回合视觉档模型也能再次看到它. 需用户在「模型」页给某个"
+        "条目勾过「能画图」才可用 —— 报错说没配就转告用户去勾."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string",
+                       "description": "要画什么/怎么改(主体/风格/画面尽量具体)"},
+            "image": {"type": "string",
+                      "description": "可选: 本地图片路径 —— 传了就是图生图/图像编辑"},
+            "model": {"type": "string",
+                      "description": "可选: 点名哪个画图档(家/型号); 默认用第一个勾了「能画图」的"},
+        },
+        "required": ["prompt"],
+    },
+    "risk": "read",   # 生成花钱但不碰文件/系统, 同 spawn 先例
+    "run": run_image_gen_tool,
+}
+
+
 # ------ Register ------
 BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE, ASK_USER,
-           PLATFORM, SPAWN]
+           PLATFORM, SPAWN, IMAGE_GEN]
 
 
 def build_registry(tools=None, exclude=()):

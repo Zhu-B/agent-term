@@ -25,6 +25,7 @@ import knobs as knobs_mod
 import prompts as prompts_mod
 import session as session_mod
 import tools
+import vision as vision_mod
 from instr import payload_sha1, sha1_text
 
 MAX_ITERS = 25      # 熔断: 防模型无限调工具烧钱
@@ -163,7 +164,8 @@ class AgentLoop:
                  cwd=None, session=None, preload=None, perms=None, knobs=None,
                  todos=None, stream=False, auto_memory=False, ask_user=None,
                  platform=None, memory_level="standard", memory_overwrite=None,
-                 sub_provider_fn=None, sub_models=None, sub_allow_other=None):
+                 sub_provider_fn=None, sub_models=None, sub_allow_other=None,
+                 image_gen=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
@@ -181,6 +183,7 @@ class AgentLoop:
                                  sub_provider_fn=sub_provider_fn, sub_models=sub_models,
                                  sub_allow_other=sub_allow_other)
         self.ctx.spawn = self._spawn_one   # M14: 循环自己实现分身(工具层不知道 loop)
+        self.set_image_gen(image_gen)      # M15: 画图解析器(前端注入); 绑方法挂进 ctx
         # M14 分身状态: seq/children 带锁(并行段多线程写); registry 视图与 AGENT.md 惰性一次
         self._sub_seq = 0
         self._sub_lock = threading.Lock()
@@ -454,18 +457,25 @@ class AgentLoop:
         AT_CACHE=1 时先查回放缓存(同 payload 命中历史响应, 不发网络, usage 记账单列).
         stream=True 时 send 带 on_chunk: 增量走 llm_chunk 事件(UI 逐字呈现),
         llm_response 仍发组装后的规范形(transcript/记账/golden 口径不变)."""
+        # M15 视觉缝: canonical messages → 发送视图(视觉档在本轮 tool 块后注入图像
+        # user 消息; 非视觉档剥引用+注记) —— 每次请求现造, self.messages 永不动。
+        msgs_api = vision_mod.api_messages(
+            self.messages, bool(getattr(self.provider, "vision", False)))
         payload = self.provider.build_payload(
-            self.messages, tools=self.registry.schemas() or None)
+            msgs_api, tools=self.registry.schemas() or None)
         # M6 旋钮缝: build 与 send 之间注入 —— payload 带旋钮落 trace,
         # record 并进事件, 研究扫描不用重解 payload。
         payload, knob_record = knobs_mod.apply(payload, self.knobs,
                                                getattr(self.provider, "family", ""))
-        sha = payload_sha1(payload)
-        emit_kw = {}
+        # M15 红线 4: trace 里的图像本体 → "media:<sha1>" 占位(原件不动, send 发真的);
+        # sha1 按脱敏后算(=确定性 + 不同图不同键, 且不用对几 MB 字符串做哈希)
+        payload_ev, img_refs = vision_mod.scrub_images(payload)
+        sha = payload_sha1(payload_ev)
+        emit_kw = {"images": img_refs} if img_refs else {}
         if self.stream:
             emit_kw["stream"] = True   # 事件级标注; payload 不动(sha1 与回放口径稳定)
         self.bus.emit("llm_request", provider=self.provider.name,
-                      model=self.provider.model, payload=payload,
+                      model=self.provider.model, payload=payload_ev,
                       payload_sha1=sha, knobs=knob_record, **emit_kw)
         if self.use_cache:
             hit = instr.cache_get(sha)
@@ -546,13 +556,18 @@ class AgentLoop:
         t0 = time.time()
         ret = self._gate_and_dispatch(name, args_raw)
         duration_ms = int((time.time() - t0) * 1000)
+        img_kw = {"images": ret.images, "n_images": len(ret.images)} \
+            if getattr(ret, "images", None) else {}
         self.bus.emit("tool_result", call_id=call_id, ok=ret.ok,
                       content_len=len(ret.content), content_sha1=sha1_text(ret.content),
                       duration_ms=duration_ms, truncated=ret.truncated,
-                      _content=ret.content)
+                      _content=ret.content, **img_kw)
         # 红线 1: 无论 ok/err/中断, 每个 call_id 都配对一条 tool 消息
-        self._append({"role": "tool", "tool_call_id": call_id,
-                      "content": ret.content})
+        msg = {"role": "tool", "tool_call_id": call_id, "content": ret.content}
+        if getattr(ret, "images", None):
+            msg["_images"] = ret.images   # M15: 引用随消息走(本体在媒体池);
+                                          # 发送视图按模型能力决定附/略(见 vision.api_messages)
+        self._append(msg)
         return self.abort.stop
 
     def _fill_aborted(self, rest):
@@ -605,13 +620,18 @@ class AgentLoop:
             ret = results.get(k) or tools.ToolRet(
                 False, "分身被中断, 结果未回(子代理可能仍在后台收尾)")
             t0 = results.get(("t0", k)) or time.time()
+            img_kw = {"images": ret.images, "n_images": len(ret.images)} \
+                if getattr(ret, "images", None) else {}
             self.bus.emit("tool_result", call_id=calls[k].get("id") or "", ok=ret.ok,
                           content_len=len(ret.content),
                           content_sha1=sha1_text(ret.content),
                           duration_ms=int((time.time() - t0) * 1000),
-                          truncated=ret.truncated, _content=ret.content)
-            self._append({"role": "tool", "tool_call_id": calls[k].get("id") or "",
-                          "content": ret.content})
+                          truncated=ret.truncated, _content=ret.content, **img_kw)
+            msg = {"role": "tool", "tool_call_id": calls[k].get("id") or "",
+                   "content": ret.content}
+            if getattr(ret, "images", None):
+                msg["_images"] = ret.images   # M15: 同上(引用随消息走)
+            self._append(msg)
         return interrupted or self.abort.stop
 
     def _sub_worker(self, tc, k, results):
@@ -693,7 +713,8 @@ class AgentLoop:
             perms=self.perms,          # 同一道门: 内层写/执行照弹框确认
             knobs=self.knobs, stream=False, auto_memory=False,
             ask_user=self._sub_ask(label),   # 头加 [标签] 前缀, 答案回各自线程
-            platform=None)                   # 分身不直控界面(platform 工具优雅降级)
+            platform=None,                   # 分身不直控界面(platform 工具优雅降级)
+            image_gen=self._image_gen_resolver)   # M15: 分身也能画图(解析器透传)
         child.ctx.sub = True                     # 深度守卫: 子不能再派
         child.ctx.sub_provider_fn = None         # 子无模型解析器
         child.autocompact_tokens = 0             # 一次性上下文: 不做隐式摘要(防隐形花费)
@@ -745,6 +766,37 @@ class AgentLoop:
         def wrapped(question, header, options):
             return ask(question, "[%s] %s" % (label, header or "分身提问"), options)
         return wrapped
+
+    # ------ M15: 画图(图像生成) ------
+    def set_image_gen(self, fn):
+        """挂/换画图档解析器(前端注入 spec->{base_url,key,model}; None=本环境不可用).
+        open_chat 与 resume/clear 重建后同步走这里(同 platform/ask_user 先例)."""
+        self._image_gen_resolver = fn
+        self.ctx.image_gen = self._image_gen_one if fn is not None else None
+
+    def _image_gen_one(self, prompt, image_path, model):
+        """image_gen 工具的执行: 解析画图档 → vision.run_image_gen → image_gen 事件.
+        红线: key 绝不进事件(只报模型名/耗时/图元数据/错误)。"""
+        spec = model or ""
+        try:
+            target = self._image_gen_resolver(spec) if self._image_gen_resolver else None
+        except Exception:
+            target = None
+        if target is None:
+            extra = ("点名 %r 没找到" % spec) if spec else "还没有勾了「能画图」的条目"
+            return tools.ToolRet(
+                False, "画图档解析失败(%s) —— 去「模型」页新增/编辑一个条目并勾选"
+                       "「能画图」(官方家如智谱 cogview, 或中转站填 base_url/key)." % extra)
+        t0 = time.time()
+        ret = vision_mod.run_image_gen(target, prompt, image_path)
+        seconds = round(time.time() - t0, 2)
+        self.bus.emit("image_gen", model=target.get("model") or "",
+                      prompt_len=len(prompt), image=bool(image_path), ok=ret.ok,
+                      seconds=seconds,
+                      images=[{k: r.get(k) for k in ("mime", "sha1", "bytes")}
+                              for r in (getattr(ret, "images", None) or [])],
+                      err="" if ret.ok else str(ret.content)[:200])
+        return ret
 
     def _gate_and_dispatch(self, name, args_raw):
         """M2 权限门: 过门才执行; 拒绝不是异常 —— 拒绝消息作为 error ToolRet 回喂模型自纠."""

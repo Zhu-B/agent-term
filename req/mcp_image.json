@@ -1,0 +1,10 @@
+{
+  "servers": [
+    {
+      "name": "imgmcp",
+      "cmd": ["python", "__BASE__/req/fake_mcp_image_server.py"],
+      "risk": "read",
+      "timeout": 20
+    }
+  ]
+}

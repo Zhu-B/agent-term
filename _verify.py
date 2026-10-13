@@ -419,17 +419,20 @@ def compact_selfcheck() -> list:
         checks.append(("compact:前置历史够大", n_before >= 5 and c_before >= 2000,
                        "%d条/%d字" % (n_before, c_before)))
 
+        # 系统提示词长度前后各取一次(M16 修: 旧写法拿"压缩后"的新提示词去减"压缩前"的
+        # 旧总量 —— 两边基准不一致: 压缩前系统词="verify"(6字), 压缩后=真实装配(含
+        # BASE_RULES/环境块) 两千多字, 相减后 conv_before 随提示词变长而塌(实测 397→177),
+        # 提示词加一行就误报"对话没变小". 基准必须同源: before 用 before 时刻的, after 用
+        # after 时刻的)
+        sp_before = len(loop.messages[0].get("content") or "") if loop.messages else 0
         stats, err = at_mod.do_compact(fp, loop, sess, bus, sb, build_registry(), None)
         if stats is None:
             checks.append(("compact:执行", False, err))
             return checks
         bn, bc = stats["before"]
         an, ac = stats["after"]
-        # 治本(2026-10-13, 历过 0.5→0.6→0.65 三次被提示词增行顶破): 剔除系统提示词
-        # 这个固定基底, 只比"对话部分"—— 断言本意是"压完对话确实大幅变小",
-        # 不该随 BASE_RULES 长度漂移
-        sp_len = len(loop.messages[0].get("content") or "") if loop.messages else 0
-        conv_before, conv_after = max(bc - sp_len, 1), ac - sp_len
+        sp_after = len(loop.messages[0].get("content") or "") if loop.messages else 0
+        conv_before, conv_after = max(bc - sp_before, 1), max(ac - sp_after, 1)
         checks.append(("compact:消息与字符大降",
                        an <= 2 and conv_after < conv_before * 0.5,
                        "%d/%d → %d/%d (对话 %d→%d)"
@@ -2143,6 +2146,41 @@ def secret_guard_selfcheck() -> list:
     return checks
 
 
+def kb_selfcheck() -> list:
+    """问题库(kb): README 链接可达/条目齐 + 速查索引不悬空 + 提示词接入.
+    机械保证 agent 按「扩充协议」沉淀时索引与条目文件同步(新增条目别忘补索引)."""
+    import re
+    import prompts as prompts_mod
+    checks = []
+    kb = os.path.join(BASE, "kb")
+    idx = os.path.join(kb, "README.md")
+    if not os.path.isfile(idx):
+        checks.append(("kb:README 存在", False, idx))
+        return checks
+    with open(idx, encoding="utf-8") as f:
+        txt = f.read()
+    links = re.findall(r"\]\(([a-z0-9\-]+\.md)\)", txt)
+    defined, missing = set(), []
+    for fn in links:
+        p = os.path.join(kb, fn)
+        if not os.path.isfile(p):
+            missing.append(fn)
+            continue
+        with open(p, encoding="utf-8") as f:
+            defined |= set(re.findall(r"^### ([A-G]\d+)\b", f.read(), re.M))
+    checks.append(("kb:类型文件齐(README 链接可达)且条目>=40",
+                   not missing and len(defined) >= 40,
+                   "缺=%s 条目=%d" % (missing, len(defined))))
+    dangling = sorted(set(re.findall(r"\b([A-G]\d+)\b", txt)) - defined)
+    checks.append(("kb:速查索引不悬空(引用的编号都有条目)", not dangling,
+                   "悬空=%s" % dangling[:10]))
+    sp = prompts_mod.build_sysprompt(BASE, registry=None)
+    checks.append(("kb:提示词接入(BASE_RULES 行为条 + 环境块路径)",
+                   "问题库" in prompts_mod.BASE_RULES and "kb" in sp
+                   and "README" in sp, ""))
+    return checks
+
+
 # ------ Main ------
 def main(argv):
     update = "--update-golden" in argv
@@ -2315,6 +2353,12 @@ def main(argv):
 
     print("== 存储守卫/key 探测自检 (M15) ==")
     for name, ok, detail in secret_guard_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 问题库(kb)自检 ==")
+    for name, ok, detail in kb_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

@@ -132,7 +132,11 @@ class McpClient:
         if not notify:
             payload["id"] = mid
         try:
-            self.proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            # ensure_ascii=True: 非 ASCII 全转 \uXXXX 转义 —— 纯 ASCII 字节在任何
+            # 编码假定的对端都解出同一结果(中文 Windows 起的 python server 若没
+            # reconfigure stdin, 默认按 GBK+surrogateescape 读 UTF-8 字节 → 乱码
+            # 甚至 UnicodeEncodeError 崩掉整条通道, _verify spawn:MCP 实锤过).
+            self.proc.stdin.write((json.dumps(payload, ensure_ascii=True) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except Exception as ex:
             self.last_error = "write failed: %s" % ex

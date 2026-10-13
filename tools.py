@@ -932,7 +932,8 @@ ASK_USER = {
 
 
 # ------ Tool: platform(直控 agent-term 自身界面; M13.2) ------
-_PLATFORM_PAGES = ("chat", "models", "memlib", "factory", "voice", "custom", "settings")
+_PLATFORM_PAGES = ("chat", "models", "memlib", "factory", "voice", "custom",
+                   "rollback", "settings")
 
 
 def run_platform(args, ctx):
@@ -986,8 +987,8 @@ PLATFORM = {
             "action": {"type": "string", "enum": ["goto", "gen_pipeline"]},
             "page": {"type": "string", "enum": list(_PLATFORM_PAGES),
                      "description": "goto 必填: chat=会话 / models=模型 / memlib=忆库 / "
-                                    "factory=组装厂 / voice=语音转文字 / custom=客制化与回滚 / "
-                                    "settings=设置"},
+                                    "factory=组装厂 / voice=语音转文字 / custom=客制化 / "
+                                    "rollback=回滚 / settings=设置"},
             "prompt": {"type": "string",
                        "description": "gen_pipeline 必填: 想要什么样的流水线(一句话描述)"},
             "model": {"type": "string",

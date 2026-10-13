@@ -7,6 +7,10 @@ import json
 import sys
 
 sys.stdout.reconfigure(encoding="utf-8")
+# stdin 同 reconfigure: Windows 下 python 默认按 ANSI 码页(中文机=GBK)+surrogateescape
+# 解码 stdin, 对端按协议写的 UTF-8 字节会变成半截代理字符 → 回写时炸掉整个 server.
+# errors=replace: 垃圾字节退化成 U+FFFD, 后面 json 解析失败跳过行, server 不死.
+sys.stdin.reconfigure(encoding="utf-8", errors="replace")
 
 TOOLS = [{"name": "echo", "description": "回声: 原样带上文本, 前缀 echo:mcp-ok",
           "inputSchema": {"type": "object",

@@ -10,11 +10,11 @@ FakeProvider(/models 打桩) 驱动五段:
      序号 (1)(2) 追踪)→备注/专用 key(同模型多 api)→设默认(全程备份/恢复
      models.json 与 settings.json)
   6. 记忆卡(M9): 新建→列显→点卡注入(打桩确认)→已读样式→memory_read 事件同源
-  8. M11 语音/设置: 导航底部组(语音转文字/客制化/设置三件贴底)+两页配置往返+聊天窗🎤
+  8. M11 语音/设置: 导航底部组(语音转文字/客制化/回滚/设置四件贴底)+两页配置往返+聊天窗🎤
      (录音/转写/Win+H 全打桩 —— 冒烟不真录不联网不弹系统键)
   9. M11.1 智能组装(组装厂底部抽屉): 手柄开合/上拉调高 + 生成(打桩)→放进画布
-  10. M12a 客制化与回滚: 建版/列表/选中diff/回滚(临时 WATCH_BASE, 不碰真仓库)
-  11. M12b 客制化 agent: 需求→改软件全链(FakeProvider 剧本: 可改文件真落盘/
+  10. M12a 回滚页: 建版/列表/选中diff/回滚(临时 WATCH_BASE, 不碰真仓库)
+  11. M12b 客制化页 agent: 需求→改软件全链(FakeProvider 剧本: 可改文件真落盘/
      受保护 write 硬拒/bash 绕道收工自动还原/agent 选择器默认与切换回退;
      临时 WATCH_BASE, 不碰真仓库)
 """
@@ -338,9 +338,9 @@ def main():
 
         pump5()
         assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
-        # 导航: 顶部四模块 + 底部组(M11 语音转文字/设置, M12b 客制化移入居中)
+        # 导航: 顶部四模块 + 底部组(语音转文字/客制化/回滚/设置, M12b 起客制化与回滚拆开)
         if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "custom",
-                                   "voice", "settings"}:
+                                   "rollback", "voice", "settings"}:
             print("PANEL SMOKE FAIL(5) 导航模块缺失: %r" % sorted(shell.nav_btns))
             return 1
         shell.show("factory")
@@ -775,8 +775,9 @@ def main():
             print("PANEL SMOKE FAIL(6) memory_write 未落盘: %r" % wret.content[:80])
             return 1
         texts = walk6(panel3._memlist.inner, [])
-        if not any(t == "agent卡C" for t in texts):
-            print("PANEL SMOKE FAIL(6) 存卡后卡列未热刷: %r" % texts)
+        # M15.1(用户反馈): 本窗生成的卡 = agent 已知内容 → 直接以"✓ 已读"样式呈现
+        if not any(t == "✓ agent卡C" for t in texts):
+            print("PANEL SMOKE FAIL(6) 存卡后卡列未热刷(且应标已读): %r" % texts)
             return 1
         if "🗂 已存记忆卡 · agent卡C" not in panel3.chat.get("1.0", "end"):
             print("PANEL SMOKE FAIL(6) 聊天流无存卡提示")
@@ -1064,11 +1065,12 @@ def main():
         if shell8.current != "memlib":
             print("PANEL SMOKE FAIL(8) 启动页偏好未生效: %s" % shell8.current)
             return 1
-        # 8a) 底部组贴底(M12b 起三件): 设置最下, 客制化居中, 语音转文字在上
+        # 8a) 底部组贴底(四件): 设置最下, 回滚次之, 客制化再次之, 语音转文字在上
         ys8 = {k: b.winfo_rooty() for k, b in shell8.nav_btns.items()}
         if ys8["settings"] != max(ys8.values()) or \
-                ys8["custom"] != sorted(ys8.values())[-2] or \
-                ys8["voice"] != sorted(ys8.values())[-3]:
+                ys8["rollback"] != sorted(ys8.values())[-2] or \
+                ys8["custom"] != sorted(ys8.values())[-3] or \
+                ys8["voice"] != sorted(ys8.values())[-4]:
             print("PANEL SMOKE FAIL(8) 底部组没贴底: %r" % ys8)
             return 1
         # 8b) 设置页: 点选即存(启动页/自动记忆两节)
@@ -1139,10 +1141,33 @@ def main():
         if not isinstance(vp, fe.VoicePanel) or vp._eng != "system":
             print("PANEL SMOKE FAIL(8) 语音页/默认引擎异常: %r" % getattr(vp, "_eng", None))
             return 1
+        # 8c-1) 表单输入框必须真可见(_mk_ent 曾从不 pack → 行在框不在, "没有输入方式")
+        click8(shell8.frames["voice"], "智谱 glm-asr").invoke()
+        pump8(5)
+        if (vp.ent_base.winfo_ismapped() != 1 or vp.ent_model.winfo_ismapped() != 1
+                or vp.ent_base.get() != v8.ZHIPU_ASR_BASE):
+            print("PANEL SMOKE FAIL(8) 智谱表单输入框不可见/未预填: base=%r mapped=%r/%r"
+                  % (vp.ent_base.get(), vp.ent_base.winfo_ismapped(),
+                     vp.ent_model.winfo_ismapped()))
+            return 1
         click8(shell8.frames["voice"], "自定义接口").invoke()
         pump8(5)
-        if vp._eng != "custom" or vp.ent_base.master.winfo_manager() != "pack":
+        if (vp._eng != "custom" or vp.ent_base.master.winfo_manager() != "pack"
+                or vp.ent_key.winfo_ismapped() != 1):
             print("PANEL SMOKE FAIL(8) 自定义引擎表单未现身")
+            return 1
+        # 8c-2) 「聊天窗识别后」开关已撤(M15.2): 控件和属性都不许在
+        texts8 = []
+        stack8 = [shell8.frames["voice"]]
+        while stack8:
+            w = stack8.pop()
+            try:
+                texts8.append(str(w.cget("text")))
+            except Exception:
+                pass
+            stack8.extend(w.winfo_children())
+        if hasattr(vp, "_as_btns") or any("聊天窗识别后" in t for t in texts8):
+            print("PANEL SMOKE FAIL(8) 「聊天窗识别后」开关仍在")
             return 1
         vp._clear_hint(vp.ent_base)
         vp.ent_base.delete(0, "end")
@@ -1494,7 +1519,7 @@ def main():
         args10 = ap8.Namespace(cwd=BASE, yes=False, provider=None, model=None,
                                effort=None, temperature=None, top_p=None,
                                max_tokens=None, knob=None, resume=False,
-                               page="custom")
+                               page="rollback")
         shell10 = fe.AppShell(root10, prov10, args10)
 
         def pump10(n=25):
@@ -1504,12 +1529,12 @@ def main():
                 time.sleep(0.03)
 
         pump10()
-        p10 = shell10.frames["custom"].panel
+        p10 = shell10.frames["rollback"].panel
         if not isinstance(p10, fe.VersionPanel):
-            print("PANEL SMOKE FAIL(10) 客制化与回滚未挂 VersionPanel")
+            print("PANEL SMOKE FAIL(10) 回滚页未挂 VersionPanel")
             return 1
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if not any("还没有版本" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 空态提示缺")
             return 1
@@ -1542,13 +1567,13 @@ def main():
             err10b = str(ex)
         pump10(10)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if err10b or not any("冒烟首版" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 建版对话框真点路: err=%r" % err10b)
             return 1
         pump10(10)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if not any("v0001" in str(t) for t in texts10) or                 not any("初始快照 2 文件" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 首版没进列表: %r" % texts10[:10])
             return 1
@@ -1559,14 +1584,14 @@ def main():
         p10._do_create("冒烟二版")
         pump10(10)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if not any("改 1 文件 (+2 −1)" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 二版统计没显示: %r" % texts10[:10])
             return 1
         p10._select("v0002")
         pump10(10)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         diff_body = p10.diff_txt.get("1.0", "end")     # Text 内容 walk 拿不到, 直摸
         if "+x = 2" not in diff_body or "-x = 1" not in diff_body:
             print("PANEL SMOKE FAIL(10) diff 面板内容缺: %r" % diff_body[:80])
@@ -1579,7 +1604,7 @@ def main():
         p10._do_create("稳定测试")
         pump10(10)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if not any("标记版 · 内容与上版一致" in str(t) for t in texts10) or \
                 not any("v0003" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 标记版没建/没显示: %r" % texts10[:12])
@@ -1600,7 +1625,7 @@ def main():
         p10._select("v0001")
         pump10(6)
         texts10 = []
-        walk6(shell10.frames["custom"], texts10)
+        walk6(shell10.frames["rollback"], texts10)
         if not any("删除此版本" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 删除按钮缺: %r" % texts10[:12])
             return 1
@@ -1685,7 +1710,7 @@ def main():
             {"content": "已按需求改完"},
         ])
         holder11 = tk.Frame(root11)
-        p11 = fe.VersionPanel(holder11, provider=fp11, cwd=base11)
+        p11 = fe.CustomizePanel(holder11, provider=fp11, cwd=base11)
 
         def pump11(n=25):
             for _ in range(n):
@@ -1731,11 +1756,8 @@ def main():
             print("PANEL SMOKE FAIL(11) 版本账不对: %r"
                   % [(v["id"], v["source"], v["nchg"]) for v in vs11.values()])
             return 1
-        texts11 = []
-        walk6(holder11, texts11)
-        if not any("v0002" in str(t) for t in texts11):
-            print("PANEL SMOKE FAIL(11) 版本列表未刷新: %r" % texts11[:12])
-            return 1
+        # 客制化页不再内嵌版本列表 —— 入档正确性由上方版本账(v0001/v0002 来源)把关;
+        # 收工状态行应显示 ✓
         if not str(p11.cmsg.cget("text")).startswith("✓"):
             print("PANEL SMOKE FAIL(11) 状态行不对: %s" % p11.cmsg.cget("text"))
             return 1
@@ -1777,7 +1799,7 @@ def main():
                 return self.p1
         stub = _ShellStub()
         holder11b = tk.Frame(root11)
-        pb = fe.VersionPanel(holder11b, shell=stub)
+        pb = fe.CustomizePanel(holder11b, shell=stub)
         pump11(5)
         if pb.agent_var.get() != "fake/fake-model":
             print("PANEL SMOKE FAIL(11b) 默认 agent 不对: %r" % pb.agent_var.get())
@@ -2062,10 +2084,15 @@ def main():
         while pan14.busy and time.time() - t0 < 10:
             root14.update(); time.sleep(0.03)
         raw_audit = open(audit14, encoding="utf-8").read() if os.path.exists(audit14) else ""
-        if (len(raw_audit) <= size_before
-                or full14 in raw_audit                     # 原始 key 绝不落痕
-                or pm14.mask_key(full14) not in raw_audit):  # 掩码形态落痕
-            print("PANEL SMOKE FAIL(14) key门留痕: %s" % raw_audit[-200:])
+        last_line = raw_audit.strip().splitlines()[-1] if raw_audit.strip() else ""
+        try:
+            rec14 = json.loads(last_line)
+        except Exception:
+            rec14 = {}
+        if (not rec14.get("sha1") or not rec14.get("masked")
+                or full14 in raw_audit                     # 原始 key 绝不落痕(全文件)
+                or pm14.mask_key(full14) not in last_line):  # 掩码形态落痕(末行)
+            print("PANEL SMOKE FAIL(14) key门留痕: %s" % last_line[-200:])
             return 1
         scripted14[:] = []
         n_calls_before = len(calls14)
@@ -2084,7 +2111,129 @@ def main():
             except OSError:
                 pass
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门)")
+    # ---- 15) M15.1 用户反馈三件: ①记忆卡生成即标已读(左栏 ✓ 样式) ②busy 中弹卡
+    #          状态栏"等你确认"、答完回"工作中" ③长任务自动继续(≤3 连/发话清零/可关) ----
+    root15 = tk.Tk()
+    root15.withdraw()
+
+    def pump15(pan, timeout=25):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            root15.update()
+            time.sleep(0.02)
+            if not pan.busy:
+                root15.update()          # 自动继续会在收工瞬间再起一轮: 多等一帧确认
+                time.sleep(0.05)
+                root15.update()
+                if not pan.busy:
+                    return True
+        return False
+
+    try:
+        # ① 记忆卡生成 → 本窗直接标已读
+        app15 = AgentApp(_verify.FakeProvider([]), cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        pan15 = fe.SessionPanel(tk.Frame(root15), app15)
+        app15.subscribe(pan15.sink)
+        pan15.sink({"seq": 1, "type": "memory_write",
+                    "data": {"title": "冒烟生成卡X", "overwritten": False}})
+        for _ in range(14):              # 无 busy 时 pump15 会秒退 —— 必须等 drain(120ms)
+            root15.update()
+            time.sleep(0.03)
+        if "冒烟生成卡X" not in pan15._read_cards:
+            print("PANEL SMOKE FAIL(15) 生成卡未标已读: %r" % pan15._read_cards)
+            return 1
+
+        # ② busy 中弹卡 → 状态栏"等你确认"; 答完立刻回"工作中"(随后收工)
+        fp15a = _verify.FakeProvider([
+            {"content": "", "tool_calls": [{"id": "q1", "type": "function",
+                "function": {"name": "ask_user", "arguments": json.dumps(
+                    {"question": "选哪个?", "header": "选择",
+                     "options": [{"label": "甲"}, {"label": "乙"}]},
+                    ensure_ascii=False)}}]},
+            {"content": "接着干"}])
+        app15a = AgentApp(fp15a, cwd=BASE, quiet=True,
+                          perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        pan15a = fe.SessionPanel(tk.Frame(root15), app15a)
+        app15a.subscribe(pan15a.sink)
+        app15a.loop.ctx.ask_user = pan15a.ask_user
+        pan15a.input.insert("1.0", "问一下")
+        pan15a.on_send()
+        card15 = None
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            root15.update()
+            time.sleep(0.03)
+            card15 = getattr(pan15a, "_last_ask_card", None)
+            if card15 is not None:
+                break
+        if card15 is None:
+            print("PANEL SMOKE FAIL(15) ask 卡未出现")
+            return 1
+        if "等你确认" not in str(pan15a.status.cget("text")):
+            print("PANEL SMOKE FAIL(15) 弹卡状态栏: %s" % pan15a.status.cget("text"))
+            return 1
+        card15._finish({"label": "甲"})
+        if "工作中" not in str(pan15a.status.cget("text")):
+            print("PANEL SMOKE FAIL(15) 答卡后状态未回: %s" % pan15a.status.cget("text"))
+            return 1
+        pump15(pan15a, 10)
+
+        # ③ 自动继续: 连问 4 轮 → 自动 3 次后停下等用户; 用户发话清零后又自动
+        ask_msg = {"content": "第一步完了, 要继续吗?"}
+        fp15 = _verify.FakeProvider([dict(ask_msg), dict(ask_msg), dict(ask_msg),
+                                     dict(ask_msg), dict(ask_msg),
+                                     {"content": "收工了"}])
+        app15b = AgentApp(fp15, cwd=BASE, quiet=True,
+                          perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        pan15b = fe.SessionPanel(tk.Frame(root15), app15b)
+        app15b.subscribe(pan15b.sink)
+        pan15b.input.insert("1.0", "跑个长任务")
+        pan15b.on_send()
+        if not pump15(pan15b, 30):
+            print("PANEL SMOKE FAIL(15) 自动继续没停下(busy 挂着)")
+            return 1
+        body15 = pan15b.chat.get("1.0", "end")
+        if ("自动继续(1/3)" not in body15 or "自动继续(3/3)" not in body15
+                or "已自动继续 3 次" not in body15 or pan15b._auto_streak != 4):
+            print("PANEL SMOKE FAIL(15) 自动继续上限: streak=%d" % pan15b._auto_streak)
+            return 1
+        pan15b.input.insert("1.0", "再来一轮")
+        pan15b.on_send()
+        if not pump15(pan15b, 20) or pan15b._auto_streak != 1:
+            print("PANEL SMOKE FAIL(15) 用户发话未清零: streak=%d"
+                  % pan15b._auto_streak)
+            return 1
+
+        # 设置关 → 不再自动(测后还原)
+        import provider as pm15
+        old_ac = (pm15.load_settings().get("chat") or {}).get("auto_continue", True)
+        s15 = pm15.load_settings()
+        s15.setdefault("chat", {})["auto_continue"] = False
+        pm15.save_settings(s15)
+        fp15c = _verify.FakeProvider([dict(ask_msg)])
+        app15c = AgentApp(fp15c, cwd=BASE, quiet=True,
+                          perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+        pan15c = fe.SessionPanel(tk.Frame(root15), app15c)
+        app15c.subscribe(pan15c.sink)
+        pan15c.input.insert("1.0", "关着跑")
+        pan15c.on_send()
+        pump15(pan15c, 15)
+        body15c = pan15c.chat.get("1.0", "end")
+        s15 = pm15.load_settings()                       # 还原设置
+        if old_ac:
+            (s15.setdefault("chat", {})).pop("auto_continue", None)
+        else:
+            s15.setdefault("chat", {})["auto_continue"] = False
+        pm15.save_settings(s15)
+        if "自动继续" in body15c or pan15c._auto_streak != 0:
+            print("PANEL SMOKE FAIL(15) 设置关后仍自动: streak=%d"
+                  % pan15c._auto_streak)
+            return 1
+    finally:
+        root15.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读)")
     return 0
 
 

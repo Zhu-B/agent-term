@@ -3186,8 +3186,9 @@ class VersionPanel:
         ent.focus_set()
 
         def save():
-            box.destroy()
-            self._do_create(ent.get().strip())
+            note = ent.get().strip()   # 先取值再关框: 关框会连 Entry 一起销毁,
+            box.destroy()              # 先 destroy 再 get = TclError(同事 Mac 实测踩)
+            self._do_create(note)
 
         row = tk.Frame(box, bg=C["bg"])
         row.pack(anchor="e")

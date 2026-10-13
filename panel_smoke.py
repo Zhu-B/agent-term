@@ -1512,7 +1512,39 @@ def main():
         if not any("还没有版本" in str(t) for t in texts10):
             print("PANEL SMOKE FAIL(10) 空态提示缺")
             return 1
-        p10._do_create("冒烟首版")               # 建版(测试直调, 备注框同路)
+        # 建版入口真路(同事 Mac 实锤: save() 曾先关框再读 Entry → TclError; 直调
+        # _do_create 覆盖不到入口): 开对话框 → 填备注 → 真点「建立」
+        p10._create_dialog()
+        pump10(3)
+        dlg10 = next((w for w in p10.parent.winfo_children()
+                      if isinstance(w, tk.Toplevel)), None)
+        ent10 = btn10 = None
+        if dlg10 is not None:
+            stack10 = [dlg10]
+            while stack10:
+                w = stack10.pop()
+                stack10.extend(w.winfo_children())
+                if isinstance(w, tk.Entry) and ent10 is None:
+                    ent10 = w
+                elif isinstance(w, tk.Button) and str(w.cget("text")) == "建立" \
+                        and btn10 is None:
+                    btn10 = w
+        if ent10 is None or btn10 is None:
+            print("PANEL SMOKE FAIL(10) 建版对话框控件没找齐: ent=%s btn=%s"
+                  % (ent10, btn10))
+            return 1
+        ent10.insert(0, "冒烟首版")
+        try:
+            btn10.invoke()
+            err10b = ""
+        except tk.TclError as ex:             # 修复前这里必红(invalid command name)
+            err10b = str(ex)
+        pump10(10)
+        texts10 = []
+        walk6(shell10.frames["custom"], texts10)
+        if err10b or not any("冒烟首版" in str(t) for t in texts10):
+            print("PANEL SMOKE FAIL(10) 建版对话框真点路: err=%r" % err10b)
+            return 1
         pump10(10)
         texts10 = []
         walk6(shell10.frames["custom"], texts10)

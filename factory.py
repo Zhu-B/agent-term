@@ -1281,22 +1281,27 @@ class FactoryEditor(tk.Frame):
         self.status = tk.Label(head, text="", bg=C["bg"], fg=C["green"], font=F(9))
         self.status.pack(side="right", padx=8)
 
+        # 节点按钮与 agent 条分两排(2026-10-15 用户拍板"给agent换个行"):
+        # 六颗＋按钮原先和 agent chips 同排, 把 AgentBar 的可用宽吃掉大半,
+        # chips 折得太碎 —— 按钮一排管"造节点", agent 一排管"选脑子".
+        tools = tk.Frame(self, bg=C["bg"])
+        tools.pack(fill="x", padx=24, pady=(6, 0))
+        # 输入/输出接口块: 流水线的起点文本与结果汇点; M20 图示四类(流程图用)
+        mk_btn(tools, "＋ 输入", self._add_input_node).pack(side="left", padx=(0, 6))
+        mk_btn(tools, "＋ 输出", self._add_output_node).pack(side="left", padx=(0, 6))
+        mk_btn(tools, "＋ 决策", lambda: self._add_diagram_node("decision")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(tools, "＋ 存储", lambda: self._add_diagram_node("store")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(tools, "＋ 事件", lambda: self._add_diagram_node("event")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(tools, "＋ 注释", lambda: self._add_diagram_node("note")
+               ).pack(side="left", padx=(0, 14))
         # 激活 agent 条 = 通用件 AgentBar(与前端会话页共用; 换行/折叠/像素
-        # 可见性一脉), lead = ＋输入/＋输出/标签
+        # 可见性一脉), lead = 标签
         bar = self.bar = AgentBar(self, self.agents_fn, self._add_agent_node,
                                   C, F)
-        bar.pack(fill="x", padx=24, pady=(6, 2))
-        # 输入/输出接口块: 流水线的起点文本与结果汇点; M20 图示四类(流程图用)
-        mk_btn(bar, "＋ 输入", self._add_input_node).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 输出", self._add_output_node).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 决策", lambda: self._add_diagram_node("decision")
-               ).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 存储", lambda: self._add_diagram_node("store")
-               ).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 事件", lambda: self._add_diagram_node("event")
-               ).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 注释", lambda: self._add_diagram_node("note")
-               ).pack(side="left", padx=(0, 14))
+        bar.pack(fill="x", padx=24, pady=(2, 2))
         tk.Label(bar, text="激活的 agent", bg=C["bg"], fg=C["dim"],
                  font=F(9)).pack(side="left", padx=(0, 8))
         bar.reflow()                     # lead 摆完再排一遍(avail 扣掉 lead)

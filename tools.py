@@ -38,7 +38,7 @@ class ToolCtx:
     def __init__(self, cwd, bus=None, abort=None, session=None, perms=None,
                  ask_user=None, platform=None, memory_overwrite=None,
                  spawn=None, sub=False, sub_provider_fn=None, sub_models=None,
-                 sub_allow_other=None, image_gen=None):
+                 sub_allow_other=None, image_gen=None, hooks=None):
         self.cwd = cwd
         self.bus = bus
         self.abort = abort
@@ -57,6 +57,7 @@ class ToolCtx:
                                        # 拒(回喂原因); 开时由模型自己按任务挑
         self.image_gen = image_gen   # M15: loop 注入绑方法 (prompt,image,model)->ToolRet;
                                      # None=本环境没配画图档(工具层报错指路)
+        self.hooks = hooks   # M26: {pre_tool,post_tool} 快照(bg 工具的 run 门复用)
         self.todos = []   # M5: todo 工具的会话内任务清单状态
 
 
@@ -931,9 +932,70 @@ ASK_USER = {
 }
 
 
+# ------ Tool: plan_submit(M24 计划模式: 计划提交审批) ------
+
+def run_plan_submit(args, ctx):
+    """计划模式(M24)的收口: 把完整计划提交用户审批. 复用 ask_user 的卡与桥
+    (三选项 + 计划全文进 preview); 批准/取消就地翻 ctx.perms.mode —— 计划本体
+    在工具调用参数里, 模型自己可见, 不再额外注入消息."""
+    plan = str(args.get("plan") or "").strip()
+    if not plan:
+        return ToolRet(False, "plan_submit: 缺 plan(完整计划: 目标/步骤/涉及文件/风险)")
+    if len(plan) > 20000:
+        plan = plan[:20000] + "\n…(超长截断)"
+    options = [{**o, "preview": plan} for o in (
+        {"label": "批准执行", "description": "退出计划模式, 按计划开工"},
+        {"label": "继续完善", "description": "留在计划模式, 按备注改计划再提交"},
+        {"label": "取消", "description": "退出计划模式, 本任务不做"},
+    )]
+    ans = _ask_via_ui(ctx, "计划已提交, 请审批(全文见预览)", "计划审批", options)
+    if ans is None:
+        return ToolRet(False, "当前环境没有审批界面(REPL/批跑/无头) —— 计划模式只在"
+                              "图形聊天窗可用; 请直接用文字向用户陈述计划.")
+
+    def set_mode(m):
+        if getattr(ctx, "perms", None) is not None:
+            ctx.perms.mode = m
+
+    if ans["skipped"]:
+        return ToolRet(True, "用户跳过了审批 —— 保持计划模式, 用文字向用户简述计划"
+                             "要点等明确答复, 不要自行开工.")
+    if ans["custom"]:
+        return ToolRet(True, "用户批复(未点选项): %s —— 保持计划模式, 按批复修改后"
+                             "重新调 plan_submit 提交." % ans["custom"])
+    if ans["label"] == "批准执行":
+        set_mode("normal")
+        return ToolRet(True, "计划已批准, 已退出计划模式 —— 按计划逐步执行(全文就在你"
+                             "刚才的调用参数里), 做完收尾汇报.")
+    if ans["label"] == "取消":
+        set_mode("normal")
+        return ToolRet(True, "用户取消并退出计划模式 —— 本任务到此为止, 简短确认后等"
+                             "用户新指示.")
+    return ToolRet(True, "用户要求继续完善(备注: %s) —— 仍处计划模式, 修改计划后重新"
+                         "调 plan_submit." % (ans["label"] or ""))
+
+
+PLAN_SUBMIT = {
+    "name": "plan_submit",
+    "description": ("计划模式(用户在聊天窗开「计划」胶囊)的收口: 先用只读工具调研, 把完整计划"
+                    "(目标/步骤/涉及文件/风险)通过本工具提交, 用户在卡片上审批 —— 批准后自动"
+                    "退出计划模式开工. 计划模式里写/执行类会被拒, 这是设计不是故障; 别在非"
+                    "计划模式下调用."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "plan": {"type": "string", "description": "完整计划文本"},
+        },
+        "required": ["plan"],
+    },
+    "risk": "read",   # 纯交互; 等待由 UI 侧可中断
+    "run": run_plan_submit,
+}
+
+
 # ------ Tool: platform(直控 agent-term 自身界面; M13.2) ------
-_PLATFORM_PAGES = ("chat", "models", "memlib", "factory", "voice", "custom",
-                   "rollback", "settings")
+_PLATFORM_PAGES = ("chat", "models", "memlib", "factory", "skills", "ledger",
+                   "voice", "custom", "rollback", "settings")
 
 
 def run_platform(args, ctx):
@@ -987,8 +1049,9 @@ PLATFORM = {
             "action": {"type": "string", "enum": ["goto", "gen_pipeline"]},
             "page": {"type": "string", "enum": list(_PLATFORM_PAGES),
                      "description": "goto 必填: chat=会话 / models=模型 / memlib=忆库 / "
-                                    "factory=组装厂 / voice=语音转文字 / custom=客制化 / "
-                                    "rollback=回滚 / settings=设置"},
+                                    "factory=组装厂 / skills=技能 / ledger=账本 / "
+                                    "voice=语音转文字 / custom=客制化 / rollback=回滚 / "
+                                    "settings=设置"},
             "prompt": {"type": "string",
                        "description": "gen_pipeline 必填: 想要什么样的流水线(一句话描述)"},
             "model": {"type": "string",
@@ -1016,7 +1079,19 @@ def run_spawn(args, ctx):
         return ToolRet(False, "spawn: 缺 prompt(要给分身派什么活?)")
     label = re.sub(r"\s+", " ", str(args.get("label") or "")).strip()[:SUB_LABEL_CAP]
     model = str(args.get("model") or "").strip()
-    return ctx.spawn(prompt, label, model)
+    agent_type = str(args.get("agent_type") or "").strip() or "general"
+    if agent_type not in ("general", "explore"):
+        return ToolRet(False, "spawn: agent_type 只认 general(全能)/explore(只读探查), "
+                              "收到 %r" % agent_type)
+    inherit = args.get("inherit")
+    inherit = 0 if inherit is None else inherit
+    try:
+        inherit = int(inherit)
+    except (TypeError, ValueError):
+        return ToolRet(False, "spawn: inherit 要是 0~40 的整数(带给分身的最近对话条数)")
+    if not (0 <= inherit <= 40):
+        return ToolRet(False, "spawn: inherit 范围 0~40")
+    return ctx.spawn(prompt, label, model, agent_type=agent_type, inherit=inherit)
 
 
 SPAWN = {
@@ -1037,6 +1112,12 @@ SPAWN = {
                       "description": "可选: 给分身挑个别的可调用 agent(家/型号, 如 "
                                      "glm/glm-5.2; 粗活可以派更划算的档); 默认=当前模型; "
                                      "需用户先在设置里允许「分身用非当前模型」; 仅前端聊天窗支持"},
+            "agent_type": {"type": "string",
+                           "description": "可选: general=全能(默认) / explore=只读探查"
+                          "(没有 write/edit, 只调研取证 —— 搜代码/读文件/查网页类任务)"},
+            "inherit": {"type": "integer",
+                        "description": "可选: 带主对话最近 N 条(user/assistant)给分身当"
+                                       "背景(0=不带, 默认; 一般不需要, 任务写自包含即可)"},
         },
         "required": ["prompt"],
     },
@@ -1086,9 +1167,573 @@ IMAGE_GEN = {
 }
 
 
+# ------ Tool: skill(M17 技能包) ------
+def run_skill(args, ctx):
+    """技能包(打包好的操作手册): list=列名字+一句描述+来源; load=读全文注入上下文
+    (发 skill_read 事件落 trace). 只读免权限门; 技能是静态规程不是隐私数据, 不弹确认
+    (与记忆卡不同)."""
+    import skills as skills_mod
+    action = args.get("action", "list")
+    if action == "list":
+        items = skills_mod.list_skills()
+        if not items:
+            return ToolRet(True, "没有可用技能(仓库 skills/ 与 ~/.agent-term/skills/ "
+                                 "都是空的; 技能页可新建).")
+        lines = ["共 %d 个技能:" % len(items)]
+        for s in items:
+            mark = "〔个人·覆盖仓库版〕" if s["source"] == "user" else ""
+            shadow = "〔仓库同名被个人覆盖〕" if s["shadowed"] else ""
+            lines.append("- %s%s%s: %s" % (s["name"], mark, shadow, s["description"]))
+        return ToolRet(True, "\n".join(lines))
+    if action == "load":
+        name = (args.get("name") or "").strip()
+        body, source = skills_mod.read_skill(name)
+        if not body:
+            cands = [s["name"] for s in skills_mod.list_skills()]
+            return ToolRet(False, "没有这个技能: %r (先 action=list 看清单; 现有: %s)"
+                           % (name, ", ".join(cands) or "无"))
+        if ctx.bus is not None:
+            ctx.bus.emit("skill_read", name=name, source=source)   # trace: 技能消费可回放
+        return ToolRet(True, "【技能·%s】(来源: %s)\n%s" % (name, source, body))
+    return ToolRet(False, "action 只许 list/load, 收到 %r" % action)
+
+
+SKILL = {
+    "name": "skill",
+    "description": ("技能包(打包好的操作手册, 系统提示词「可用技能」清单里列了名字+用途; "
+                    "仓库 skills/ 与个人 ~/.agent-term/skills/ 两层维护, 同名个人技能优先): "
+                    "任务与某项技能对得上时, 先 action=list 看有哪些技能, 再 action=load "
+                    "读全文照着做; 技能正文就是给你的工作规程, 执行仍走现有工具与权限门"),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "load"],
+                       "description": "list=列全部技能(名字+一句描述+来源); load=读指定一份全文"},
+            "name": {"type": "string",
+                     "description": "技能名(action=load 时必填, 见 list 结果)"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",
+    "run": run_skill,
+}
+
+
+# ------ Tool: ledger(M19 分包账本) ------
+def run_ledger(args, ctx):
+    """分包账本(客观账+私有评分): list=最近 N 条; query=按模型/会话过滤; total=按
+    发起者→分身模型聚总(含均分/last, 挑人用). 只读免权限门; 客观项由平台在每笔
+    分身收工时自动落账, 评分由 ledger_score 工具追加."""
+    import ledger as ledger_mod
+    action = args.get("action", "list")
+    if action == "list":
+        rows = ledger_mod.list_entries(
+            limit=int(args.get("limit") or 20),
+            sid=(args.get("sid") or "").strip(),
+            model=(args.get("model") or "").strip())
+        if not rows:
+            return ToolRet(True, "账本是空的(还没有过任何分包记录).")
+        lines = ["最近 %d 笔分包:" % len(rows)]
+        for r in rows:
+            sc = r.get("_score")
+            lines.append("- [id %s] %s · %s → %s(%s) · %s · in %s/out %s · %s%s%s"
+                         % (r.get("id") or "?", ledger_mod.fmt_ts(r.get("ts")),
+                            r.get("parent"), r.get("sub"), r.get("model"),
+                            (r.get("task") or "")[:28],
+                            (r.get("tokens") or {}).get("prompt_tokens", 0),
+                            (r.get("tokens") or {}).get("completion_tokens", 0),
+                            "ok" if r.get("ok") else "FAIL",
+                            (" · 分%s(%s)" % (sc["score"], sc["reason"][:24]))
+                            if sc else "",
+                            (" · " + (r.get("result_head") or "")[:30])
+                            if r.get("result_head") else ""))
+        return ToolRet(True, "\n".join(lines))
+    if action == "query":
+        rows = ledger_mod.list_entries(
+            limit=int(args.get("limit") or 50),
+            sid=(args.get("sid") or "").strip(),
+            model=(args.get("model") or "").strip())
+        if not rows:
+            return ToolRet(True, "没有匹配的分包记录.")
+        lines = ["匹配 %d 笔:" % len(rows)]
+        for r in rows:
+            sc = r.get("_score")
+            lines.append("- [id %s] %s · %s → %s(%s) · %s · 任务: %s · 结论: %s%s"
+                         % (r.get("id") or "?", ledger_mod.fmt_ts(r.get("ts")),
+                            r.get("parent"), r.get("sub"), r.get("model"),
+                            "ok" if r.get("ok") else "FAIL",
+                            (r.get("task") or "")[:40],
+                            (r.get("result_head") or "")[:40],
+                            (" · 分%s: %s" % (sc["score"], sc["reason"][:30]))
+                            if sc else ""))
+        return ToolRet(True, "\n".join(lines))
+    if action == "total":
+        groups = ledger_mod.aggregate()
+        if not groups:
+            return ToolRet(True, "账本是空的.")
+        lines = ["按 发起者→分身模型 聚总(挑人看均分/成功率/tokens):"]
+        for g in groups:
+            sc = (" · 均分%s(评%d次, last %s)" % (
+                g["avg_score"], g["scores_n"], g["last_score"])) \
+                if g["scores_n"] else " · 还没被评过分"
+            lines.append("- %s → %s: %d 笔(ok %d) · in %s/out %s/total %s%s"
+                         % (g["parent"], g["model"], g["calls"], g["ok"],
+                            g["tokens"]["prompt_tokens"],
+                            g["tokens"]["completion_tokens"],
+                            g["tokens"]["total_tokens"], sc))
+        return ToolRet(True, "\n".join(lines))
+    return ToolRet(False, "action 只许 list/query/total, 收到 %r" % action)
+
+
+# ------ Tool: ledger_score(M21 私有评分) ------
+def run_ledger_score(args, ctx):
+    """给一笔分包账追加私有评分(0-10+理由, α染色). 评分只进工具链(挑人用),
+    账本页不显示. 写类: 过权限门."""
+    import ledger as ledger_mod
+    ok, err = ledger_mod.append_score(args.get("id"), args.get("score"),
+                                      args.get("reason") or "")
+    if not ok:
+        return ToolRet(False, err)
+    return ToolRet(True, "已入账: 该笔分包的私有评分 %s/10(理由: %s) —— "
+                         "下次挑人时 ledger total 会看到均分."
+                   % (int(args.get("score")), (args.get("reason") or "").strip()[:40]))
+
+
+LEDGER_SCORE = {
+    "name": "ledger_score",
+    "description": ("给一笔已入账的分包打私有评分(0-10 分 + 一句理由, α染色): "
+                    "先 ledger list 拿到那条账的 id, 再按完成质量/服从度/速度打分. "
+                    "评分只进工具链(下回 ledger total 挑人看均分), 账本页不显示; "
+                    "同一笔可以重复评(以最后一次为准). 只对真实发生的分包评, "
+                    "评完把 id 记进你的汇报里."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "id": {"type": "integer", "description": "要评的那条账的 id(ledger list 里 [id N])"},
+            "score": {"type": "integer", "description": "0-10 整数评分"},
+            "reason": {"type": "string", "description": "一句理由(为什么这个分)"},
+        },
+        "required": ["id", "score", "reason"],
+    },
+    "risk": "write",
+    "run": run_ledger_score,
+}
+
+
+LEDGER = {
+    "name": "ledger",
+    "description": ("分包账本(跨会话的客观账, 平台在每笔分身收工时自动记): "
+                    "action=list 看最近的分包记录(时间/发起者/分身/任务头/tokens/"
+                    "成败/结论头); action=query 按 model 或 sid 过滤; action=total "
+                    "按 发起者→分身模型 聚总笔数与 tokens. 派分身(或流水线节点派)前"
+                    "先查历史账: 哪些模型干过什么、上次结果如何; 账本只有客观项, "
+                    "没有私有评分. 只读, 模型不写账."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["list", "query", "total"],
+                       "description": "list=最近N条; query=按 model/sid 过滤; "
+                                      "total=按模型聚总"},
+            "limit": {"type": "integer",
+                      "description": "最多多少条(默认 list=20, query=50)"},
+            "model": {"type": "string",
+                      "description": "可选: 分身模型子串过滤(如 deepseek)"},
+            "sid": {"type": "string",
+                    "description": "可选: 发起会话 id 子串过滤"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",
+    "run": run_ledger,
+}
+
+
 # ------ Register ------
+# ------ Tool: web(M22 联网; 网络与解析全在 web.py, 这里只做校验与门) ------
+
+def run_web_fetch(args, ctx):
+    import web as web_mod
+    url = args.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return ToolRet(False, "missing 'url' (要抓的网页地址)")
+    try:
+        timeout = float(args["timeout"]) if args.get("timeout") is not None \
+            else web_mod.FETCH_TIMEOUT
+    except (TypeError, ValueError):
+        return ToolRet(False, "timeout 必须是数字(秒)")
+    timeout = max(3.0, min(timeout, 60.0))
+    result = web_mod.fetch(url, timeout=timeout)
+    if result.get("redirect"):
+        return ToolRet(True, "跨站重定向 → %s\n确认可信后, 用该地址重新调用 web_fetch."
+                       % result["redirect"])
+    if not result.get("ok"):
+        return ToolRet(False, "web_fetch 失败: %s" % result.get("error", "未知错误"))
+    head = []
+    if result.get("title"):
+        head.append("# " + result["title"])
+    head.append("URL: %s" % result.get("final_url", url.strip()))
+    head.append("HTTP %s · %d 字节%s" % (
+        result.get("status"), result.get("bytes", 0),
+        " · 已截断" if result.get("truncated") else ""))
+    return ToolRet(True, "\n".join(head) + "\n\n" + (result.get("text") or ""),
+                   truncated=bool(result.get("truncated")))
+
+
+def run_web_search(args, ctx):
+    import web as web_mod
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return ToolRet(False, "missing 'query' (搜索词)")
+    result = web_mod.search(query, args.get("limit") or 8)
+    if not result.get("ok"):
+        return ToolRet(False, "web_search 失败: %s" % result.get("error", "未知错误"))
+    lines = []
+    for i, r in enumerate(result["results"], 1):
+        lines.append("%d. %s\n   %s" % (i, r["title"], r["url"]))
+        if r.get("snippet"):
+            lines.append("   %s" % r["snippet"])
+    return ToolRet(True, "搜索 \"%s\" 的结果:\n\n%s" % (query.strip(), "\n".join(lines)))
+
+
+WEB_FETCH = {
+    "name": "web_fetch",
+    "description": ("抓一个网页并转成纯文本(剥脚本样式, 正文截 12000 字符). 只支持 http/https "
+                    "公网地址; 跨站重定向不自动跟, 会返回新地址回执, 确认可信后用新地址再调一次. "
+                    "适合查文档/读报错页/拉公开数据."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "url": {"type": "string", "description": "网页地址(裸域名自动补 https://)"},
+            "timeout": {"type": "number", "description": "超时秒数, 默认 20, 上限 60"},
+        },
+        "required": ["url"],
+    },
+    "risk": "read",
+    "run": run_web_fetch,
+}
+
+WEB_SEARCH = {
+    "name": "web_search",
+    "description": ("搜网页(DuckDuckGo 后端, 免 key), 返回 标题/链接/摘要. 适合查库用法/搜报错/"
+                    "找官网; 上游限流或改版会如实报错, 换词重试或改用 web_fetch 抓已知地址."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "搜索词"},
+            "limit": {"type": "integer", "description": "返回条数, 默认 8, 上限 10"},
+        },
+        "required": ["query"],
+    },
+    "risk": "read",
+    "run": run_web_search,
+}
+
+
+# ------ Tool: bg(M26 后台任务: 长命令不堵轮) ------
+
+def run_bg(args, ctx):
+    """后台任务. action=run 与 bash 工具过同一道门(权限 exec + pre 钩子) ——
+    后台不等于绕门; 其余 action 只读日志/列表, 免门."""
+    import bgtask as bg
+    action = str(args.get("action") or "").strip()
+    if action == "run":
+        cmd = args.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return ToolRet(False, "bg run: 缺 command(要后台跑的命令)")
+        cmd = cmd.strip()
+        fake_bash = {"name": "bash", "risk": "exec"}
+        if ctx.perms is not None:
+            verdict, by = ctx.perms.decide(fake_bash, {"command": cmd})
+            if ctx.bus is not None:
+                ctx.bus.emit("perm_decision", name="bash",
+                             decision=verdict, allowed_by=by)
+            if verdict != "allow":
+                return ToolRet(False, "权限拒绝(%s): 后台运行未被允许. 不要原样重试, "
+                                      "向用户说明." % by)
+        if getattr(ctx, "hooks", None):
+            import hooks as hooks_mod
+            ok_h, reason, metas = hooks_mod.run_pre(ctx.hooks, "bash",
+                                                    {"command": cmd})
+            for m in metas:
+                if ctx.bus is not None:
+                    ctx.bus.emit("hook_run", phase="pre", **m)
+            if not ok_h:
+                return ToolRet(False, "钩子拒绝(bash): %s —— 不要原样重试." % reason)
+
+        def on_done(tid, rc, seconds):
+            if ctx.bus is not None:
+                ctx.bus.emit("bg_done", id=tid, rc=rc, seconds=seconds,
+                             cmd_head=cmd[:80])
+
+        tid, path, _meta = bg.start(cmd, on_done=on_done)
+        return ToolRet(True, "后台任务已起: %s(日志 %s)\n"
+                      "收工会自动通知; 用 {\"action\":\"output\",\"id\":\"%s\"} 取输出, "
+                      "{\"action\":\"stop\",\"id\":\"%s\"} 停止."
+                      % (tid, path.replace("\\", "/"), tid, tid))
+    if action == "output":
+        tid = str(args.get("id") or "").strip()
+        if not tid:
+            return ToolRet(False, "bg output: 缺 id")
+        if not bg.info(tid):
+            return ToolRet(False, "没有后台任务 %s —— bg action=list 看清单" % tid)
+        text = bg.output(tid)
+        return ToolRet(True, "[%s 输出尾部] %s\n%s"
+                       % (tid, "(还在跑)" if bg.info(tid)["running"] else "(已结束)",
+                          text if text.strip() else "(暂无输出)"))
+    if action == "stop":
+        tid = str(args.get("id") or "").strip()
+        if not tid:
+            return ToolRet(False, "bg stop: 缺 id")
+        return ToolRet(True, "已停 %s" % tid if bg.stop(tid)
+                       else "%s 不存在或已结束, 无需停" % tid)
+    if action == "list":
+        rows = bg.list_tasks()
+        if not rows:
+            return ToolRet(True, "当前没有后台任务")
+        return ToolRet(True, "\n".join(
+            "%s %s rc=%s %ss %s" % (r["id"], "跑着" if r["running"] else "结束",
+                                    r["rc"], r.get("seconds") or "-", r["cmd"][:60])
+            for r in rows))
+    return ToolRet(False, "bg: 未知 action %r —— run / output / stop / list" % action)
+
+
+BG = {
+    "name": "bg",
+    "description": ("后台跑长命令(训练/批处理/长实验), 不占住当前轮: run 立即返回任务号, "
+                    "输出落日志; 任务收工你会收到 bg_done 通知, 之后用 output 取尾部输出, "
+                    "stop 停止, list 看清单. run 与 bash 同一道权限门(不因后台而绕门)."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "run / output / stop / list"},
+            "command": {"type": "string", "description": "action=run: 要后台跑的命令"},
+            "id": {"type": "string", "description": "output/stop: 任务号(bgN)"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",   # 查询类免门; run 在工具内部过 bash 同款 exec 门+钩子
+    "run": run_bg,
+}
+
+
+# ------ Tool: schedule(M27 定时任务) ------
+
+def run_schedule(args, ctx):
+    """定时任务. create/delete 在工具内部过 write 门(同 bg 的内部门套路);
+    到点由前端心跳把 prompt 发进默认聊天窗 —— 那一轮的工具照常过门, 定时不绕门."""
+    import sched as sched_mod
+    action = str(args.get("action") or "").strip()
+    if action == "create":
+        fake = {"name": "schedule", "risk": "write"}
+        if ctx.perms is not None:
+            verdict, by = ctx.perms.decide(
+                fake, {"action": "create", "cron": args.get("cron"),
+                       "prompt": args.get("prompt")})
+            if ctx.bus is not None:
+                ctx.bus.emit("perm_decision", name="schedule",
+                             decision=verdict, allowed_by=by)
+            if verdict != "allow":
+                return ToolRet(False, "权限拒绝(%s): 建定时任务未获允许." % by)
+        entry, err = sched_mod.create(args.get("cron"), args.get("prompt"),
+                                      args.get("label") or "",
+                                      bool(args.get("recurring", True)))
+        if entry is None:
+            return ToolRet(False, "schedule create 失败: %s" % err)
+        nf = sched_mod.next_fire(entry["cron"])
+        return ToolRet(True, "已建定时任务 %s「%s」cron=%s%s\n只在 agent-term 面板开着时"
+                       "触发; 到点把这句发给默认聊天窗: %s"
+                       % (entry["id"], entry["label"], entry["cron"],
+                          (" 下次 %s" % nf if nf else " (366 天内无命中!)"),
+                          entry["prompt"][:80]))
+    if action == "list":
+        rows = sched_mod.list_entries()
+        if not rows:
+            return ToolRet(True, "当前没有定时任务")
+        return ToolRet(True, "\n".join(
+            "%s %s cron=%s%s 「%s」%s"
+            % (e["id"], "循环" if e.get("recurring", True) else "一次", e["cron"],
+               (" 下次 %s" % (sched_mod.next_fire(e["cron"]) or "?")),
+               e.get("label") or "", e["prompt"][:50]) for e in rows))
+    if action == "delete":
+        tid = str(args.get("id") or "").strip()
+        if not tid:
+            return ToolRet(False, "schedule delete: 缺 id")
+        if sched_mod.delete(tid):
+            return ToolRet(True, "已删定时任务 %s" % tid)
+        return ToolRet(False, "没有 %s 这条定时任务" % tid)
+    return ToolRet(False, "schedule: 未知 action %r —— create / list / delete" % action)
+
+
+SCHEDULE = {
+    "name": "schedule",
+    "description": ("定时任务(标准 5 段 cron: 分 时 日 月 周, 支持 * / a-b / 逗号 / */n): "
+                    "到点把一段 prompt 发进默认聊天窗执行(提醒/例行扫描/每日汇总). 只在"
+                    "面板开着时触发; recurring=false 为一次性. 查询/增删用 action="
+                    "list/create/delete."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "description": "create / list / delete"},
+            "cron": {"type": "string", "description": "create: 5 段 cron, 如 '30 9 * * *'"},
+            "prompt": {"type": "string", "description": "create: 到点发给 agent 的话"},
+            "label": {"type": "string", "description": "create: 短标签(可空, 默认取 prompt 头)"},
+            "recurring": {"type": "boolean", "description": "create: 默认 true; false=发一次即删"},
+            "id": {"type": "string", "description": "delete: 条目号(tN)"},
+        },
+        "required": ["action"],
+    },
+    "risk": "read",   # 查询免门; create/delete 在工具内部过 write 门
+    "run": run_schedule,
+}
+
+
+# ------ Tool: notebook(M30 ipynb 单元格编辑) ------
+
+def _nb_load(path):
+    """读 ipynb → (nb, err). 结构校验: 有 nbformat 与 cells 列表."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            nb = json.load(f)
+    except FileNotFoundError:
+        return None, "文件不存在: %s" % path
+    except ValueError as exc:
+        return None, "不是合法 JSON(%s)" % exc
+    if not isinstance(nb, dict) or "nbformat" not in nb \
+            or not isinstance(nb.get("cells"), list) or not nb["cells"]:
+        return None, "不像 Jupyter notebook(缺 nbformat/cells)"
+    return nb, ""
+
+
+def _nb_find(nb, cell_id):
+    """定位单元格: 先按 id 字段精确匹配, 再按 1 基序号. 返回 (下标, err)."""
+    cells = nb["cells"]
+    raw = str(cell_id).strip()
+    for i, c in enumerate(cells):
+        if str(c.get("id") or "") == raw and raw:
+            return i, ""
+    if raw.isdigit():
+        n = int(raw)
+        if 1 <= n <= len(cells):
+            return n - 1, ""
+    return -1, "找不到单元格 %r —— 用 read 工具看该 ipynb 的 cells(id 或 1 基序号)" % cell_id
+
+
+def _nb_save(path, nb):
+    """覆写前留 .bak(write 工具同款家法); indent=1 是 Jupyter 惯例."""
+    try:
+        if os.path.exists(path):
+            shutil.copy2(path, path + ".bak")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(nb, f, ensure_ascii=False, indent=1)
+            f.write("\n")
+    except OSError as exc:
+        return "写不进去(%s)" % exc
+    return ""
+
+
+def run_notebook(args, ctx):
+    """ipynb 单元格编辑(对齐 Claude Code 的 NotebookEdit): edit/insert/delete.
+    看内容用 read 工具(它就是 JSON 文本); cell_id 认 id 字段或 1 基序号."""
+    path = args.get("notebook_path") or args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return ToolRet(False, "notebook: 缺 notebook_path")
+    mode = str(args.get("edit_mode") or "edit").strip()
+    nb, err = _nb_load(path.strip())
+    if nb is None:
+        return ToolRet(False, "notebook: %s" % err)
+    cells = nb["cells"]
+    cell_id = args.get("cell_id")
+
+    def cell_desc(c):
+        return "#%d %s %s" % (cells.index(c) + 1, c.get("cell_type", "?"),
+                              str(c.get("id") or "(无id)"))
+
+    if mode == "edit":
+        src = args.get("new_source")
+        if not isinstance(src, str):
+            return ToolRet(False, "notebook: edit 缺 new_source")
+        i, err = _nb_find(nb, cell_id)
+        if i < 0:
+            return ToolRet(False, "notebook: %s" % err)
+        before = cell_desc(cells[i])
+        cells[i]["source"] = src.splitlines(keepends=True)
+        if cells[i].get("cell_type") == "code":
+            cells[i]["outputs"] = []              # 旧输出对应旧代码, 留着只会骗人
+            cells[i]["execution_count"] = None
+        err = _nb_save(path.strip(), nb)
+        if err:
+            return ToolRet(False, "notebook: %s" % err)
+        return ToolRet(True, "已改 %s(共 %d 格, 旧版留 .bak); code 格已清输出"
+                       % (before, len(cells)))
+    if mode == "insert":
+        src = args.get("new_source")
+        if not isinstance(src, str):
+            return ToolRet(False, "notebook: insert 缺 new_source")
+        ctype = str(args.get("cell_type") or "code")
+        if ctype not in ("code", "markdown", "raw"):
+            return ToolRet(False, "notebook: cell_type 只认 code/markdown/raw")
+        if cell_id in (None, ""):
+            at = 0                               # 不给定位 = 插最前(CC 同款)
+            pos = "最前"
+        else:
+            i, err = _nb_find(nb, cell_id)
+            if i < 0:
+                return ToolRet(False, "notebook: %s" % err)
+            at = i + 1                           # 插在定位格之后
+            pos = "第 %d 格之后" % (i + 1)
+        cell = {"cell_type": ctype, "metadata": {},
+                "source": src.splitlines(keepends=True)}
+        if ctype == "code":
+            cell["outputs"] = []
+            cell["execution_count"] = None
+        # id 字段只有 nbformat≥4.5 才有; 有就补一个(用时间戳后缀防撞)
+        if nb.get("nbformat", 4) >= 4 and nb.get("nbformat_minor", 5) >= 5:
+            cell["id"] = "at%d" % int(time.time() * 1000 % 100000000)
+        cells.insert(at, cell)
+        err = _nb_save(path.strip(), nb)
+        if err:
+            return ToolRet(False, "notebook: %s" % err)
+        return ToolRet(True, "已在%s插入 %s 格(新 #%d, 共 %d 格, 旧版留 .bak)"
+                       % (pos, ctype, at + 1, len(cells)))
+    if mode == "delete":
+        i, err = _nb_find(nb, cell_id)
+        if i < 0:
+            return ToolRet(False, "notebook: %s" % err)
+        gone = cell_desc(cells[i])
+        cells.pop(i)
+        err = _nb_save(path.strip(), nb)
+        if err:
+            return ToolRet(False, "notebook: %s" % err)
+        return ToolRet(True, "已删 %s(剩 %d 格, 旧版留 .bak)" % (gone, len(cells)))
+    return ToolRet(False, "notebook: edit_mode 只认 edit/insert/delete, 收到 %r" % mode)
+
+
+NOTEBOOK = {
+    "name": "notebook",
+    "description": ("编辑 Jupyter notebook(.ipynb) 的单元格: edit=改源码(code 格顺手清旧"
+                    "输出), insert=插入新格(不给 cell_id=插最前), delete=删格. cell_id 认"
+                    "单元格 id 字段或 1 基序号; 看内容先用 read 工具. 每次覆写自动留 .bak."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "notebook_path": {"type": "string", "description": "ipynb 路径"},
+            "cell_id": {"type": "string",
+                        "description": "单元格 id 或 1 基序号(insert 不给=插最前)"},
+            "new_source": {"type": "string", "description": "新源码(edit/insert 必填)"},
+            "edit_mode": {"type": "string", "description": "edit / insert / delete"},
+            "cell_type": {"type": "string",
+                          "description": "insert 的新格类型: code(默认)/markdown/raw"},
+        },
+        "required": ["notebook_path"],
+    },
+    "risk": "write",   # 改文件, 与 write/edit 同门
+    "run": run_notebook,
+}
+
+
 BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE, ASK_USER,
-           PLATFORM, SPAWN, IMAGE_GEN]
+           PLATFORM, SPAWN, IMAGE_GEN, SKILL, LEDGER, LEDGER_SCORE,
+           WEB_FETCH, WEB_SEARCH, PLAN_SUBMIT, BG, SCHEDULE, NOTEBOOK]
 
 
 def build_registry(tools=None, exclude=()):

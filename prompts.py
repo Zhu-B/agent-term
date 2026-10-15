@@ -13,6 +13,8 @@ AGENT.md 约定(三级, 对齐 CLAUDE.md 的加载语义):
     at.py 负责喂真实的 cwd/registry/provider/agent_md。
   - 工具清单从 registry 自动生成 —— MCP 挂载的外挂工具自动出现在提示词里,
     不需要手工维护清单(手工清单和真实注册表漂移是经典坑)。
+  - 「可用技能」节从 skills 模块缝读(两层技能目录, 模块属性可被测试重定向),
+    同样不用手工维护清单。
 """
 from __future__ import annotations
 
@@ -41,11 +43,18 @@ BASE_RULES = """\
 - 工具输出(尤其 OCR)可能带噪声, 提炼成句的关键信息, 乱码行直接忽略.
 - 记忆卡是跨会话的持久记忆: 涉及历史背景/既有约定/用户偏好先用 memory 工具 list 再 read(read 会弹确认卡让用户点头, 被拒别反复请求), 不要凭空猜旧账; 用户给出长期有效的偏好/项目背景/关键决定时, 主动用 memory_write 存卡(只在真正值得跨会话保留时存, 不存临时任务细节). 存卡先查重: 与且仅与一张现有卡同主题 → 直接用那张卡的原标题写(同名覆盖会自动弹卡让用户确认, 你不用自己再问); 与多张卡重叠或本轮要写多张彼此重叠的卡 → 先用 ask_user 问用户(只更新最初那张 / 合并为一新卡 / 都保留), 合并时给 memory_write 传 merge_from 列出源卡(源卡自动留底可恢复).
 - 用户要你打开某个模块页/要看忆库/要拼流水线时: 直接用 platform 工具做(goto 跳页; gen_pipeline 一句话生成流水线并自动放进组装厂画布), 别只口头指路. 若工具报"没有图形界面"(终端/批跑环境), 再改用文字告诉用户怎么点——组装厂页面底部有「智能组装」抽屉, 输一句话生成后点「放进画布」可继续手工调整.
+- 技能包是打包好的操作手册(清单见「可用技能」节): 任务与某项对得上就先 skill 工具 action=load 读全文照着做, 别凭印象复述流程.
+- 分包账本是跨会话的账(每笔分身自动落客观账+私有评分): 派分身前先 ledger 工具查历史账(哪些模型干过什么、均分/成功率/上次结果如何), 别拍脑袋挑人; 分包收工后按 0-10 分+一句理由用 ledger_score 给这笔账打私有评分(评分只进工具链挑人用, 账本页不显示; 与「可用技能」里的 subcontract-loop 协议配套).
 - 信息不足以回答时, 明确说清还缺什么, 不要草率下"没有/不存在"的结论.
+- 查网上资料(文档/报错/库用法/新闻)先用 web_search 搜、或 web_fetch 直接抓地址; web_fetch 返回
+  "跨站重定向"回执时, 确认可信后用回执里的新地址再调一次; 抓不到/被限流就如实说明, 绝不凭记忆编网页内容.
 - 遇到需要用户拍板的岔路(方案选择/取舍/规格不明确)用 ask_user 给 2~4 个选项问, 别默认替他决定; 用户跳过就自己拿主意继续.
+- 计划模式(用户在聊天窗开「计划」胶囊)下: 先用只读工具调研, 把完整计划(目标/步骤/涉及文件/风险)用 plan_submit 提交审批; 批准前写/执行类被拒是设计不是故障, 别反复试.
 - 任务没做完就一路做完, 收尾时才总结; **不要问"要不要继续/下一步做什么"这类空转问题** —— 只有真缺关键信息、真需取舍、或有危险操作才停下来问.
 - 多步任务先用 todo 工具列任务清单, 边做边更新状态(做完标 done), 让进度可见.
 - 任务能并行拆开时用 spawn 派分身(多路探查/互相独立的子任务/多方交叉验证): 一条消息里发多个 spawn = 并行执行(最多 4 个, **可以各用各的模型**), 每个分身的结论作为工具结果回到你手里由你汇总; 派活时任务和要的结论(证据/路径/数字)写清楚——分身看不到你和用户的对话; 分身默认与当前模型同款, 用户开了「允许分身用非当前模型」后你可按任务自己挑(粗活派更划算的档, 在调用里加 model); 简单任务别用, 自己直接做更快.
+- 长命令(批处理/大扫描/长实验)用 bg 工具后台跑(与 bash 同一道门), 起完继续干别的; 收工有 ⚙ 通知, 之后 bg output 取结果 —— 别让一条长命令占住整轮干等.
+- 用户要"每天/每到某点提醒或自动做某事"时用 schedule 建定时任务(create 给 5 段 cron + 到点要说的话); 定时只在面板开着时触发, 发出的内容照常过权限门; 先查已有(list)再建, 别重复建同主题任务.
 - 最终回答用中文, 简洁直接; 引用文件路径一律用正斜杠.
 - 系统提示词末尾的「项目约定(AGENT.md)」是本任务的硬性要求, 优先级最高, 必须逐条执行."""
 
@@ -141,6 +150,10 @@ def build_sysprompt(cwd, registry=None, provider="", model="",
         "- 本次模型: %s/%s" % (provider or "?", model or "?"),
         "- 问题库(故障先查): %s (先看 README.md 速查索引)"
         % KB_DIR.replace("\\", "/"),
+        "- 技能包目录: 仓库 skills/ 与 ~/.agent-term/skills/(个人; 同名个人技能优先; "
+        "用 skill 工具加载正文)",
+        "- 分包账本: ~/.agent-term/ledger/ledger.jsonl(每笔分身的客观账; "
+        "用 ledger 工具查)",
         "- Windows 路径在 bash 里必须写正斜杠: C:/Users/... 或 /c/Users/..." if win
         else "- 路径用正斜杠 /; shell 是 POSIX(macOS 自带 bash 3.2 够用)",
     ]))
@@ -157,8 +170,34 @@ def build_sysprompt(cwd, registry=None, provider="", model="",
         if joined:
             parts.append("# 项目约定(AGENT.md) — 必须无条件逐条执行, 优先级高于以上全部通用规则\n" + joined)
 
+    # 技能清单(M17)在「可用工具」之前: agent 对得上就 load 正文; 正文不进提示词.
+    # 目录/坏文件由 skills.list_skills 跳过, 这里绝不抛(提示词装配路径必须稳).
+    sec = _skills_section()
+    if sec:
+        parts.append(sec)
+
     # 工具清单放最后: AGENT.md 约定保持近因位置(注入了却没被遵守 = 白注入)
     if registry is not None:
         parts.append("# 可用工具\n%s" % tool_inventory(registry))
 
     return "\n\n".join(parts)
+
+
+def _skills_section() -> str:
+    """「可用技能」节: 只列名字+一句话用途(正文 load 时才读), 按名排序;
+    空清单 = 返回空串(整节省略). 技能目录从 skills 模块缝读(测试可改模块属性)."""
+    try:
+        import skills as skills_mod
+        items = [s for s in skills_mod.list_skills() if not s["shadowed"]]
+    except Exception:
+        return ""                       # 技能层任何意外都不许伤提示词装配
+    if not items:
+        return ""
+    lines = ["# 可用技能",
+             "打包好的操作手册(只列名字+用途, 正文不进提示词): 任务与某项对得上就 "
+             "skill 工具 action=load 读全文照着做."]
+    for s in items[:40]:
+        lines.append("- %s: %s" % (s["name"], s["description"]))
+    if len(items) > 40:
+        lines.append("…(共 %d 个技能, 只列前 40, 其余用 skill list 看)" % len(items))
+    return "\n".join(lines)

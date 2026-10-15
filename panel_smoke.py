@@ -17,6 +17,15 @@ FakeProvider(/models 打桩) 驱动五段:
   11. M12b 客制化页 agent: 需求→改软件全链(FakeProvider 剧本: 可改文件真落盘/
      受保护 write 硬拒/bash 绕道收工自动还原/agent 选择器默认与切换回退;
      临时 WATCH_BASE, 不碰真仓库)
+  16. M17 技能页: 导航接线四处 + 两层技能目录(临时目录)列表/覆盖徽章/看正文/
+     新建(非法名内联报错)/编辑/删除进 .trash
+  17. 忆库页合并: 勾选框渲染/勾<2 提示/勾≥2 弹框挑目标/内容并入(带分隔头)+
+     源卡进遗忘区/广播刷新/勾选随刷新剪枝
+  18. M18 流水线: 体检(环流红框/干净绿)/运行对话框/桩引擎跑通(描边/状态/按钮换身/
+     结果框)/中止(旗传播)/删除(打开列表🗑+删除当前进 .trash)/连线标签+拓扑层
+     徽章+运行框可并行提示
+  19. M19 分包账本页: 导航接线五处/卡列渲染(发起者→模型/ok徽章/任务头/结论)/
+     模型筛选/合计行/点卡看详情
 """
 from __future__ import annotations
 
@@ -51,6 +60,17 @@ def pump(root, seconds):
 
 
 def main():
+    # M23/M25: 持久权限规则+钩子指向临时空 settings —— 用户真实配置不得渗进冒烟断言
+    import perms as _perms_mod
+    import hooks as _hooks_mod
+    import bgtask as _bgtask_mod
+    _perms_old_path = _perms_mod.RULES_PATH
+    _sb_ps = tempfile.mkdtemp(prefix="at_ps_perm_")
+    _perms_mod.RULES_PATH = os.path.join(_sb_ps, "settings.json")
+    _hooks_mod.HOOKS_PATH = os.path.join(_sb_ps, "settings.json")
+    _bgtask_mod.BG_DIR = os.path.join(_sb_ps, "bg")
+    import sched as _sched_mod
+    _sched_mod.SCHED_FILE = os.path.join(_sb_ps, "schedule.json")
     fp = _verify.FakeProvider([
         {"content": "", "tool_calls": [
             {"id": "c1", "type": "function",
@@ -338,9 +358,10 @@ def main():
 
         pump5()
         assert shell.chats == {}, "初始不应自动弹窗: %r" % list(shell.chats)
-        # 导航: 顶部四模块 + 底部组(语音转文字/客制化/回滚/设置, M12b 起客制化与回滚拆开)
-        if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "custom",
-                                   "rollback", "voice", "settings"}:
+        # 导航: 顶部六模块 + 底部组(语音转文字/客制化/回滚/设置, M12b 起客制化与回滚拆开)
+        if set(shell.nav_btns) != {"chat", "models", "memlib", "factory", "skills",
+                                   "ledger", "custom", "rollback", "voice",
+                                   "settings"}:
             print("PANEL SMOKE FAIL(5) 导航模块缺失: %r" % sorted(shell.nav_btns))
             return 1
         shell.show("factory")
@@ -2275,10 +2296,993 @@ def main():
             print("PANEL SMOKE FAIL(15) 设置关后仍自动: streak=%d"
                   % pan15c._auto_streak)
             return 1
+
+        # ④ 误触发治理(2026-10-14 实弹: 已完成任务的收尾帮忙问句被当成"要续任务",
+        #    白跑一轮还弹"继续做什么"空转): 只有"要不要继续"式是非问句才自动,
+        #    澄清问句/用户侧动作/完成后 offer 都不动。与用户实时设置无关: 强制开着测.
+        s15d = pm15.load_settings()
+        old_ac2 = (s15d.get("chat") or {}).get("auto_continue", True)
+        (s15d.setdefault("chat", {}))["auto_continue"] = True
+        pm15.save_settings(s15d)
+        try:
+            neg_cases = [
+                # 今日实弹原文: 跨句"继续"串味(前句是用户侧手工调整, 后句是帮忙 offer)
+                "已生成「小型背压限流流水线」并放进组装厂画布。\n"
+                "画布上可以点「放进画布」继续手工调整节点位置和连线。"
+                "需要我帮你微调哪条连线或加什么节点吗？",
+                "任务已完成。\n需要我继续做后续优化吗？",  # 完成宣告+offer
+                "你希望「继续」做什么？",                # 澄清问句(空转)
+                "要继续, 还是先保存？",                  # 二选一让用户挑
+                "你可以点画布继续手工调整吗？",           # 用户侧动作
+            ]
+            for i15, neg in enumerate(neg_cases):
+                fp15d = _verify.FakeProvider(
+                    [{"content": neg}, {"content": "被自动继续了"}], count_sends=True)
+                app15d = AgentApp(fp15d, cwd=BASE, quiet=True,
+                                  perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+                pan15d = fe.SessionPanel(tk.Frame(root15), app15d)
+                app15d.subscribe(pan15d.sink)
+                pan15d.input.insert("1.0", "做完了")
+                pan15d.on_send()
+                pump15(pan15d, 10)
+                if fp15d.sends != 1 or pan15d._auto_streak != 0:
+                    print("PANEL SMOKE FAIL(15) 误触发用例%d: sends=%d streak=%d %r"
+                          % (i15, fp15d.sends, pan15d._auto_streak, neg[:24]))
+                    return 1
+                body15d = pan15d.chat.get("1.0", "end")
+                if "自动继续" in body15d:
+                    print("PANEL SMOKE FAIL(15) 误触发用例%d 流里有自动继续" % i15)
+                    return 1
+
+            # ⑤ 正例补强: 子步骤完成+明确剩量继续 → 仍会自动(完成宣告不误伤)
+            fp15e = _verify.FakeProvider(
+                [{"content": "前 3 批已生成, 剩下 6 批要我继续跑吗？"},
+                 {"content": "最后一批也跑完了"}], count_sends=True)
+            app15e = AgentApp(fp15e, cwd=BASE, quiet=True,
+                              perms=perms_mod.Perms(ask_fn=None, auto="deny"))
+            pan15e = fe.SessionPanel(tk.Frame(root15), app15e)
+            app15e.subscribe(pan15e.sink)
+            pan15e.input.insert("1.0", "跑长任务")
+            pan15e.on_send()
+            pump15(pan15e, 10)
+            if fp15e.sends != 2 or pan15e._auto_streak != 1:
+                print("PANEL SMOKE FAIL(15) 子步骤完成+剩量继续未自动: "
+                      "sends=%d streak=%d" % (fp15e.sends, pan15e._auto_streak))
+                return 1
+        finally:
+            s15d = pm15.load_settings()                 # 还原设置
+            if old_ac2:
+                (s15d.setdefault("chat", {})).pop("auto_continue", None)
+            else:
+                s15d.setdefault("chat", {})["auto_continue"] = False
+            pm15.save_settings(s15d)
     finally:
         root15.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读)")
+    # ---- 16) M17 技能页: 导航接线 + 两层目录(临时)列表/覆盖徽章/看/建/改/删 ----
+    import argparse as ap_mod16
+    import provider as pm16
+    import skills as skills_mod16
+    import tools as tools_mod16
+    old_r16, old_u16 = skills_mod16.REPO_SKILLS_DIR, skills_mod16.USER_SKILLS_DIR
+    d16 = tempfile.mkdtemp(prefix="at_smoke_sk16_")
+    skills_mod16.REPO_SKILLS_DIR = os.path.join(d16, "repo")
+    skills_mod16.USER_SKILLS_DIR = os.path.join(d16, "user")
+    os.makedirs(skills_mod16.REPO_SKILLS_DIR)
+    os.makedirs(skills_mod16.USER_SKILLS_DIR)
+    skills_mod16.write_skill("alpha-1", "仓库版甲", "仓库正文16", "repo")
+    skills_mod16.write_skill("alpha-1", "个人版甲", "个人正文16", "user")
+    skills_mod16.write_skill("beta-1", "乙技能", "乙正文16", "user")
+    prov16 = {"fake": pm16.Provider("fake", {"base_url": "http://x.invalid",
+             "model": "m0", "key_env": "FAKE_API_KEY"})}
+    prov16["fake"].key = "sk-test"
+    prov16["fake"].available = True
+    args16 = ap_mod16.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                                effort=None, temperature=None, top_p=None,
+                                max_tokens=None, knob=None, resume=False,
+                                page="skills")
+    root16 = tk.Tk()
+    root16.geometry("1160x800")
+    try:
+        # ① 导航接线四处
+        if ("skills", "技  能") not in fe.AppShell.MODULES:
+            print("PANEL SMOKE FAIL(16) MODULES 缺 skills")
+            return 1
+        if fe.SessionPanel.PAGE_NAMES.get("skills") != "技能":
+            print("PANEL SMOKE FAIL(16) PAGE_NAMES 缺 skills")
+            return 1
+        if "skills" not in tools_mod16._PLATFORM_PAGES:
+            print("PANEL SMOKE FAIL(16) _PLATFORM_PAGES 缺 skills")
+            return 1
+        if ("skills", "技能") not in fe.SettingsPanel.START_PAGES:
+            print("PANEL SMOKE FAIL(16) START_PAGES 缺 skills")
+            return 1
+
+        def pump16(n=30):
+            for _ in range(n):
+                root16.update_idletasks()
+                root16.update()
+                time.sleep(0.03)
+
+        shell16 = fe.AppShell(root16, prov16, args16)   # 启动页=技能页
+        pump16()
+        if shell16.current != "skills":
+            print("PANEL SMOKE FAIL(16) 启动页没进技能页: %r" % shell16.current)
+            return 1
+        pan16 = shell16.frames["skills"].panel
+        if not isinstance(pan16, fe.SkillsPanel):
+            print("PANEL SMOKE FAIL(16) 技能页没挂 SkillsPanel")
+            return 1
+        if not shell16.frames["skills"].winfo_ismapped():
+            print("PANEL SMOKE FAIL(16) 技能页没映射")
+            return 1
+
+        def texts16(w):
+            out = []
+            def walk(x):
+                try:
+                    out.append(str(x.cget("text")))
+                except Exception:
+                    pass
+                for ch in x.winfo_children():
+                    walk(ch)
+            walk(w)
+            return " ".join(out)
+
+        body16 = texts16(pan16.cards.inner)
+        if not ("alpha-1" in body16 and "beta-1" in body16 and "仓库" in body16
+                and "个人" in body16 and "被覆盖" in body16):
+            print("PANEL SMOKE FAIL(16) 列表渲染: %r" % body16[:160])
+            return 1
+        # ② 选中仓库卡 → 查看器显它自己的正文 + 被覆盖注记
+        repo_row = [r for r in skills_mod16.list_skills()
+                    if r["source"] == "repo"][0]
+        pan16._select(repo_row)
+        pump16(3)
+        v16 = pan16.viewer.get("1.0", "end")
+        if "仓库正文16" not in v16 or "已被个人同名覆盖" not in v16:
+            print("PANEL SMOKE FAIL(16) 查看器: %r" % v16[:120])
+            return 1
+        # ③ 新建: 非法名内联报错不落盘; 合法落盘+列表刷新
+        box16 = pan16._new_dlg()
+        pump16(2)
+        box16._ent_name.insert(0, "BadName")
+        box16._ent_desc.insert(0, "x")
+        box16._txt.insert("1.0", "y")
+        box16._save()
+        pump16(2)
+        if not (box16.winfo_exists() and "name" in box16._msg.cget("text")
+                and not os.path.exists(os.path.join(skills_mod16.USER_SKILLS_DIR,
+                                                    "BadName.md"))):
+            print("PANEL SMOKE FAIL(16) 非法名未拦: %r" % box16._msg.cget("text"))
+            return 1
+        box16._ent_name.delete(0, "end")
+        box16._ent_name.insert(0, "gamma-1")
+        box16._ent_desc.delete(0, "end")
+        box16._ent_desc.insert(0, "丙技能16")
+        box16._txt.delete("1.0", "end")
+        box16._txt.insert("1.0", "丙正文16")
+        box16._save()
+        pump16(2)
+        if not (not box16.winfo_exists()
+                and os.path.isfile(os.path.join(skills_mod16.USER_SKILLS_DIR,
+                                                "gamma-1.md"))
+                and "gamma-1" in texts16(pan16.cards.inner)):
+            print("PANEL SMOKE FAIL(16) 新建未落盘/列表未刷新")
+            return 1
+        # ④ 编辑: 预填 + 改 description 保存 → 文件更新
+        pan16._select([r for r in skills_mod16.list_skills()
+                       if r["name"] == "gamma-1"][0])
+        box16b = pan16._edit_dlg()
+        pump16(2)
+        if box16b._ent_name.get() != "gamma-1" or box16b._ent_desc.get() != "丙技能16":
+            print("PANEL SMOKE FAIL(16) 编辑未预填: %r %r"
+                  % (box16b._ent_name.get(), box16b._ent_desc.get()))
+            return 1
+        box16b._ent_desc.delete(0, "end")
+        box16b._ent_desc.insert(0, "丙技能16改")
+        box16b._save()
+        pump16(2)
+        with open(os.path.join(skills_mod16.USER_SKILLS_DIR, "gamma-1.md"),
+                  encoding="utf-8") as f:
+            meta16, b16, err16 = skills_mod16.parse_frontmatter(f.read())
+        if err16 or meta16["description"] != "丙技能16改" or b16 != "丙正文16":
+            print("PANEL SMOKE FAIL(16) 编辑未保存: %r" % err16)
+            return 1
+        # ⑤ 删除(打桩确认) → 进 .trash + 出列表
+        tk.messagebox.askyesno = lambda *a, **k: True
+        pan16._delete()
+        pump16(2)
+        if not (not os.path.exists(os.path.join(skills_mod16.USER_SKILLS_DIR,
+                                                "gamma-1.md"))
+                and os.listdir(os.path.join(skills_mod16.USER_SKILLS_DIR, ".trash"))
+                == ["gamma-1.md"]
+                and "gamma-1" not in texts16(pan16.cards.inner)):
+            print("PANEL SMOKE FAIL(16) 删除未进 .trash/未出列表")
+            return 1
+    finally:
+        root16.destroy()
+        skills_mod16.REPO_SKILLS_DIR, skills_mod16.USER_SKILLS_DIR = old_r16, old_u16
+        shutil.rmtree(d16, ignore_errors=True)
+
+    # ---- 17) 忆库页合并(M17.1): 勾选≥2 → 弹框挑目标 → 内容并入+源卡进遗忘区 ----
+    import memory as mem_mod17
+    old_mem17 = mem_mod17.MEM_DIR
+    d17 = tempfile.mkdtemp(prefix="at_smoke_mem17_")
+    mem_mod17.MEM_DIR = d17
+    mem_mod17.write_card("甲卡", "甲文")
+    mem_mod17.write_card("乙卡", "乙文")
+    mem_mod17.write_card("丙卡", "丙文", zone="forget")
+    root17 = tk.Tk()
+    root17.withdraw()
+    try:
+        calls17 = []
+        pan17 = fe.MemoryLibPanel(tk.Frame(root17),
+                                  on_change=lambda: calls17.append(1))
+
+        def pump17(n=30):
+            for _ in range(n):
+                root17.update_idletasks()
+                root17.update()
+                time.sleep(0.02)
+
+        def find17(root_w, cls):
+            out = []
+            def walk(w):
+                if isinstance(w, cls):
+                    out.append(w)
+                for ch in w.winfo_children():
+                    walk(ch)
+            walk(root_w)
+            return out
+
+        pump17()
+        # ① 每张卡一个勾选框(两区共 3 张)
+        cbs17 = (find17(pan17.zones["archive"].inner, tk.Checkbutton)
+                 + find17(pan17.zones["forget"].inner, tk.Checkbutton))
+        if len(cbs17) != 3:
+            print("PANEL SMOKE FAIL(17) 勾选框没渲染齐: %d" % len(cbs17))
+            return 1
+        # ② 勾 <2 张 → 只提示不弹框
+        if pan17._merge_dlg() is not None:
+            print("PANEL SMOKE FAIL(17) 勾<2 张仍弹框")
+            return 1
+        # ③ 勾两张 → 计数提示
+        pan17._toggle("甲卡")
+        pan17._toggle("乙卡")
+        if "已勾 2 张" not in pan17.chk_label.cget("text"):
+            print("PANEL SMOKE FAIL(17) 勾选计数: %r" % pan17.chk_label.cget("text"))
+            return 1
+        # ④ 弹框挑目标=甲卡 → 乙并入甲, 乙进遗忘区
+        box17 = pan17._merge_dlg()
+        pump17(2)
+        if box17 is None:
+            print("PANEL SMOKE FAIL(17) 勾≥2 没弹框")
+            return 1
+        box17._target.set("甲卡")
+        box17._do()
+        pump17(2)
+        if box17.winfo_exists():
+            print("PANEL SMOKE FAIL(17) 合并后框没关")
+            return 1
+        body17 = mem_mod17.read_card("甲卡")
+        if not ("甲文" in body17 and "### 乙卡" in body17 and "乙文" in body17
+                and mem_mod17.card_exists("乙卡", zone="forget")
+                and not mem_mod17.card_exists("乙卡", zone="archive")):
+            print("PANEL SMOKE FAIL(17) 合并结果不对: %r" % body17[:160])
+            return 1
+        if "已把 1 张并入" not in pan17.chk_label.cget("text"):
+            print("PANEL SMOKE FAIL(17) 合并后提示: %r" % pan17.chk_label.cget("text"))
+            return 1
+        if calls17 != [1] or pan17.checked != set():
+            print("PANEL SMOKE FAIL(17) 广播/清勾: calls=%r checked=%r"
+                  % (calls17, pan17.checked))
+            return 1
+        # ⑤ 勾选随刷新剪枝(卡没了自动出勾)
+        pan17._toggle("幽灵卡")
+        pan17.refresh()
+        if "幽灵卡" in pan17.checked:
+            print("PANEL SMOKE FAIL(17) 幽灵卡没被剪枝: %r" % pan17.checked)
+            return 1
+    finally:
+        root17.destroy()
+        mem_mod17.MEM_DIR = old_mem17
+        shutil.rmtree(d17, ignore_errors=True)
+
+    # ---- 18) M18 流水线: 体检/真跑(桩引擎)/中止/删除(打开列表🗑+删除当前) ----
+    import argparse as ap_mod18
+    import provider as pm18
+    import factory as fac18
+    import runflow as rf18
+    fac18.FLOW_DIR = tempfile.mkdtemp(prefix="at_smoke_flo18_")
+    prov18 = {"fake": pm18.Provider("fake", {"base_url": "http://x.invalid",
+              "model": "m0", "key_env": "FAKE_API_KEY"})}
+    prov18["fake"].key = "sk-test"
+    prov18["fake"].available = True
+    args18 = ap_mod18.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                                effort=None, temperature=None, top_p=None,
+                                max_tokens=None, knob=None, resume=False,
+                                page="factory")
+    # messagebox 打桩: 捕获 + 默认确认(工厂 `from tkinter import messagebox` 同一对象)
+    mb_calls18 = []
+    real_showerror18 = tk.messagebox.showerror
+    real_showinfo18 = tk.messagebox.showinfo
+    real_askokcancel18 = tk.messagebox.askokcancel
+    tk.messagebox.showerror = lambda *a, **k: mb_calls18.append(("err", a[1] if len(a) > 1 else ""))
+    tk.messagebox.showinfo = lambda *a, **k: mb_calls18.append(("info", a[1] if len(a) > 1 else ""))
+    tk.messagebox.askokcancel = lambda *a, **k: mb_calls18.append(("confirm", a[1] if len(a) > 1 else "")) or True
+    # 桩引擎: 发射脚本化事件 + 返回汇总(在 worker 线程跑, 走真队列/真 _drain)
+    real_run18 = rf18.run_flow
+    stub_state18 = {"script": None, "abort_seen": []}
+
+    def fake_run18(fm, resolve, bus, abort=None, cwd=None, perms=None,
+                   allow_spawn=False, **kw):
+        st = stub_state18
+        bus.emit("flow_run_start", name=fm.name, rounds=1, converge=False,
+                 parallel=False, n_nodes=len(fm.nodes), time_limit_s=300)
+        if st["script"] == "abort":
+            deadline = time.time() + 5.0
+            while not abort.stop and time.time() < deadline:
+                time.sleep(0.05)
+            st["abort_seen"].append(bool(abort.stop))
+            bus.emit("flow_run_end", ok=False, aborted=True, output="",
+                     passes_done=1, wall_s=0.1, usage_by_node={}, errors=[])
+            return {"ok": False, "aborted": True, "timed_out": False, "output": "",
+                    "passes_done": 1, "wall_s": 0.1, "usage_by_node": {},
+                    "errors": []}
+        usage18 = {}
+        for n in fm.nodes:
+            bus.emit("flow_node_start", nid=n["id"], label="节点", pass_no=1,
+                     agent="fake/m0")
+            time.sleep(0.03)
+            bus.emit("flow_node_finish", nid=n["id"], pass_no=1, ok=True,
+                     usage={"prompt_tokens": 12, "completion_tokens": 6,
+                            "total_tokens": 18}, error="", aborted=False,
+                     text_head="果")
+            usage18[n["id"]] = {"prompt_tokens": 12, "completion_tokens": 6,
+                                "total_tokens": 18}
+        bus.emit("flow_run_end", ok=True, aborted=False, timed_out=False,
+                 output="桩输出文本", passes_done=1, wall_s=0.2,
+                 usage_by_node=usage18, errors=[])
+        return {"ok": True, "aborted": False, "timed_out": False,
+                "output": "桩输出文本", "passes_done": 1, "wall_s": 0.2,
+                "usage_by_node": usage18, "errors": []}
+
+    rf18.run_flow = fake_run18
+    root18 = tk.Tk()
+    root18.geometry("1160x800")
+    try:
+        shell18 = fe.AppShell(root18, prov18, args18)
+        ed18 = shell18.frames["factory"].editor
+
+        def pump18(n=40):
+            for _ in range(n):
+                root18.update_idletasks()
+                root18.update()
+                time.sleep(0.03)
+
+        def walk18(w, out):
+            try:
+                out.append(w)
+            except Exception:
+                pass
+            for ch in w.winfo_children():
+                walk18(ch, out)
+            return out
+
+        def find_btn18(parent, text):
+            return next((w for w in walk18(parent, []) if isinstance(w, _BTNS)
+                         and w.cget("text") == text), None)
+
+        pump18()
+        # ① 体检: 环流 → 红框; 干净链 → 绿状态
+        ed18.fm = fac18.FlowModel("体检流18")
+        i18 = ed18.fm.add_node("", 0, 0, kind="input", text="起")
+        a18 = ed18.fm.add_node("fake/m0", 200, 0, label="甲")
+        b18 = ed18.fm.add_node("fake/m0", 200, 100, label="乙")
+        o18 = ed18.fm.add_node("", 400, 0, kind="output")
+        ed18.fm.add_edge(i18["id"], a18["id"])
+        ed18.fm.add_edge(a18["id"], b18["id"])
+        ed18.fm.add_edge(b18["id"], a18["id"])
+        ed18.fm.add_edge(b18["id"], o18["id"])
+        ed18.name_var.set("体检流18")
+        ed18._render_all()
+        mb_calls18.clear()
+        ed18._checkup()
+        if not any(k == "err" and "环" in t for k, t in mb_calls18):
+            print("PANEL SMOKE FAIL(18) 体检环流没弹红框: %r" % mb_calls18)
+            return 1
+        ed18.fm.remove_edge(ed18.fm.edges[-2]["id"])   # 断环(去 b→a)
+        mb_calls18.clear()
+        ok18 = ed18._checkup()
+        if not ok18 or "体检通过" not in ed18.status.cget("text"):
+            print("PANEL SMOKE FAIL(18) 干净链体检: %r %r"
+                  % (ok18, ed18.status.cget("text")))
+            return 1
+        # ② 运行对话框: 摘要行 + 两勾选 + 开始 → 按钮换身
+        stub_state18["script"] = None
+        ed18._run_click()
+        pump18(3)
+        boxes18 = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        dlg18 = boxes18[-1] if boxes18 else None
+        if dlg18 is None or not hasattr(dlg18, "_start"):
+            print("PANEL SMOKE FAIL(18) 运行对话框没出来")
+            return 1
+        dlg18._start()
+        root18.update_idletasks()       # _start_run 同步换身; 立即断言(桩跑得飞快)
+        if not (ed18._run_busy and ed18.btn_run.cget("text") == "■ 中止"):
+            print("PANEL SMOKE FAIL(18) 运行态按钮没换身: busy=%r text=%r"
+                  % (ed18._run_busy, ed18.btn_run.cget("text")))
+            return 1
+        # ③ 桩引擎跑完: 描边 done/状态含 tokens/按钮还原/结果框含输出与用量
+        pump18(20)
+        if ed18._run_busy:
+            print("PANEL SMOKE FAIL(18) 桩跑完仍 busy")
+            return 1
+        if "tokens" not in ed18.status.cget("text"):
+            print("PANEL SMOKE FAIL(18) 收工状态: %r" % ed18.status.cget("text"))
+            return 1
+        if not (ed18.btn_run.winfo_ismapped()
+                and ed18.btn_run.cget("text") == "▶ 真跑"):
+            print("PANEL SMOKE FAIL(18) 收工按钮没还原: text=%r mapped=%r"
+                  % (ed18.btn_run.cget("text"), ed18.btn_run.winfo_ismapped()))
+            return 1
+        if ed18.fm.node(a18["id"]).get("_run") != "done" \
+                or ed18.fm.node(b18["id"]).get("_run") != "done":
+            print("PANEL SMOKE FAIL(18) 画布描边: %r %r"
+                  % (ed18.fm.node(a18["id"]).get("_run"),
+                     ed18.fm.node(b18["id"]).get("_run")))
+            return 1
+        res18 = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        rtxt18 = res18[-1]._txt.get("1.0", "end") if res18 else ""
+        if "桩输出文本" not in rtxt18 or "total 18" not in rtxt18:
+            print("PANEL SMOKE FAIL(18) 结果框: %r" % rtxt18[:120])
+            return 1
+        res18[-1].destroy()
+        # ④ 中止: 桩等 abort 旗 → 点中止 → 状态已中止
+        stub_state18["script"] = "abort"
+        ed18._run_click()
+        pump18(3)
+        boxes18 = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        boxes18[-1]._start()
+        root18.update_idletasks()
+        pump18(3)
+        ed18._abort_run()
+        pump18(20)
+        if ed18._run_busy or "已中止" not in ed18.status.cget("text"):
+            print("PANEL SMOKE FAIL(18) 中止: busy=%r status=%r"
+                  % (ed18._run_busy, ed18.status.cget("text")))
+            return 1
+        if not stub_state18["abort_seen"] or not stub_state18["abort_seen"][0]:
+            print("PANEL SMOKE FAIL(18) 桩没收到中止旗")
+            return 1
+        res18b = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        head18b = " ".join(
+            str(w.cget("text")) for w in walk18(res18b[-1], [])
+            if isinstance(w, (tk.Label,)) and w.cget("text")) if res18b else ""
+        if not res18b or "已中止" not in head18b:
+            print("PANEL SMOKE FAIL(18) 中止结果框: %r" % head18b[:80])
+            return 1
+        res18b[-1].destroy()
+        # ④b M18.1 连线可视化: 线上标签/拓扑层徽章/运行框可并行提示
+        ed18.fm = fac18.FlowModel("可视流18")
+        vi = ed18.fm.add_node("", 0, 0, kind="input", text="起")
+        va = ed18.fm.add_node("fake/m0", 200, 0, label="分")
+        vb = ed18.fm.add_node("fake/m0", 400, -80, label="左")
+        vc = ed18.fm.add_node("fake/m0", 400, 80, label="右")
+        vo = ed18.fm.add_node("", 600, 0, kind="output")
+        ed18.fm.add_edge(vi["id"], va["id"])
+        ed18.fm.add_edge(va["id"], vb["id"], prompt="只取第1条原样给左")
+        ed18.fm.add_edge(va["id"], vc["id"], prompt="只取第2条原样给右")
+        ed18.fm.add_edge(vb["id"], vo["id"])
+        ed18.fm.add_edge(vc["id"], vo["id"])
+        ed18.name_var.set("可视流18")
+        ed18._render_all()
+        pump18(2)
+        cv_texts18 = [ed18.cv.itemcget(i, "text") for i in ed18.cv.find_all()
+                      if ed18.cv.type(i) == "text"]
+        if not (any("只取第1条" in t for t in cv_texts18)
+                and any("只取第2条" in t for t in cv_texts18)):
+            print("PANEL SMOKE FAIL(18b) 线上标签: %r" % cv_texts18)
+            return 1
+        wv18 = fac18.flow_waves(ed18.fm)
+        by_lab18 = {n["label"]: n["id"] for n in ed18.fm.nodes}
+        if not (wv18[by_lab18["分"]] == 1 and wv18[by_lab18["左"]] == 2
+                and wv18[by_lab18["右"]] == 2
+                and "①" in cv_texts18 and "②" in cv_texts18):
+            print("PANEL SMOKE FAIL(18b) 层徽章: %r %r" % (wv18, cv_texts18))
+            return 1
+        ed18._run_click()               # 有分叉: 运行框摘要该提示可并行
+        pump18(3)
+        boxes18 = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        sum18 = " ".join(str(w.cget("text")) for w in walk18(boxes18[-1], [])
+                         if isinstance(w, tk.Label) and w.cget("text")) \
+            if boxes18 else ""
+        if "可并行分支" not in sum18 or "扇出并行现为关" not in sum18:
+            print("PANEL SMOKE FAIL(18b) 运行框并行提示: %r" % sum18[:120])
+            return 1
+        boxes18[-1].destroy()
+        # ⑤ 删除: 存两档(错开 mtime 防 C10) → 打开框🗑删一档 → 清单缩水+.trash
+        f1 = fac18.FlowModel("删档A")
+        f1.add_node("", 0, 0, kind="input", text="起")
+        f2 = fac18.FlowModel("删档B")
+        f2.add_node("", 0, 0, kind="input", text="起")
+        fac18.save_flow(f1)
+        fac18.save_flow(f2)
+        os.utime(os.path.join(fac18.FLOW_DIR, "删档A.json"), (100, 100))
+        os.utime(os.path.join(fac18.FLOW_DIR, "删档B.json"), (200, 200))
+        ed18._open()
+        pump18(3)
+        boxes18 = [w for w in walk18(ed18, []) if isinstance(w, tk.Toplevel)]
+        odlg18 = boxes18[-1] if boxes18 else None
+        if odlg18 is None:
+            print("PANEL SMOKE FAIL(18) 打开框没出来")
+            return 1
+        bdel18 = find_btn18(odlg18, "🗑 删除")
+        if bdel18 is None:
+            print("PANEL SMOKE FAIL(18) 打开框没有🗑")
+            return 1
+        bdel18.invoke()          # 选中的是第 0 行 = 删档B(新在前)
+        pump18(3)
+        names18 = [fl["name"] for fl in fac18.list_flows()]
+        if names18 != ["删档A"] or not os.path.exists(
+                os.path.join(fac18.FLOW_DIR, ".trash", "删档B.json")):
+            print("PANEL SMOKE FAIL(18) 打开框🗑: %r" % names18)
+            return 1
+        # ⑥ 删除当前: 删档A → 进 .trash, 画布草稿仍在
+        ed18.fm = f1
+        ed18.name_var.set("删档A")
+        ed18._delete_current()
+        if (fac18.list_flows() or not os.path.exists(
+                os.path.join(fac18.FLOW_DIR, ".trash", "删档A.json"))
+                or len(ed18.fm.nodes) != 1 or "草稿" not in ed18.status.cget("text")):
+            print("PANEL SMOKE FAIL(18) 删除当前: %r %r"
+                  % ([f["name"] for f in fac18.list_flows()],
+                     ed18.status.cget("text")))
+            return 1
+    finally:
+        root18.destroy()
+        rf18.run_flow = real_run18
+        tk.messagebox.showerror = real_showerror18
+        tk.messagebox.showinfo = real_showinfo18
+        tk.messagebox.askokcancel = real_askokcancel18
+        shutil.rmtree(fac18.FLOW_DIR, ignore_errors=True)
+
+    # ---- 19) M19 分包账本页: 导航接线/卡列/筛选/合计/详情 ----
+    import ledger as led19
+    import tools as tools19
+    old_led19 = led19.LEDGER_DIR
+    d19 = tempfile.mkdtemp(prefix="at_smoke_led19_")
+    led19.LEDGER_DIR = d19
+    led19.append({"ts": 200, "sid": "sAAA", "parent": "glm/glm-5.2",
+                  "sub": "数数", "model": "deepseek/deepseek-flash",
+                  "task": "数一下 a.txt 有几行", "ok": True,
+                  "tokens": {"prompt_tokens": 11, "completion_tokens": 7,
+                             "total_tokens": 18},
+                  "wall_s": 1.2, "result_head": "3 行"})
+    led19.append({"ts": 300, "sid": "sBBB", "parent": "glm/glm-5.2",
+                  "sub": "翻译", "model": "glm/glm-5.2",
+                  "task": "把结论翻成英文", "ok": False,
+                  "tokens": {"prompt_tokens": 5, "completion_tokens": 3,
+                             "total_tokens": 8},
+                  "wall_s": 0.8, "result_head": ""})
+    root19 = tk.Tk()
+    root19.withdraw()
+    try:
+        if not ("ledger" in dict(fe.AppShell.MODULES)
+                and fe.SessionPanel.PAGE_NAMES.get("ledger") == "账本"
+                and "ledger" in tools19._PLATFORM_PAGES
+                and ("ledger", "账本") in fe.SettingsPanel.START_PAGES):
+            print("PANEL SMOKE FAIL(19) 导航接线缺 ledger")
+            return 1
+
+        def pump19(n=20):
+            for _ in range(n):
+                root19.update_idletasks()
+                root19.update()
+                time.sleep(0.02)
+
+        def texts19(w):
+            out = []
+            def walk(x):
+                try:
+                    out.append(str(x.cget("text")))
+                except Exception:
+                    pass
+                for ch in x.winfo_children():
+                    walk(ch)
+            walk(w)
+            return " ".join(out)
+
+        pan19 = fe.LedgerPanel(tk.Frame(root19))
+        pump19()
+        body19 = texts19(pan19.cards.inner)
+        if not ("glm/glm-5.2 → deepseek/deepseek-flash" in body19
+                and "glm/glm-5.2 → glm/glm-5.2" in body19
+                and "ok" in body19 and "FAIL" in body19
+                and "数一下 a.txt" in body19 and "结论: 3 行" in body19):
+            print("PANEL SMOKE FAIL(19) 卡列: %r" % body19[:200])
+            return 1
+        if "共 2 笔" not in pan19.total_label.cget("text"):
+            print("PANEL SMOKE FAIL(19) 合计: %r" % pan19.total_label.cget("text"))
+            return 1
+        # 模型筛选: deepseek → 只剩一笔
+        pan19.filter_var.set("deepseek")
+        pump19()
+        body19 = texts19(pan19.cards.inner)
+        if not ("deepseek" in body19 and "翻成英文" not in body19):
+            print("PANEL SMOKE FAIL(19) 筛选: %r" % body19[:160])
+            return 1
+        pan19.filter_var.set("")
+        pump19()
+        # 点卡看详情(直调渲染入口, C7 键盘/鼠标合成不可靠)
+        rows19 = led19.list_entries(limit=10)
+        pan19._render_viewer(rows19[0])
+        v19 = pan19.viewer.get("1.0", "end")
+        if not ("发起会话: sBBB" in v19 and "FAIL" in v19
+                and "把结论翻成英文" in v19):
+            print("PANEL SMOKE FAIL(19) 详情: %r" % v19[:160])
+            return 1
+    finally:
+        root19.destroy()
+        led19.LEDGER_DIR = old_led19
+        shutil.rmtree(d19, ignore_errors=True)
+
+    # ---- 20) M20 图示: 四类节点渲染/侧栏/纯图示体检与真跑拦截/导出 PNG+SVG ----
+    import factory as fac20
+    from tkinter import filedialog
+    root20 = tk.Tk()
+    root20.withdraw()
+    real_ask20 = tk.filedialog.asksaveasfilename
+    d20 = tempfile.mkdtemp(prefix="at_smoke_dia20_")
+    tk.filedialog.asksaveasfilename = lambda **kw: os.path.join(
+        d20, "t.png" if (kw.get("initialfile") or "").endswith(".png")
+        else "t.svg")
+    try:
+        ed20 = fac20.FactoryEditor(tk.Frame(root20), agents_fn=lambda: [],
+                                   theme={"C": fe.C, "F": fe.F})
+
+        def pump20(n=20):
+            for _ in range(n):
+                root20.update_idletasks()
+                root20.update()
+                time.sleep(0.02)
+
+        pump20()
+        ed20.fm = fac20.FlowModel("图示20")
+        dv = ed20.fm.add_node("", 0, 0, kind="decision", label="过?")
+        st = ed20.fm.add_node("", 200, 0, kind="store", label="账本")
+        ev = ed20.fm.add_node("", 400, 0, kind="event", label="触发")
+        nt = ed20.fm.add_node("", 600, 0, kind="note", label="注记")
+        ed20.fm.add_edge(ev["id"], dv["id"], prompt="流")
+        ed20.name_var.set("图示20")
+        ed20._render_all()
+        pump20(2)
+        # ① 四类形状都画出来了(菱形 polygon+圆角 polygon ≥2 / 圆柱弧 arc ≥2 / 便签 rect ≥1)
+        kinds20 = {}
+        for it in ed20.cv.find_all():
+            kinds20[ed20.cv.type(it)] = kinds20.get(ed20.cv.type(it), 0) + 1
+        if not (kinds20.get("polygon", 0) >= 2 and kinds20.get("arc", 0) >= 2
+                and kinds20.get("rectangle", 0) >= 1):
+            print("PANEL SMOKE FAIL(20) 形状渲染: %r" % kinds20)
+            return 1
+        # ② 侧栏四分支
+        for nid, want in ((dv["id"], "决策块"), (st["id"], "存储块"),
+                          (ev["id"], "事件块"), (nt["id"], "注释块")):
+            ed20._select(("node", nid))
+            pump20(1)
+            texts = [w.cget("text") for w in ed20.side.winfo_children()
+                     if isinstance(w, tk.Label)]
+            if not any(want in t for t in texts):
+                print("PANEL SMOKE FAIL(20) 侧栏 %s: %r" % (want, texts))
+                return 1
+        # ③ 纯图示: 体检绿状态 + 真跑拦截
+        ed20._checkup()
+        if "纯图示" not in ed20.status.cget("text"):
+            print("PANEL SMOKE FAIL(20) 体检: %r" % ed20.status.cget("text"))
+            return 1
+        ed20._run_click()
+        if "没有可跑的" not in ed20.status.cget("text"):
+            print("PANEL SMOKE FAIL(20) 真跑拦截: %r" % ed20.status.cget("text"))
+            return 1
+        # ④ 导出: 打桩 filedialog → PNG(默认) 与 SVG 各一份
+        box20 = ed20._export_dlg()
+        pump20(2)
+        if box20 is None or not hasattr(box20, "_do"):
+            print("PANEL SMOKE FAIL(20) 导出框没出")
+            return 1
+        box20._do()                              # 默认 png
+        pump20(2)
+        png20 = open(os.path.join(d20, "t.png"), "rb").read()
+        if png20[:8] != b"\x89PNG\r\n\x1a\n" or len(png20) < 1000:
+            print("PANEL SMOKE FAIL(20) PNG: %r" % png20[:8])
+            return 1
+        box20b = ed20._export_dlg()
+        pump20(2)
+        box20b._fmt.set("svg")
+        box20b._do()
+        pump20(2)
+        svg20 = open(os.path.join(d20, "t.svg"), encoding="utf-8").read()
+        if "<svg" not in svg20 or "过?" not in svg20:
+            print("PANEL SMOKE FAIL(20) SVG 内容")
+            return 1
+        if "已导出" not in ed20.status.cget("text"):
+            print("PANEL SMOKE FAIL(20) 导出状态: %r" % ed20.status.cget("text"))
+            return 1
+    finally:
+        root20.destroy()
+        tk.filedialog.asksaveasfilename = real_ask20
+        shutil.rmtree(d20, ignore_errors=True)
+
+    # ---- 21) M21 私有评分: 账本页不显示评分(用户拍板私有) + 协议技能入库 ----
+    import ledger as led21
+    import skills as skills21
+    old_led21 = led21.LEDGER_DIR
+    d21 = tempfile.mkdtemp(prefix="at_smoke_led21_")
+    led21.LEDGER_DIR = d21
+    led21.append({"ts": 100, "sid": "sX", "parent": "glm/glm-5.2", "sub": "数数",
+                  "model": "deepseek/deepseek-flash", "task": "数行数", "ok": True,
+                  "tokens": {"prompt_tokens": 1, "completion_tokens": 1,
+                             "total_tokens": 2},
+                  "wall_s": 0.5, "result_head": "3 行"})
+    eid21 = led21.list_entries(limit=1)[0]["id"]
+    assert led21.append_score(eid21, 7, "质量可以")[0]
+    root21 = tk.Tk()
+    root21.withdraw()
+    try:
+        def pump21(n=20):
+            for _ in range(n):
+                root21.update_idletasks()
+                root21.update()
+                time.sleep(0.02)
+
+        def texts21(w):
+            out = []
+            def walk(x):
+                try:
+                    out.append(str(x.cget("text")))
+                except Exception:
+                    pass
+                for ch in x.winfo_children():
+                    walk(ch)
+            walk(w)
+            return " ".join(out)
+
+        pan21 = fe.LedgerPanel(tk.Frame(root21))
+        pump21()
+        body21 = texts21(pan21.cards.inner)
+        if "质量可以" in body21 or "分7" in body21 or "7/10" in body21:
+            print("PANEL SMOKE FAIL(21) 账本页泄露私有评分: %r" % body21[:200])
+            return 1
+        if "数行数" not in body21:
+            print("PANEL SMOKE FAIL(21) 客观项没了: %r" % body21[:160])
+            return 1
+        # 协议技能入库且 frontmatter 合法
+        sk21 = {s["name"]: s for s in skills21.list_skills()}
+        if "subcontract-loop" not in sk21 or sk21["subcontract-loop"]["source"] != "repo":
+            print("PANEL SMOKE FAIL(21) subcontract-loop 技能没入库")
+            return 1
+    finally:
+        root21.destroy()
+        led21.LEDGER_DIR = old_led21
+        shutil.rmtree(d21, ignore_errors=True)
+
+    # ---- 23) M23 持久权限规则+只读模式: 设置页规则增删/渲染 + 只读胶囊 live 切 + 热刷新 ----
+    import perms as perm23
+    root23 = tk.Tk()
+    root23.withdraw()
+    s_path23 = pm.SETTINGS_STORE
+    s_ex23 = os.path.exists(s_path23)
+    s_bak23 = open(s_path23, encoding="utf-8").read() if s_ex23 else None
+    _s23 = pm.load_settings()          # 干净起点: 清 perm 节(收尾整体恢复真档)
+    _s23.pop("perm", None)
+    pm.save_settings(_s23)
+
+    def labels23(w):
+        out = []
+        for c in w.winfo_children():
+            if isinstance(c, tk.Label):
+                out.append(c.cget("text"))
+            out.extend(labels23(c))
+        return out
+
+    try:
+        frame23 = tk.Frame(root23)
+        sp23 = fe.SettingsPanel(frame23)
+        if "暂无规则" not in " ".join(labels23(sp23._perm_rows)):
+            print("PANEL SMOKE FAIL(23) 初始应显示暂无规则占位")
+            return 1
+        sp23._perm_side = "allow"
+        sp23._perm_ent.insert(0, "bash:git status*")
+        sp23._perm_add()
+        sp23._pick_perm_side("deny")
+        sp23._perm_ent.insert(0, "bash:rm *")
+        sp23._perm_add()
+        node23 = pm.load_settings().get("perm") or {}
+        if (node23.get("allow") != ["bash:git status*"]
+                or node23.get("deny") != ["bash:rm *"]):
+            print("PANEL SMOKE FAIL(23) 规则未落盘: %r" % node23)
+            return 1
+        rows23 = " ; ".join(labels23(sp23._perm_rows))
+        if ("bash:git status*" not in rows23 or "bash:rm *" not in rows23
+                or "允许" not in rows23 or "拒绝" not in rows23):
+            print("PANEL SMOKE FAIL(23) 规则行未渲染: %r" % rows23)
+            return 1
+        sp23._perm_del("deny", "bash:rm *")
+        if (pm.load_settings().get("perm") or {}).get("deny"):
+            print("PANEL SMOKE FAIL(23) 删规则未生效")
+            return 1
+        # 只读胶囊: 聊天窗按钮 + live 切 perms.mode + 拒写放读 + 关回 normal
+        fp23 = _verify.FakeProvider([{"content": "ok"}])
+        app23 = AgentApp(fp23, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="allow", rules={}))
+        pan23 = fe.SessionPanel(tk.Frame(root23), app23)
+        if pan23.btn_readonly.cget("text") != "只读":
+            print("PANEL SMOKE FAIL(23) 只读胶囊初始文案")
+            return 1
+        pan23._toggle_readonly()
+        if (app23.perms.mode != "readonly"
+                or pan23.btn_readonly.cget("text") != "● 只读"):
+            print("PANEL SMOKE FAIL(23) 只读切换未生效")
+            return 1
+        v23, by23 = app23.perms.decide({"name": "edit", "risk": "write"},
+                                       {"path": "x"})
+        if (v23, by23) != ("deny", "readonly-mode"):
+            print("PANEL SMOKE FAIL(23) 只读应拒写: %r" % ((v23, by23),))
+            return 1
+        if app23.perms.decide({"name": "grep", "risk": "read"},
+                              {"pattern": "x"})[0] != "allow":
+            print("PANEL SMOKE FAIL(23) 只读应放行读")
+            return 1
+        pan23._toggle_readonly()
+        if app23.perms.mode != "normal":
+            print("PANEL SMOKE FAIL(23) 只读关回应回 normal")
+            return 1
+        # 热刷新: 自动口径的 Perms 在规则文件出现后 decide 即重读(注入/关闭口径不刷)
+        sbp23 = perm23.RULES_PATH           # main() 开头已指沙箱(不存在=无规则)
+        p23b = perm23.Perms(ask_fn=None, auto="allow")
+        if p23b.decide({"name": "bash", "risk": "exec"},
+                       {"command": "rm -rf x"})[0] != "allow":
+            print("PANEL SMOKE FAIL(23) 沙箱无规则应走 auto=allow")
+            return 1
+        os.makedirs(os.path.dirname(sbp23), exist_ok=True)
+        with open(sbp23, "w", encoding="utf-8") as f23w:
+            json.dump({"perm": {"deny": ["bash:rm *"]}}, f23w)
+        v23c, by23c = p23b.decide({"name": "bash", "risk": "exec"},
+                                  {"command": "rm -rf x"})
+        if v23c != "deny" or not by23c.startswith("rule:deny"):
+            print("PANEL SMOKE FAIL(23) mtime 热刷新未生效: %r" % ((v23c, by23c),))
+            return 1
+    finally:
+        if s_ex23:
+            with open(s_path23, "w", encoding="utf-8") as f23r:
+                f23r.write(s_bak23)
+        elif os.path.exists(s_path23):
+            os.remove(s_path23)
+        root23.destroy()
+
+    # ---- 24) M24 计划模式: 胶囊开→mode+注入指令; 工具侧批准翻回; tick 同步胶囊 ----
+    root24 = tk.Tk()
+    root24.withdraw()
+    try:
+        fp24 = _verify.FakeProvider([{"content": "ok"}])
+        app24 = AgentApp(fp24, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny", rules={}))
+        pan24 = fe.SessionPanel(tk.Frame(root24), app24)
+        if pan24.btn_plan.cget("text") != "计划":
+            print("PANEL SMOKE FAIL(24) 计划胶囊初始文案")
+            return 1
+        pan24._toggle_plan()
+        if (app24.perms.mode != "plan" or pan24.btn_plan.cget("text") != "● 计划"):
+            print("PANEL SMOKE FAIL(24) 计划胶囊开启未生效")
+            return 1
+        msgs24 = [m.get("content", "") for m in app24.loop.messages]
+        if not any("【计划模式】" in c for c in msgs24):
+            print("PANEL SMOKE FAIL(24) 计划模式指令未注入 messages")
+            return 1
+        if "计划模式已开启" not in pan24.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(24) 聊天流缺计划模式提示行")
+            return 1
+        if app24.perms.decide({"name": "edit", "risk": "write"},
+                              {"path": "x"})[1] != "plan-mode":
+            print("PANEL SMOKE FAIL(24) plan 态应拒写")
+            return 1
+        # 工具侧批准 → mode 翻回 normal → _tick_status 把胶囊视觉同步回 ○计划
+        from tools import run_plan_submit
+        ctx24 = app24.loop.ctx
+        ctx24.ask_user = lambda q, h, o: {"label": "批准执行"}
+        tr24 = run_plan_submit({"plan": "1. 调研\n2. 改文件"}, ctx24)
+        if not tr24.ok or app24.perms.mode != "normal":
+            print("PANEL SMOKE FAIL(24) 批准未翻回 normal: %r" % tr24.content[:60])
+            return 1
+        pan24._tick_status()
+        if pan24.btn_plan.cget("text") != "○ 计划":
+            print("PANEL SMOKE FAIL(24) tick 未同步胶囊视觉: %r"
+                  % pan24.btn_plan.cget("text"))
+            return 1
+    finally:
+        root24.destroy()
+
+    # ---- 26) M26 后台任务: bg 工具起任务→bg_done 事件→面板 dim 通知行 ----
+    import time as _t26
+    import re as _re26
+    import bgtask as bg26
+    root26 = tk.Tk()
+    root26.withdraw()
+    try:
+        fp26 = _verify.FakeProvider([{"content": "ok"}])
+        app26 = AgentApp(fp26, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="allow", rules={}))
+        pan26 = fe.SessionPanel(tk.Frame(root26), app26)
+        app26.subscribe(pan26.sink)
+        ctx26 = app26.loop.ctx
+        from tools import run_bg
+        tr26 = run_bg({"action": "run", "command": "echo bgsmoke_ok"}, ctx26)
+        if not tr26.ok:
+            print("PANEL SMOKE FAIL(26) bg run 起不来: %r" % tr26.content[:80])
+            return 1
+        hit26 = None
+        for _ in range(100):                     # 最多 ~5s 等 bg_done
+            pan26._drain()
+            if "后台任务" in pan26.chat.get("1.0", "end"):
+                hit26 = True
+                break
+            _t26.sleep(0.05)
+        if not hit26:
+            print("PANEL SMOKE FAIL(26) 面板没渲染 bg_done 通知行")
+            return 1
+        m26 = _re26.search(r"bg\d+", tr26.content)
+        if not m26 or "bgsmoke_ok" not in bg26.output(m26.group(0)):
+            print("PANEL SMOKE FAIL(26) 日志里没有输出内容")
+            return 1
+    finally:
+        root26.destroy()
+
+    # ---- 27) M27 定时任务: 设置页条目列表/删除 + _fire_sched 发进聊天窗 ----
+    import sched as sched27
+    root27 = tk.Tk()
+    root27.withdraw()
+    try:
+        e27, err27 = sched27.create("30 9 * * *", "晨扫微信", label="晨扫")
+        if not e27:
+            print("PANEL SMOKE FAIL(27) 建条目失败: %s" % err27)
+            return 1
+        sp27 = fe.SettingsPanel(tk.Frame(root27))
+        # labels23 定义在 §23 作用域(main 函数体), 这里直接重用
+        rows_txt27 = " ".join(labels23(sp27._sched_rows))
+        if "晨扫" not in rows_txt27 or "30 9 * * *" not in rows_txt27:
+            print("PANEL SMOKE FAIL(27) 设置页没列出定时条目: %r" % rows_txt27[:120])
+            return 1
+        # 发进聊天窗: 用桩 shell 驱 AppShell._fire_sched(不真开 AppShell)
+        fp27 = _verify.FakeProvider([{"content": "ok"}])
+        app27 = AgentApp(fp27, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny", rules={}))
+        pan27 = fe.SessionPanel(tk.Frame(root27), app27)
+        sent27 = []
+        pan27._launch = lambda text: sent27.append(text)
+        key27 = ("x/y", 1)
+
+        class _ShellStub27:
+            chats = {key27: pan27}
+
+            def _chat_order(self):
+                return [key27]
+        fe.AppShell._fire_sched(_ShellStub27(), e27)
+        if not sent27 or "晨扫微信" not in sent27[0] or "[定时任务" not in sent27[0]:
+            print("PANEL SMOKE FAIL(27) fire 没把 prompt 发进聊天窗: %r" % sent27)
+            return 1
+        if "定时任务" not in pan27.chat.get("1.0", "end"):
+            print("PANEL SMOKE FAIL(27) 聊天流缺 ⏰ dim 行")
+            return 1
+        # 删除条目 → 设置页清空
+        sp27._sched_del(e27["id"])
+        if any(sched27.list_entries()):
+            print("PANEL SMOKE FAIL(27) 删除未生效")
+            return 1
+    finally:
+        root27.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务)")
     return 0
 
 

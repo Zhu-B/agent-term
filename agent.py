@@ -21,6 +21,7 @@ import threading
 import time
 
 import instr
+import hooks as hooks_mod
 import knobs as knobs_mod
 import prompts as prompts_mod
 import session as session_mod
@@ -137,6 +138,8 @@ class SubBusProxy:
         return self._bus.add_sink(sink)
 
     def emit(self, type_, **data):
+        if "sub" in data:      # 已带 sub 打标(嵌套代理链: 分身包分身/流水线节点派分身)
+            return self._bus.emit(type_, **data)   # 内层身份保留, 外层不重复打标
         self._bus.emit(type_, sub=self._sid, sub_label=self._label, **data)
 
 
@@ -148,6 +151,13 @@ def build_sub_sysprompt(cwd, registry, provider="", model="", agent_md=None):
     return (prompts_mod.build_sysprompt(cwd, registry=registry, provider=provider,
                                         model=model, agent_md=agent_md)
             + "\n\n" + prompts_mod.SUB_RULES)
+
+
+# M28: explore 只读探查分身的追加约束(接在子系统提示词尾, 近因最强)
+EXPLORE_SP = (
+    "\n\n【只读探查分身】你是只读探查代理: 只调研取证(读文件/搜代码/查网页), 不写文件"
+    "不修改任何东西; 结论要带证据(路径/行号/引用). 你没有 write/edit 工具是设计如此, "
+    "不要尝试.")
 
 
 class TurnSummary:
@@ -165,7 +175,7 @@ class AgentLoop:
                  todos=None, stream=False, auto_memory=False, ask_user=None,
                  platform=None, memory_level="standard", memory_overwrite=None,
                  sub_provider_fn=None, sub_models=None, sub_allow_other=None,
-                 image_gen=None):
+                 image_gen=None, hooks=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
@@ -177,11 +187,12 @@ class AgentLoop:
         self.knobs = knobs if knobs is not None else {}   # 同一 dict 引用: REPL /knob 原地改
         self.abort = AbortFlag()
         self.perms = perms
+        self.hooks = hooks   # M25: {pre_tool:[..],post_tool:[..]} 快照; None=不挂
         self.ctx = tools.ToolCtx(cwd=cwd or os.getcwd(), abort=self.abort, perms=perms,
                                  bus=bus, session=session, ask_user=ask_user,
                                  platform=platform, memory_overwrite=memory_overwrite,
                                  sub_provider_fn=sub_provider_fn, sub_models=sub_models,
-                                 sub_allow_other=sub_allow_other)
+                                 sub_allow_other=sub_allow_other, hooks=hooks)
         self.ctx.spawn = self._spawn_one   # M14: 循环自己实现分身(工具层不知道 loop)
         self.set_image_gen(image_gen)      # M15: 画图解析器(前端注入); 绑方法挂进 ctx
         # M14 分身状态: seq/children 带锁(并行段多线程写); registry 视图与 AGENT.md 惰性一次
@@ -658,13 +669,16 @@ class AgentLoop:
                 pass
 
     # ------ M14: 分身(子代理) ------
-    def _spawn_one(self, prompt, label="", model=""):
+    def _spawn_one(self, prompt, label="", model="", agent_type="general", inherit=0):
         """派一个分身子代理跑任务, 结论以 ToolRet 回给父模型. exec 在段线程里
-        (见 _run_segment)—— 单条 spawn 也走线程, 父线程才能轮询中断."""
+        (见 _run_segment)—— 单条 spawn 也走线程, 父线程才能轮询中断.
+        M28: agent_type=explore → 只读探查视图(无 write/edit)+只读系统词;
+        inherit=N → 主对话最近 N 条 user/assistant 以 system 注记带给分身当背景."""
         if self.ctx.sub:
             return tools.ToolRet(False, "分身不能再派分身(深度上限 1 层) —— 自己把活干完.")
         if self.abort.stop:
             return tools.ToolRet(False, "父代理已中断, 分身未启动.")
+        explore = agent_type == "explore"
         prompt = prompt.strip()[:SUB_PROMPT_CAP]
         prov, who = self.provider, "%s/%s" % (self.provider.name, self.provider.model)
         if model:
@@ -702,24 +716,44 @@ class AgentLoop:
             self._sub_seq += 1
             sid = "s%d" % self._sub_seq
         label = label or sid
-        reg = self._sub_registry()
+        reg = self._sub_registry(readonly=explore)
         # 默认子与父共用同一个 provider 对象(不 copy —— copy 会连 FakeProvider 的剧本
         # 步进一起复制毁回放; Provider.send 只读配置, 并发无害).
+        sub_sp = build_sub_sysprompt(self.ctx.cwd, reg, prov.name, prov.model,
+                                     self._sub_agent_md())
+        if explore:
+            sub_sp += EXPLORE_SP
         child = AgentLoop(
             prov, reg, SubBusProxy(self.bus, sid, label),
-            sysprompt=build_sub_sysprompt(self.ctx.cwd, reg, prov.name, prov.model,
-                                          self._sub_agent_md()),
+            sysprompt=sub_sp,
             max_iters=SUB_MAX_ITERS, cwd=self.ctx.cwd, session=None,   # 不落 transcript
             perms=self.perms,          # 同一道门: 内层写/执行照弹框确认
             knobs=self.knobs, stream=False, auto_memory=False,
             ask_user=self._sub_ask(label),   # 头加 [标签] 前缀, 答案回各自线程
             platform=None,                   # 分身不直控界面(platform 工具优雅降级)
-            image_gen=self._image_gen_resolver)   # M15: 分身也能画图(解析器透传)
+            image_gen=self._image_gen_resolver,   # M15: 分身也能画图(解析器透传)
+            hooks=self.hooks)                # M25: 分身同吃 pre/post 钩子
         child.ctx.sub = True                     # 深度守卫: 子不能再派
         child.ctx.sub_provider_fn = None         # 子无模型解析器
+        if inherit > 0:                          # M28: 继承主对话最近 N 条当背景
+            # 只数"有内容"的 user/assistant(当前轮的空 assistant=tool_call 消息
+            # 不占名额), 取尾部 N 条 —— inherit=N 就是真给分身看 N 条话.
+            picked = [m for m in self.messages
+                      if m.get("role") in ("user", "assistant")
+                      and str(m.get("content") or "").strip()][-int(inherit):]
+            lines = ["%s: %s" % ("用户" if m.get("role") == "user" else "助手",
+                                 re.sub(r"\s+", " ",
+                                        str(m.get("content"))[:600]))
+                     for m in picked]
+            if lines:
+                child._append({
+                    "role": "system",
+                    "content": "【继承的对话上下文(主对话最近 %d 条, 只作背景了解, "
+                               "不是给你的任务)】\n%s" % (len(lines), "\n".join(lines))})
         child.autocompact_tokens = 0             # 一次性上下文: 不做隐式摘要(防隐形花费)
         with self._sub_lock:
             self._sub_children[sid] = child
+        t0 = time.time()                          # M19: 分包墙钟(账本用)
         try:
             s = child.run_turn(prompt)
         except Exception as ex:
@@ -732,6 +766,26 @@ class AgentLoop:
                 self._sub_usage[k] += (s.usage_total or {}).get(k, 0) or 0
         ok = not s.aborted and not s.error
         body = (s.final_text or "").strip()
+        # M19 分包账本: 每笔分包记一条客观账(失败静默 —— 账本绝不能伤 spawn).
+        # 发起会话取父 sid; runflow 节点分身时 self.session 为 None, bus.session
+        # 经 SubBusProxy 转发照样拿到发起聊天窗的 sid.
+        try:
+            import ledger as ledger_mod
+            ledger_mod.append({
+                "ts": t0,
+                "sid": (self.session.sid if self.session is not None
+                        else getattr(self.bus, "session", "")),
+                "parent": "%s/%s" % (self.provider.name, self.provider.model),
+                "sub": label, "model": who,
+                "task": prompt[:ledger_mod.TASK_HEAD],
+                "ok": ok,
+                "tokens": {"prompt_tokens": s.usage_total.get("prompt_tokens", 0),
+                           "completion_tokens": s.usage_total.get("completion_tokens", 0),
+                           "total_tokens": s.usage_total.get("total_tokens", 0)},
+                "wall_s": round(time.time() - t0, 2),
+                "result_head": body[:ledger_mod.RESULT_HEAD]})
+        except Exception:
+            pass
         head = "[分身 %s · %s] 模型=%s · %d 轮 · in %s/out %s tokens" % (
             sid, label, who, s.iterations,
             s.usage_total.get("prompt_tokens", 0),
@@ -743,9 +797,13 @@ class AgentLoop:
         text = head + "\n—— 分身结论 ——\n" + (body or "(分身没有给出结论)")
         return tools.ToolRet(ok, text[:SUB_RESULT_CAP], truncated=len(text) > SUB_RESULT_CAP)
 
-    def _sub_registry(self):
+    def _sub_registry(self, readonly=False):
         """子代理的工具视图: 排掉 spawn(深度守卫只在 dispatch 层, schemas()/系统提示词
-        的工具清单也要干净 —— 否则模型白试一轮)."""
+        的工具清单也要干净 —— 否则模型白试一轮). readonly=True 再排 write/edit
+        (M28 explore 只读探查分身, 对齐 CC Explore 只读代理; bash 保留 —— 命令仍过
+        同一道 exec 门, 写操作会被门拦住)."""
+        if readonly:
+            return self.registry.view_of(exclude=("spawn", "write", "edit"))
         if self._sub_reg is None:
             self._sub_reg = self.registry.view_of(exclude=("spawn",))
         return self._sub_reg
@@ -807,7 +865,21 @@ class AgentLoop:
         verdict, by = self.perms.decide(tool, parsed)
         self.bus.emit("perm_decision", name=name, decision=verdict, allowed_by=by)
         if verdict == "allow":
-            return self.registry.dispatch(name, args_raw, self.ctx)
+            # M25: pre 钩子(权限之后执行之前); deny → 与权限拒绝同一条自纠通道
+            if getattr(self, "hooks", None):
+                allowed, reason, metas = hooks_mod.run_pre(self.hooks, name, parsed)
+                for m in metas:
+                    self.bus.emit("hook_run", phase="pre", **m)
+                if not allowed:
+                    return tools.ToolRet(
+                        False, "钩子拒绝(%s): %s —— 不要原样重试, 按说明调整或"
+                               "向用户说明." % (name, reason))
+            ret = self.registry.dispatch(name, args_raw, self.ctx)
+            if getattr(self, "hooks", None):
+                for m in hooks_mod.run_post(self.hooks, name, parsed,
+                                            ret.ok, ret.content[:400]):
+                    self.bus.emit("hook_run", phase="post", **m)
+            return ret
         return tools.ToolRet(False, "权限拒绝(%s): 本次 %s 调用未被允许. "
                                   "不要原样重试, 换只读途径或向用户说明." % (by, name))
 

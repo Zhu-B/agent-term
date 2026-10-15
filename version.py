@@ -47,6 +47,14 @@ PROTECTED = frozenset([
     "agent.py", "driver.py", "provider.py", "tools.py", "instr.py", "perms.py",
     "session.py", "memory.py", "mcpclient.py", "at.py", "tui.py", "usage.py",
     "knobs.py", "runlab.py", "dropfiles.py", "extract_pdf.py", "vision.py",
+    "skills.py",     # 技能包存储层(M17)
+    "runflow.py",    # 流水线执行器(M18)
+    "ledger.py",     # 分包账本(M19)
+    "web.py",        # 联网工具后端(M22)
+    "hooks.py",      # 工具前后钩子(M25)
+    "bgtask.py",     # 后台任务(M26)
+    "sched.py",      # 定时任务(M27)
+    "mcpserver.py",  # MCP server 模式(M29)
 ])
 # 可改白名单 = 其余被跟踪文件(frontend/factory/voice/prompts/测试/README/start.bat)
 

@@ -651,6 +651,10 @@ def memory_selfcheck() -> list:
                        mem.read_card("测试卡:一") == "内容甲\n第二行"
                        and mem.read_card("没有的") == "", ""))
         mem.write_card("第二张", "内容乙")
+        # mtime 定死(2026-10-14 实锤: 两张卡同秒落盘 mtime 相同, 排序并列靠
+        # listdir 顺序 → "新卡在前"断言偶发红; 与改动无关的存量 flake)
+        os.utime(os.path.join(d, "测试卡一.md"), (100, 100))
+        os.utime(os.path.join(d, "第二张.md"), (200, 200))
         got = [c["title"] for c in mem.list_cards()]
         checks.append(("memory:list 摘要+新卡在前",
                        got == ["第二张", "测试卡一"]
@@ -1670,8 +1674,612 @@ def memory_merge_selfcheck() -> list:
                        and len(w7) == 1 and w7[0].get("kept") is True
                        and w7[0].get("kept_from") == "旧口味卡"
                        and "更细的口味描述" in mem.read_card(w7[0]["title"]), ""))
+        # 忆库页合并路(2026-10-14 用户拍板: 内容并入+源卡移入遗忘区, 与 agent 的
+        # merge_from 删源留 .bak 不同): 甲(留档)+乙(遗忘区)+不存在卡 → 并入丙
+        mem.write_card("汇甲", "甲文")
+        mem.write_card("汇乙", "乙文", zone="forget")
+        mem.write_card("汇丙", "丙文")
+        ok_m1, note1 = mem.merge_cards("汇丙", ["汇甲", "汇乙", "没有的"])
+        merged_body = mem.read_card("汇丙")
+        checks.append(("忆库合并:内容并入(带分隔头)+源卡进遗忘区+如实报缺",
+                       ok_m1 and "丙文" in merged_body and "### 汇甲" in merged_body
+                       and "甲文" in merged_body and "### 汇乙" in merged_body
+                       and "乙文" in merged_body
+                       and mem.card_exists("汇甲", zone="forget")
+                       and mem.card_exists("汇乙", zone="forget")
+                       and mem.read_card("汇甲") == "甲文"          # 遗忘区仍可读
+                       and "没有的" in note1, note1))
+        checks.append(("忆库合并:目标覆写留 .bak",
+                       os.path.exists(os.path.join(d, "汇丙.md.bak")), ""))
+        ok_m2, note2 = mem.merge_cards("没有目标", ["汇甲"])
+        checks.append(("忆库合并:目标不存在报错不动数据",
+                       (not ok_m2) and "不存在" in note2
+                       and mem.card_exists("汇甲", zone="forget"), note2))
+        ok_m3, note3 = mem.merge_cards("汇丙", ["汇丙", "没有的"])
+        checks.append(("忆库合并:无有效源(自并/全缺)报错不动",
+                       (not ok_m3) and "没有可合并" in note3
+                       and "丙文" in mem.read_card("汇丙"), note3))
     finally:
         mem.MEM_DIR = old
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# ------ 流水线删除/体检/执行 self-check (M18) ------
+class _FlowStubP:
+    """剧本 provider: 按 label 吐固定文本(或第 N 次后崩), 记录收到的 user 文本.
+    零联网, runflow 引擎自检专用."""
+    name, model, family = "stub", "stub-model", "test"
+
+    def __init__(self, script, sleep=0, err_after=0):
+        self.script, self.sleep, self.err_after, self.i = script, sleep, err_after, 0
+        self.calls = []
+
+    def build_payload(self, messages, tools=None, **extra):
+        return {"model": "stub", "messages": messages}
+
+    def send(self, payload, on_chunk=None):
+        self.calls.append(payload["messages"])
+        if self.sleep:
+            time.sleep(self.sleep)
+        self.i += 1
+        if self.script is None and self.i > self.err_after:
+            self.last_error = "stub 网络崩了"
+            return None
+        return provider_mod.ChatResult(
+            message={"role": "assistant", "content": self.script},
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            finish_reason="stop", latency_ms=3, raw={})
+
+    @property
+    def last_error(self):
+        return getattr(self, "_err", "")
+
+    @last_error.setter
+    def last_error(self, v):
+        self._err = v
+
+
+def factory_run_selfcheck() -> list:
+    """流水线删除(进 .trash) + 体检矩阵 + 执行器(零联网 stub): 拼接/轮次/收敛/
+    fail-fast/并行真重叠/中止/超时/perms deny/空输入占位. golden 不重铸
+    (引擎不进 req 场景; req/golden 无工厂状态)."""
+    import factory as fac
+    import runflow
+    import agent as agent_mod
+    checks = []
+    old_retries = agent_mod.RETRIES
+    agent_mod.RETRIES = 0              # 错误路径不睡退避(只影响自检速度)
+    old_flow = fac.FLOW_DIR
+    d = tempfile.mkdtemp(prefix="at_v_flo_")
+    try:
+        fac.FLOW_DIR = d
+        # ---- ① 删除: 主+.bak 轮转全进 .trash ----
+        fm = fac.FlowModel("删档流")
+        fm.add_node("", 0, 0, kind="input", text="起")
+        fac.save_flow(fm)
+        fac.save_flow(fm)
+        fac.save_flow(fm)
+        ok, note = fac.delete_flow("删档流")
+        trash = sorted(os.listdir(os.path.join(d, ".trash")))
+        checks.append(("flow删:主+.bak轮转全进.trash+清单出列",
+                       ok and trash == ["删档流.json", "删档流.json.bak",
+                                        "删档流.json.bak-2"]
+                       and fac.list_flows() == [], str(trash)))
+        ok2, note2 = fac.delete_flow("删档流")
+        checks.append(("flow删:重复删报没有", (not ok2) and "没有" in note2, note2))
+        fac.save_flow(fm)
+        fac.delete_flow("删档流")
+        checks.append(("flow删:撞名 -2 轮转",
+                       os.path.exists(os.path.join(d, ".trash", "删档流.json-2")), ""))
+        ok3, note3 = fac.delete_flow("")
+        checks.append(("flow删:空名拒绝", (not ok3) and "名字" in note3, note3))
+        fac.save_flow(fm)
+        checks.append(("flow删:删后重存干净(不碰 .trash 残留)",
+                       [f["name"] for f in fac.list_flows()] == ["删档流"], ""))
+
+        # ---- ② 体检矩阵 ----
+        def clean_flow():
+            f = fac.FlowModel("体检流")
+            i = f.add_node("", 0, 0, kind="input", text="起点")
+            a = f.add_node("glm/x", 200, 0, label="甲")
+            o = f.add_node("", 400, 0, kind="output")
+            f.add_edge(i["id"], a["id"])
+            f.add_edge(a["id"], o["id"])
+            return f
+        e, w = fac.check_flow(clean_flow(), ["glm/x"])
+        checks.append(("flow检:干净链零报", not e and not w, "%s %s" % (e, w)))
+        fmc = fac.FlowModel("环流")
+        ic = fmc.add_node("", 0, 0, kind="input", text="起")
+        ac = fmc.add_node("glm/x", 200, 0, label="甲")
+        bc = fmc.add_node("glm/x", 200, 100, label="乙")
+        oc = fmc.add_node("", 400, 0, kind="output")
+        fmc.add_edge(ic["id"], ac["id"])
+        fmc.add_edge(ac["id"], bc["id"])
+        fmc.add_edge(bc["id"], ac["id"])   # 甲→乙→甲 成环(add_edge 只拦端口不拦环)
+        fmc.add_edge(bc["id"], oc["id"])
+        e, _ = fac.check_flow(fmc, ["glm/x"])
+        checks.append(("flow检:环检出", any("环" in x for x in e), str(e)))
+        bad = fac.FlowModel("坏图")
+        bad.load_dict({"name": "坏图", "nodes": [
+            {"id": "n1", "kind": "input", "text": "起", "x": 0, "y": 0},
+            {"id": "n2", "kind": "agent", "agent": "glm/x", "x": 1, "y": 0},
+            {"id": "n3", "kind": "output", "x": 2, "y": 0}],
+            "edges": [{"id": "e1", "from": "n1", "to": "n2"},
+                      {"id": "e2", "from": "n2", "to": "n9"}]})
+        e, _ = fac.check_flow(bad, ["glm/x"])
+        checks.append(("flow检:悬空边/输出不可达检出",
+                       any("悬空" in x for x in e) and any("不可达" in x for x in e),
+                       str(e)))
+        bad2 = fac.FlowModel("端口坏")
+        bad2.load_dict({"name": "端口坏", "nodes": [
+            {"id": "n1", "kind": "input", "text": "起", "x": 0, "y": 0},
+            {"id": "n2", "kind": "agent", "agent": "glm/x", "x": 1, "y": 0},
+            {"id": "n3", "kind": "output", "x": 2, "y": 0}],
+            "edges": [{"id": "e1", "from": "n1", "to": "n2"},
+                      {"id": "e2", "from": "n3", "to": "n2"}]})
+        e, _ = fac.check_flow(bad2, ["glm/x"])
+        checks.append(("flow检:端口违规检出", any("端口违规" in x for x in e), str(e)))
+        noin = fac.FlowModel("无输入")
+        a = noin.add_node("glm/x", 0, 0, label="甲")
+        o = noin.add_node("", 200, 0, kind="output")
+        noin.add_edge(a["id"], o["id"])
+        e, _ = fac.check_flow(noin, ["glm/x"])
+        checks.append(("flow检:缺输入块检出", any("输入块" in x for x in e), str(e)))
+        noout = fac.FlowModel("无输出")
+        i = noout.add_node("", 0, 0, kind="input", text="起")
+        a = noout.add_node("glm/x", 200, 0, label="甲")
+        noout.add_edge(i["id"], a["id"])
+        e, _ = fac.check_flow(noout, ["glm/x"])
+        checks.append(("flow检:缺输出块检出", any("输出块" in x for x in e), str(e)))
+        noag = fac.FlowModel("无agent")
+        i = noag.add_node("", 0, 0, kind="input", text="起")
+        o = noag.add_node("", 200, 0, kind="output")
+        noag.add_edge(i["id"], o["id"])
+        e, _ = fac.check_flow(noag, ["glm/x"])
+        checks.append(("flow检:缺agent检出", any("agent 块" in x for x in e), str(e)))
+        e, _ = fac.check_flow(clean_flow(), [])          # 标签不在清单
+        checks.append(("flow检:未知标签检出", any("不可用" in x for x in e), str(e)))
+        empty = clean_flow()
+        empty.nodes[0]["text"] = "  "
+        e, _ = fac.check_flow(empty, ["glm/x"])
+        checks.append(("flow检:空输入检出", any("输入块是空的" in x for x in e), str(e)))
+        warny = clean_flow()
+        warny.add_node("", 0, 100, kind="input", text="第二起点")
+        warny.add_node("", 400, 100, kind="output")
+        warny.add_node("glm/x", 200, 100, label="孤立")
+        warny.add_node("glm/x", 200, 200, label="零入")   # 只有出边? 无 → 孤立
+        e2, w2 = fac.check_flow(warny, ["glm/x"])
+        checks.append(("flow检:多输入/多输出/孤立各入 warnings",
+                       any("2 个输入块" in x for x in w2)
+                       and any("2 个输出块" in x for x in w2)
+                       and any("孤立" in x for x in w2), str(w2)))
+
+        # ---- ③ 执行器(零联网) ----
+        def mk_chain(rounds=1, time_limit=300, parallel=False, node_iters=8):
+            f = fac.FlowModel("执行流")
+            i = f.add_node("", 0, 0, kind="input", text="起点文本")
+            a = f.add_node("A", 200, 0, label="甲", in_p="把收到的转大写")
+            b = f.add_node("B", 400, 0, label="乙")
+            o = f.add_node("", 600, 0, kind="output")
+            f.add_edge(i["id"], a["id"])
+            f.add_edge(a["id"], b["id"])
+            f.add_edge(b["id"], o["id"])
+            f.settings.update({"rounds": rounds, "time_limit_s": time_limit,
+                               "parallel": parallel, "node_max_iters": node_iters})
+            return f, a, b, o
+        evs = []
+        bus = instr.EventBus("v_flo", [evs.append])
+        fm1, a1, b1, o1 = mk_chain()
+        pa, pb = _FlowStubP("甲结果"), _FlowStubP("乙结果")
+        d1 = runflow.run_flow(fm1, {"A": pa, "B": pb}.get, bus)
+        types = [e["type"] for e in evs]
+        checks.append(("flow跑:线性链输出/usage/事件序/指令头",
+                       d1["ok"] and d1["output"] == "乙结果"
+                       and d1["passes_done"] == 1
+                       and sum(u["total_tokens"]
+                               for u in d1["usage_by_node"].values()) == 30
+                       and types[0] == "flow_run_start"
+                       and types.count("flow_node_start") == 2
+                       and types[-1] == "flow_run_end"
+                       and pa.calls[0][-1]["content"].startswith("【本步指令】")
+                       and "起点文本" in pa.calls[0][-1]["content"]
+                       and "甲结果" in pb.calls[0][-1]["content"], str(types[:6])))
+        # 多入边拼接序 + 上游交代头
+        fm2 = fac.FlowModel("拼接流")
+        i2 = fm2.add_node("", 0, 0, kind="input", text="起")
+        x2 = fm2.add_node("X", 200, 0, label="叉")
+        y2 = fm2.add_node("Y", 200, 120, label="丫")
+        c2 = fm2.add_node("C", 400, 60, label="汇")
+        o2 = fm2.add_node("", 600, 60, kind="output")
+        fm2.add_edge(i2["id"], x2["id"])
+        fm2.add_edge(i2["id"], y2["id"])
+        fm2.add_edge(x2["id"], c2["id"])
+        fm2.add_edge(y2["id"], c2["id"], prompt="把这块当参考")
+        fm2.add_edge(c2["id"], o2["id"])
+        fm2.settings["rounds"] = 1
+        px, py, pc = _FlowStubP("X果"), _FlowStubP("Y果"), _FlowStubP("汇果")
+        runflow.run_flow(fm2, {"X": px, "Y": py, "C": pc}.get,
+                         instr.EventBus("v_j", []))
+        c_text = pc.calls[0][-1]["content"]
+        checks.append(("flow跑:多入边按边序拼接+【上游交代】头",
+                       "X果" in c_text and "Y果" in c_text
+                       and c_text.index("X果") < c_text.index("Y果")
+                       and "【上游交代】把这块当参考" in c_text, c_text[:120]))
+        # rounds=3 迭代喂回
+        fm3, a3, b3, o3 = mk_chain(rounds=3)
+        pa3, pb3 = _FlowStubP("轮甲"), _FlowStubP("轮乙")
+        d3 = runflow.run_flow(fm3, {"A": pa3, "B": pb3}.get,
+                              instr.EventBus("v_r3", []))
+        checks.append(("flow跑:rounds=3 三遍+上轮输出喂回",
+                       d3["passes_done"] == 3
+                       and "轮乙" in pa3.calls[1][-1]["content"], ""))
+        # rounds=0 收敛: 恒定输出 → 2 轮停
+        fm4, a4, b4, o4 = mk_chain(rounds=0)
+        pa4, pb4 = _FlowStubP("甲"), _FlowStubP("乙")
+        d4 = runflow.run_flow(fm4, {"A": pa4, "B": pb4}.get,
+                              instr.EventBus("v_cv", []))
+        checks.append(("flow跑:收敛模式 2 轮停(不顶到 10)", d4["passes_done"] == 2, ""))
+        # node_max_iters 上限: 2 轮工具循环后熔断要结论; 0 → 钳 1
+        script = [{"content": "", "tool_calls": [{"id": "t1", "type": "function",
+                    "function": {"name": "read",
+                                 "arguments": '{"path": "x.txt"}'}}]},
+                  {"content": "结论文本"}]
+        fm5, a5, b5, o5 = mk_chain(node_iters=2)
+        fp5 = FakeProvider(script, count_sends=True)
+        d5 = runflow.run_flow(fm5, {"A": fp5, "B": _FlowStubP("乙")}.get,
+                              instr.EventBus("v_mi", []))
+        checks.append(("flow跑:node_max_iters 熔断要结论",
+                       d5["ok"] and fp5.i == 2, "sends=%d" % fp5.i))
+        fm5b, a5b, b5b, o5b = mk_chain(node_iters=0)
+        fp5b = FakeProvider([{"content": "一次成"}], count_sends=True)
+        d5b = runflow.run_flow(fm5b, {"A": fp5b, "B": _FlowStubP("乙")}.get,
+                               instr.EventBus("v_m0", []))
+        checks.append(("flow跑:node_max_iters=0 钳到 1",
+                       d5b["ok"] and fp5b.i == 1, "sends=%d" % fp5b.i))
+        # fail-fast: B 第 2 遍起崩 → 停在第 2 轮, 记错
+        fm6, a6, b6, o6 = mk_chain(rounds=3)
+        pa6, pb6 = _FlowStubP("甲"), _FlowStubP(None, err_after=1)
+        d6 = runflow.run_flow(fm6, {"A": pa6, "B": pb6}.get,
+                              instr.EventBus("v_ff", []))
+        checks.append(("flow跑:fail-fast(节点崩即停+记错)",
+                       (not d6["ok"]) and d6["passes_done"] == 2
+                       and len(d6["errors"]) == 1 and d6["errors"][0][2] == "stub 网络崩了",
+                       str(d6["errors"])))
+        # resolve None 中途: 下游不跑
+        evs7 = []
+        bus7 = instr.EventBus("v_rn", [evs7.append])
+        fm7, a7, b7, o7 = mk_chain()
+        d7 = runflow.run_flow(fm7, {"A": _FlowStubP("甲")}.get, bus7)
+        starts7 = [e["data"]["nid"] for e in evs7 if e["type"] == "flow_node_start"]
+        checks.append(("flow跑:resolve None fail-fast(下游不跑)",
+                       (not d7["ok"]) and d7["errors"][0][0] == b7["id"]
+                       and starts7 == [a7["id"]], str(starts7)))
+        # 空输入占位
+        fm8 = fac.FlowModel("空入流")
+        a8 = fm8.add_node("A", 200, 0, label="甲")
+        o8 = fm8.add_node("", 400, 0, kind="output")
+        fm8.add_edge(a8["id"], o8["id"])
+        fm8.settings["rounds"] = 1
+        pa8 = _FlowStubP("结果")
+        runflow.run_flow(fm8, {"A": pa8}.get, instr.EventBus("v_ei", []))
+        checks.append(("flow跑:空输入占位(防空 user 400)",
+                       "(上游没有传来任何内容)" in pa8.calls[0][-1]["content"], ""))
+        # 并行: 两分支真重叠 + 拼接序
+        fm9 = fac.FlowModel("并行流")
+        i9 = fm9.add_node("", 0, 0, kind="input", text="起")
+        x9 = fm9.add_node("X", 200, 0, label="叉")
+        y9 = fm9.add_node("Y", 200, 120, label="丫")
+        o9 = fm9.add_node("", 400, 60, kind="output")
+        fm9.add_edge(i9["id"], x9["id"])
+        fm9.add_edge(i9["id"], y9["id"])
+        fm9.add_edge(x9["id"], o9["id"])
+        fm9.add_edge(y9["id"], o9["id"])
+        fm9.settings["rounds"] = 1
+        fm9.settings["parallel"] = True
+        ts9 = {}
+        lock9 = threading.Lock()
+
+        class SleepStub(_FlowStubP):
+            def __init__(self, script, tag):
+                super().__init__(script, sleep=0.4)
+                self.tag = tag
+
+            def send(self, payload, on_chunk=None):
+                with lock9:
+                    ts9[self.tag] = time.time()
+                return super().send(payload)
+
+        d9 = runflow.run_flow(fm9, {"X": SleepStub("X果", "x"),
+                                    "Y": SleepStub("Y果", "y")}.get,
+                              instr.EventBus("v_pl", []))
+        overlap = abs(ts9.get("x", 0) - ts9.get("y", 0)) < 0.3
+        checks.append(("flow跑:并行真重叠+拼接序=边序",
+                       d9["ok"] and overlap
+                       and "X果" in d9["output"] and "Y果" in d9["output"]
+                       and d9["output"].index("X果") < d9["output"].index("Y果"),
+                       "%s %r" % (ts9, d9["output"][:80])))
+        # 中止: 阻塞 send + 置旗 2s 内回
+        fm10, a10, b10, o10 = mk_chain()
+
+        class BlockStub(_FlowStubP):
+            def send(self, payload, on_chunk=None):
+                time.sleep(30)
+                return super().send(payload)
+
+        abort10 = agent_mod.AbortFlag()
+        t10 = threading.Thread(target=runflow.run_flow,
+                               args=(fm10, {"A": BlockStub("甲"),
+                                            "B": _FlowStubP("乙")}.get,
+                                     instr.EventBus("v_ab", [])),
+                               kwargs={"abort": abort10})
+        t0 = time.time()
+        t10.start()
+        time.sleep(0.5)
+        abort10.set()
+        t10.join(2.0)
+        checks.append(("flow跑:中止传播(<2s 回, 不挂线程)",
+                       not t10.is_alive() and time.time() - t0 < 2.0, ""))
+        # 超时: 0.4s 限 vs 1.5s 慢节点 → timed_out; 快链不误伤
+        fm11, a11, b11, o11 = mk_chain(time_limit=0.4)
+        t0 = time.time()
+        d11 = runflow.run_flow(fm11, {"A": _FlowStubP("甲"),
+                                      "B": _FlowStubP("乙", sleep=1.5)}.get,
+                               instr.EventBus("v_to", []))
+        checks.append(("flow跑:超时即停(timed_out, 不误判 ok)",
+                       d11["timed_out"] and not d11["ok"]
+                       and time.time() - t0 < 1.6,
+                       "wall=%.2f" % (time.time() - t0)))
+        # perms deny: 节点想跑 bash 被拒 → 自纠走只读 → 终文对; 无落盘
+        fm12, a12, b12, o12 = mk_chain()
+        sb12 = tempfile.mkdtemp(prefix="at_v_perm_")
+        fp12 = FakeProvider([
+            {"content": "", "tool_calls": [{"id": "b1", "type": "function",
+                "function": {"name": "bash",
+                             "arguments": '{"command": "echo ran > sentinel.txt"}'}}]},
+            {"content": "改用只读给出结果"}], count_sends=True)
+        evs12 = []
+        bus12 = instr.EventBus("v_pd", [evs12.append])
+        d12 = runflow.run_flow(fm12, {"A": fp12, "B": _FlowStubP("乙")}.get, bus12,
+                               cwd=sb12, perms=perms_mod.Perms(auto="deny"))
+        decs12 = [e["data"]["decision"] for e in evs12 if e["type"] == "perm_decision"]
+        checks.append(("flow跑:perms deny→自纠只读→终文对/无落盘",
+                       d12["ok"] and fp12.i == 2 and decs12 == ["deny"]
+                       and not os.path.exists(os.path.join(sb12, "sentinel.txt")),
+                       str(decs12)))
+        shutil.rmtree(sb12, ignore_errors=True)
+    finally:
+        fac.FLOW_DIR = old_flow
+        agent_mod.RETRIES = old_retries
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# ------ 图示导出 self-check (M20) ------
+def diagram_selfcheck() -> list:
+    """图示节点(决策/存储/事件/注释)与导出: 纯图示判定/体检零报(有环也零报)/
+    混合流图示节点透传/runflow 透传/SVG 内容/PNG 魔数/matplotlib 缺席降级."""
+    import factory as fac
+    import runflow
+    checks = []
+    fm = fac.FlowModel("纯图")
+    ev = fm.add_node("", 0, 0, kind="event", label="负载到达", text="触发")
+    dc = fm.add_node("", 0, 140, kind="decision", label="触发?", text="滞回")
+    st = fm.add_node("", 220, 280, kind="store", label="账本", text="α染色")
+    fm.add_edge(ev["id"], dc["id"])
+    fm.add_edge(dc["id"], st["id"], prompt="入账")
+    fm.add_edge(st["id"], dc["id"], prompt="权重回挑人")   # 环
+    checks.append(("diagram:纯图示判定+有环体检零报",
+                   fac.is_diagram(fm) is True
+                   and fac.check_flow(fm, []) == ([], []), ""))
+    mix = fac.FlowModel("混合")
+    i = mix.add_node("", 0, 0, kind="input", text="起")
+    d2 = mix.add_node("", 200, 0, kind="decision", label="过?")
+    a2 = mix.add_node("glm/x", 400, 0, label="甲")
+    o2 = mix.add_node("", 600, 0, kind="output")
+    mix.add_edge(i["id"], d2["id"])
+    mix.add_edge(d2["id"], a2["id"], prompt="走")
+    mix.add_edge(a2["id"], o2["id"])
+    checks.append(("diagram:混合流含图示节点体检零报",
+                   fac.is_diagram(mix) is False
+                   and fac.check_flow(mix, ["glm/x"]) == ([], []), ""))
+    # runflow 透传: decision 夹在链里, 文本原样到下游
+    mix.settings["rounds"] = 1
+    pa = _FlowStubP("甲果")
+    d_run = runflow.run_flow(mix, {"glm/x": pa}.get,
+                             instr.EventBus("v_diag", []))
+    checks.append(("diagram:图示节点透传(decision 不拦截不改写)",
+                   d_run["ok"] and d_run["output"] == "甲果"
+                   and "起" in pa.calls[0][-1]["content"]
+                   and "走" in pa.calls[0][-1]["content"], ""))
+    d = tempfile.mkdtemp(prefix="at_v_dia_")
+    try:
+        ok1, err1 = fac.flow_to_svg(fm, os.path.join(d, "t.svg"))
+        svg = open(os.path.join(d, "t.svg"), encoding="utf-8").read() if ok1 else ""
+        checks.append(("diagram:SVG 导出(形状标记/中文/边标签)",
+                       ok1 and "<polygon" in svg and "<ellipse" in svg
+                       and "负载到达" in svg and "入账" in svg, err1))
+        ok2, err2 = fac.flow_to_png(fm, os.path.join(d, "t.png"))
+        png = open(os.path.join(d, "t.png"), "rb").read() if ok2 else b""
+        checks.append(("diagram:PNG 导出(魔数+大小)",
+                       ok2 and png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 1000,
+                       err2))
+        # matplotlib 缺席降级(monkeypatch builtins 打桩, 测完还原)
+        import builtins
+        real_import = builtins.__import__
+
+        def fake_import(name, *a, **k):
+            if str(name).startswith("matplotlib"):
+                raise ImportError("stub no matplotlib")
+            return real_import(name, *a, **k)
+
+        builtins.__import__ = fake_import
+        try:
+            ok3, err3 = fac.flow_to_png(fm, os.path.join(d, "t2.png"))
+        finally:
+            builtins.__import__ = real_import
+        checks.append(("diagram:matplotlib 缺席优雅降级(不抛, 报 err)",
+                       (not ok3) and "matplotlib" in err3, err3))
+        ok4, err4 = fac.flow_to_svg(fac.FlowModel("空图"), os.path.join(d, "e.svg"))
+        checks.append(("diagram:空画布导出报错", (not ok4) and "空" in err4, err4))
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
+# ------ 分包账本 self-check (M19) ------
+def ledger_selfcheck() -> list:
+    """分包账本: 存储层(追加/list 新→旧/过滤/聚合/坏行跳过/并发零交错) +
+    真 spawn 集成(主代理派一笔 → 账本自动落账且字段对) + ledger 工具三动作."""
+    import ledger
+    checks = []
+    old = ledger.LEDGER_DIR
+    d = tempfile.mkdtemp(prefix="at_v_led_")
+    try:
+        ledger.LEDGER_DIR = d
+        # ---- ① 存储层 ----
+        for i in range(5):
+            assert ledger.append({
+                "ts": 1000 + i, "sid": "sAAA" if i < 3 else "sBBB",
+                "parent": "glm/glm-5.2", "sub": "s%d" % (i + 1),
+                "model": "deepseek/deepseek-flash" if i % 2 else "glm/glm-5.2",
+                "task": "任务%d" % i, "ok": i != 3,
+                "tokens": {"prompt_tokens": 10, "completion_tokens": 5,
+                           "total_tokens": 15},
+                "wall_s": 1.2, "result_head": "结论%d" % i})
+        rows = ledger.list_entries(limit=3)
+        checks.append(("ledger:list 新→旧+limit",
+                       [r["task"] for r in rows] == ["任务4", "任务3", "任务2"],
+                       str([r["task"] for r in rows])))
+        checks.append(("ledger:sid/model 子串过滤",
+                       [r["task"] for r in ledger.list_entries(sid="AAA")]
+                       == ["任务2", "任务1", "任务0"]
+                       and [r["task"] for r in ledger.list_entries(model="deepseek")]
+                       == ["任务3", "任务1"], ""))
+        groups = ledger.aggregate()
+        checks.append(("ledger:按发起者→模型聚总(笔数/ok/tokens, 按笔数倒序)",
+                       len(groups) == 2
+                       and groups[0]["calls"] == 3 and groups[0]["ok"] == 3
+                       and groups[0]["tokens"]["total_tokens"] == 45
+                       and groups[1]["calls"] == 2 and groups[1]["ok"] == 1,
+                       str(groups)))
+        with open(os.path.join(d, "ledger.jsonl"), "a", encoding="utf-8") as f:
+            f.write("这不是JSON\n")
+        checks.append(("ledger:坏行跳过不炸",
+                       len(ledger.list_entries(limit=100)) == 5, ""))
+
+        def writer(n):
+            for i in range(25):
+                ledger.append({"ts": n, "task": "线程%d-%d" % (n, i),
+                               "ok": True, "tokens": {"total_tokens": 1}})
+
+        ts = [threading.Thread(target=writer, args=(n,)) for n in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        mine = [r for r in ledger.list_entries(limit=1000)
+                if r.get("task", "").startswith("线程")]
+        checks.append(("ledger:4 线程×25 并发追加零交错(全行可解析)",
+                       len(mine) == 100, "mine=%d" % len(mine)))
+        # ---- ② 真 spawn 集成: 主代理派一笔 → 自动落账 ----
+        sb = tempfile.mkdtemp(prefix="at_v_ledsp_")
+        sess = session_mod.Session("v_led", os.path.join(sb, "session.jsonl"))
+        fp = FakeProvider([
+            {"content": "", "tool_calls": [{"id": "sp1", "type": "function",
+                "function": {"name": "spawn", "arguments": json.dumps(
+                    {"prompt": "数一下 a.txt 有几行", "label": "数数"},
+                    ensure_ascii=False)}}]},
+            {"content": "3 行"},
+            {"content": "分身说 3 行"}], count_sends=True)
+        evs = []
+        bus = instr.EventBus("v_led", [evs.append])
+        loop = agent.AgentLoop(fp, build_registry(), bus, sysprompt="v", cwd=sb,
+                               session=sess, perms=perms_mod.Perms(ask_fn=None))
+        summary = loop.run_turn("派个分身")
+        rows = [r for r in ledger.list_entries(limit=100) if r.get("sid") == "v_led"]
+        checks.append(("ledger:真 spawn 集成(自动落账一条)",
+                       summary.final_text == "分身说 3 行" and len(rows) == 1, str(rows)))
+        r0 = rows[0] if rows else {}
+        checks.append(("ledger:落账字段(sid/parent/sub/model/task/ok/tokens/result)",
+                       r0.get("sid") == "v_led"
+                       and r0.get("parent") == "fake/fake-model"
+                       and r0.get("sub") == "数数"
+                       and r0.get("model") == "fake/fake-model"
+                       and r0.get("task") == "数一下 a.txt 有几行"
+                       and r0.get("ok") is True
+                       and r0.get("tokens", {}).get("total_tokens") == 18
+                       and r0.get("result_head") == "3 行",
+                       str(r0)))
+        # ---- ③ ledger 工具三动作 ----
+        ctx = tools.ToolCtx(cwd=d, bus=bus)
+        reg = build_registry()
+        lt = reg.get("ledger")
+        r1 = reg.dispatch("ledger", json.dumps({"action": "list"}), ctx)
+        r2 = reg.dispatch("ledger", json.dumps({"action": "total"}), ctx)
+        r3 = reg.dispatch("ledger", json.dumps({"action": "query",
+                                                "model": "deepseek"}), ctx)
+        r4 = reg.dispatch("ledger", json.dumps({"action": "x"}), ctx)
+        checks.append(("ledger:工具注册+list/total/query/坏action",
+                       lt is not None and lt["risk"] == "read"
+                       and r1.ok and "数一下" in r1.content
+                       and r2.ok and "聚总" in r2.content
+                       and r3.ok and not r4.ok,
+                       "r4=%r" % r4.content[:60]))
+        # ---- ④ M21 私有评分: 追加/归并/聚合/校验/权限门 ----
+        eid = [r["id"] for r in ledger.list_entries(sid="v_led")][0]
+        ok_s1, err_s1 = ledger.append_score(eid, 7, "质量可以")
+        rows_s = ledger.list_entries(sid="v_led")
+        checks.append(("ledger评分:追加+归并(条目带 _score)",
+                       ok_s1 and rows_s[0].get("_score", {}).get("score") == 7
+                       and rows_s[0].get("_score", {}).get("reason") == "质量可以",
+                       str(rows_s[0].get("_score"))))
+        ledger.append_score(eid, 9, "复核升分")      # 重复评: 以最后一次为准
+        gs = [g for g in ledger.aggregate()
+              if g["parent"] == "fake/fake-model"][0]
+        checks.append(("ledger评分:聚合均分/last/次数",
+                       gs["scores_n"] == 1 and gs["avg_score"] == 9.0
+                       and gs["last_score"] == 9 and gs["last_reason"] == "复核升分",
+                       str(gs)))
+        ok_b1, err_b1 = ledger.append_score(eid, 11, "超范围")
+        ok_b2, err_b2 = ledger.append_score(99999, 5, "坏id")
+        ok_b3, err_b3 = ledger.append_score(eid, 5, "  ")
+        ok_b4, err_b4 = ledger.append_score("x", 5, "非数字id")
+        checks.append(("ledger评分:范围/坏id/空理由/非数字id 四拒",
+                       not ok_b1 and "0-10" in err_b1
+                       and not ok_b2 and "没有 id" in err_b2
+                       and not ok_b3 and "reason" in err_b3
+                       and not ok_b4 and "数字" in err_b4,
+                       "%s|%s|%s|%s" % (err_b1, err_b2, err_b3, err_b4)))
+        lst = reg.get("ledger_score")
+        r5 = reg.dispatch("ledger_score",
+                          json.dumps({"id": eid, "score": 6, "reason": "工具路"},
+                                     ensure_ascii=False), ctx)
+        checks.append(("ledger评分:工具注册(write)+dispatch 落账",
+                       lst is not None and lst["risk"] == "write" and r5.ok
+                       and ledger.list_entries(sid="v_led")[0]
+                       .get("_score", {}).get("score") == 6, ""))
+        # 权限门: agent 想评分 → deny → 事件 + 错误回喂自纠
+        evp = []
+        busp = instr.EventBus("v_ledp", [evp.append])
+        fp_p = FakeProvider([
+            {"content": "", "tool_calls": [{"id": "ls1", "type": "function",
+                "function": {"name": "ledger_score", "arguments": json.dumps(
+                    {"id": eid, "score": 3, "reason": "试试"}, ensure_ascii=False)}}]},
+            {"content": "被拒了就不评了"}])
+        loop_p = agent.AgentLoop(fp_p, build_registry(), busp, sysprompt="v",
+                                 cwd=d, session=sess,
+                                 perms=perms_mod.Perms(ask_fn=None))
+        loop_p.run_turn("评个分")
+        decs = [e["data"]["decision"] for e in evp if e["type"] == "perm_decision"]
+        checks.append(("ledger评分:权限门 deny(写类过门, 拒后模型自纠)",
+                       decs == ["deny"] and loop_p.provider is fp_p
+                       and ledger.list_entries(sid="v_led")[0]
+                       .get("_score", {}).get("score") == 6,
+                       str(decs)))
+        shutil.rmtree(sb, ignore_errors=True)
+    finally:
+        ledger.LEDGER_DIR = old
         shutil.rmtree(d, ignore_errors=True)
     return checks
 
@@ -1718,18 +2326,32 @@ def spawn_selfcheck() -> list:
         # ① 工具层: 未启用降级 / 缺 prompt / label 清洗≤16 透传
         r0 = reg.dispatch("spawn", json.dumps({"prompt": "x"}), tools.ToolCtx(cwd=d))
         seen = []
-        ctx_ok = tools.ToolCtx(cwd=d, spawn=lambda p, l, m: (
-            seen.append((p, l, m)), tools.ToolRet(True, "ok"))[1])
+        seen_at, seen_ih = [], []
+        ctx_ok = tools.ToolCtx(cwd=d, spawn=lambda p, l, m, **kw: (
+            seen.append((p, l, m)),
+            seen_at.append(kw.get("agent_type")), seen_ih.append(kw.get("inherit")),
+            tools.ToolRet(True, "ok"))[-1])
         r1 = reg.dispatch("spawn", json.dumps({}), ctx_ok)
         r2 = reg.dispatch("spawn", json.dumps(
             {"prompt": "干活", "label": " 甲 乙 丙 丁 戊 己 庚 辛 壬 癸 "}), ctx_ok)
+        r3 = reg.dispatch("spawn", json.dumps(
+            {"prompt": "探查", "agent_type": "explore", "inherit": 3}), ctx_ok)
+        r4 = reg.dispatch("spawn", json.dumps(
+            {"prompt": "x", "agent_type": "spy"}), ctx_ok)
+        r5 = reg.dispatch("spawn", json.dumps(
+            {"prompt": "x", "inherit": 99}), ctx_ok)
         lbl = seen[0][1] if seen else ""
         checks.append(("spawn:未启用降级/缺prompt拒/label清洗≤16透传",
                        (not r0.ok) and "未启用" in r0.content
                        and (not r1.ok) and "缺 prompt" in r1.content
-                       and r2.ok and len(seen) == 1 and len(lbl) == 16
+                       and r2.ok and len(lbl) == 16
                        and lbl.startswith("甲 乙 丙") and "\n" not in lbl
                        and seen[0][0] == "干活", ""))
+        checks.append(("spawn:M28 入参(agent_type/inherit 透传, 坏值拒)",
+                       r3.ok and seen_at and seen_at[-1] == "explore"
+                       and seen_ih and seen_ih[-1] == 3
+                       and (not r4.ok) and "agent_type" in r4.content
+                       and (not r5.ok) and "inherit" in r5.content, ""))
 
         # ② 深度守卫(子不能再派) + 无解析器环境给 model 的降级
         lp = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_sp_g", []),
@@ -1748,6 +2370,45 @@ def spawn_selfcheck() -> list:
         checks.append(("spawn:子视图排掉spawn(schemas/清单同源干净)",
                        "spawn" not in v8.tools and len(v8.tools) == len(reg.tools) - 1
                        and (not r8.ok) and "unknown tool" in r8.content, ""))
+
+        # ③' M28 形态学: explore 只读视图/只读系统词 + inherit 继承上下文(全流程)
+        v_ro = reg.view_of(exclude=("spawn", "write", "edit"))
+        checks.append(("spawn:explore 只读视图(write/edit/spawn 无, bash/read 在)",
+                       all(n not in v_ro.tools for n in ("spawn", "write", "edit"))
+                       and "bash" in v_ro.tools and "read" in v_ro.tools, ""))
+        child_caps = []
+
+        def _cap_child(payload):
+            if _is_child(payload):
+                child_caps.append(payload)
+                return True
+            return False
+        prov_m = RuleProvider([
+            (_init, {"content": "", "tool_calls": [tc("m28", {
+                "prompt": "去探查", "agent_type": "explore", "inherit": 3})]}),
+            (_cap_child, {"content": "探查结论"}),
+            (_fin, {"content": "收工"}),
+        ])
+        lp28 = agent.AgentLoop(prov_m, reg, instr.EventBus("v_sp_m28", []),
+                               sysprompt="verify", cwd=d,
+                               preload=[{"role": "user", "content": "用户原话背景ABC"},
+                                        {"role": "assistant", "content": "助手答DEF"}])
+        lp28.run_turn("去吧")
+        ok28 = bool(child_caps)
+        if ok28:
+            cp = child_caps[0]
+            names28 = [(t.get("function") or {}).get("name") for t in cp.get("tools", [])]
+            texts28 = "\n".join(str(m.get("content") or "") for m in cp["messages"])
+        else:
+            names28, texts28 = [], ""
+        checks.append(("spawn:explore 分身全流程(只读系统词+工具清单无写)",
+                       ok28 and "只读探查" in texts28
+                       and "write" not in names28 and "edit" not in names28
+                       and "spawn" not in names28, str(names28)[:100]))
+        checks.append(("spawn:inherit=3 带主对话最近三条当背景(含本轮)",
+                       ok28 and "继承的对话上下文" in texts28
+                       and "用户原话背景ABC" in texts28 and "助手答DEF" in texts28,
+                       texts28[:80]))
 
         # ④ 子模型门控与解析: 开关允许才可点名换家 / 未开点名被拒并指路设置 /
         #    不点名跟父 / 允许但清单没有=回喂候选
@@ -2181,9 +2842,838 @@ def kb_selfcheck() -> list:
     return checks
 
 
+def skills_selfcheck() -> list:
+    """技能包(M17): 预置技能 frontmatter 齐 + 两层合并/同名覆盖/读写删 +
+    工具路(list/load/skill_read 事件) + 系统提示词「可用技能」节(空目录省略).
+    沙箱=临时两层目录改模块属性(C5), 绝不碰真目录."""
+    import prompts as prompts_mod
+    import skills as sk
+    checks = []
+    # ① 真仓库预置层: 3 份以上、每份 parse 通过且 name==文件名主干、无重名
+    seed, errs = [], []
+    try:
+        files = [f for f in os.listdir(sk.REPO_SKILLS_DIR) if f.endswith(".md")]
+    except OSError:
+        files = []
+    for fn in files:
+        try:
+            with open(os.path.join(sk.REPO_SKILLS_DIR, fn), encoding="utf-8",
+                      errors="replace") as f:
+                meta, _, err = sk.parse_frontmatter(f.read())
+        except OSError:
+            errs.append(fn + ":读失败")
+            continue
+        if err:
+            errs.append("%s:%s" % (fn, err))
+        elif (meta or {}).get("name") != fn[:-3]:
+            errs.append("%s:name≠文件名主干" % fn)
+        else:
+            seed.append(fn[:-3])
+    checks.append(("skills:预置≥3 且 frontmatter/name 全对",
+                   len(seed) >= 3 and not errs, "errs=%s seed=%d" % (errs[:5], len(seed))))
+    checks.append(("skills:预置无重名", len(seed) == len(set(seed)), str(seed)))
+    # ② 沙箱两层: 合并/同名覆盖/读写删/提示词节/工具路
+    old_repo, old_user = sk.REPO_SKILLS_DIR, sk.USER_SKILLS_DIR
+    repo_d = tempfile.mkdtemp(prefix="at_v_skr_")
+    user_d = tempfile.mkdtemp(prefix="at_v_sku_")
+    empty = None
+    try:
+        sk.REPO_SKILLS_DIR, sk.USER_SKILLS_DIR = repo_d, user_d
+        ok1, _ = sk.write_skill("alpha-1", "甲技能", "仓库正文", "repo")
+        ok2, _ = sk.write_skill("alpha-1", "个人版甲", "个人正文", "user")
+        ok3, _ = sk.write_skill("beta-1", "乙技能", "乙正文", "user")
+        rows = sk.list_skills()
+        by = {(r["name"], r["source"]): r for r in rows}
+        checks.append(("skills:两层合并/同名覆盖标 shadowed/按名排序",
+                       ok1 and ok2 and ok3
+                       and [r["name"] for r in rows] == ["alpha-1", "alpha-1", "beta-1"]
+                       and by[("alpha-1", "repo")]["shadowed"] is True
+                       and by[("alpha-1", "user")]["shadowed"] is False,
+                       str([(r["name"], r["source"], r["shadowed"]) for r in rows])))
+        body, src = sk.read_skill("alpha-1")
+        checks.append(("skills:read 同名 user 优先/不存在返空",
+                       body == "个人正文" and src == "user"
+                       and sk.read_skill("nope") == ("", ""),
+                       "%r %r" % (body, src)))
+        sk.write_skill("long-1", "长技能", "x" * (sk.CONTENT_CAP + 500), "user")
+        lb, _ = sk.read_skill("long-1")
+        checks.append(("skills:超限截断带标记",
+                       len(lb) > sk.CONTENT_CAP and "截断" in lb
+                       and len(lb) < sk.CONTENT_CAP + 60, ""))
+        with open(os.path.join(user_d, "bad.md"), "w", encoding="utf-8") as f:
+            f.write("没有 frontmatter")
+        with open(os.path.join(repo_d, "mismatch.md"), "w", encoding="utf-8") as f:
+            f.write("---\nname: other-name\ndescription: x\n---\n体")
+        names_now = [r["name"] for r in sk.list_skills()]
+        checks.append(("skills:坏文件/名不对版跳过不炸",
+                       "bad" not in names_now and "mismatch" not in names_now
+                       and names_now.count("alpha-1") == 2, str(names_now)))
+        sp = prompts_mod.build_sysprompt(repo_d, registry=None)
+        checks.append(("skills:提示词节(registry=None 也渲染/无 shadowed 标记)",
+                       "# 可用技能" in sp and "- alpha-1:" in sp and "- beta-1:" in sp
+                       and "被覆盖" not in sp, ""))
+        sp2 = prompts_mod.build_sysprompt(repo_d, registry=build_registry())
+        checks.append(("skills:提示词节在工具清单前+工具清单含 skill",
+                       sp2.index("# 可用技能") < sp2.index("# 可用工具")
+                       and "- skill (read):" in sp2, ""))
+        empty = tempfile.mkdtemp(prefix="at_v_ske_")
+        sk.REPO_SKILLS_DIR, sk.USER_SKILLS_DIR = empty, empty + "u"
+        sp3 = prompts_mod.build_sysprompt(empty, registry=None)
+        checks.append(("skills:空目录整节省略", "# 可用技能" not in sp3, ""))
+        sk.REPO_SKILLS_DIR, sk.USER_SKILLS_DIR = repo_d, user_d
+        evs = []
+        bus = instr.EventBus("v_sk", [evs.append])
+        ctx = tools.ToolCtx(cwd=repo_d, bus=bus)
+        reg = build_registry()
+        skt = reg.get("skill")
+        r1 = reg.dispatch("skill", json.dumps({"action": "list"}), ctx)
+        r2 = reg.dispatch("skill", json.dumps({"action": "load", "name": "alpha-1"}), ctx)
+        r3 = reg.dispatch("skill", json.dumps({"action": "load", "name": "nope"}), ctx)
+        r4 = reg.dispatch("skill", json.dumps({"action": "x"}), ctx)
+        marks = [e["data"] for e in evs if e["type"] == "skill_read"]
+        checks.append(("skills:工具注册/list/load(个人版)/坏名报候选/坏action",
+                       skt is not None and skt["risk"] == "read"
+                       and r1.ok and "alpha-1" in r1.content and "覆盖" in r1.content
+                       and r2.ok and "个人正文" in r2.content and "user" in r2.content
+                       and not r3.ok and "alpha-1" in r3.content and not r4.ok,
+                       "r3=%r r4=%r" % (r3.content[:50], r4.content[:50])))
+        checks.append(("skills:load 发 skill_read 事件",
+                       len(marks) == 1 and marks[0].get("name") == "alpha-1"
+                       and marks[0].get("source") == "user", str(marks)))
+        import glob as _g
+        sk.write_skill("beta-1", "乙技能改", "乙正文改", "user")
+        baks = _g.glob(os.path.join(user_d, "beta-1.md.bak*"))
+        okbad, err = sk.write_skill("BadName", "x", "y", "user")
+        okdel, _ = sk.delete_skill("beta-1", "user")
+        checks.append(("skills:覆写留 .bak/非法名拒绝/删除进 .trash",
+                       bool(baks) and not okbad and bool(err)
+                       and okdel
+                       and os.path.isfile(os.path.join(user_d, ".trash", "beta-1.md")),
+                       "baks=%d err=%r" % (len(baks), err)))
+        checks.append(("skills:删除后清单出列",
+                       "beta-1" not in [r["name"] for r in sk.list_skills()], ""))
+    finally:
+        sk.REPO_SKILLS_DIR, sk.USER_SKILLS_DIR = old_repo, old_user
+        shutil.rmtree(repo_d, ignore_errors=True)
+        shutil.rmtree(user_d, ignore_errors=True)
+        if empty:
+            shutil.rmtree(empty, ignore_errors=True)
+    return checks
+
+
 # ------ Main ------
+def perms_selfcheck() -> list:
+    """持久权限规则+只读模式(M23): 优先级(deny>allow>readonly>read>always)/通配/
+    参数串口径/load_rules 容错/三处防线源码口径(不 import 前端, 读文件)."""
+    import perms as pm
+    checks = []
+    BASH = {"name": "bash", "risk": "exec"}
+    WRITE = {"name": "edit", "risk": "write"}
+    FETCH = {"name": "web_fetch", "risk": "read"}
+
+    # ① allow 免问放行 / deny 压 auto=allow / deny 压会话 always
+    rules = {"allow": ["bash:git status*"], "deny": ["bash:rm *", "bash:git push*"]}
+    p = pm.Perms(ask_fn=None, auto="allow", rules=rules)
+    v, by = p.decide(BASH, {"command": "git status"})
+    checks.append(("perm:allow 规则免问放行",
+                   (v, by) == ("allow", "rule:allow:bash:git status*"), by))
+    v, by = p.decide(BASH, {"command": "rm -rf /"})
+    checks.append(("perm:deny 规则压 auto=allow",
+                   (v, by) == ("deny", "rule:deny:bash:rm *"), by))
+    p.always.add("bash")
+    v, by = p.decide(BASH, {"command": "git push --force"})
+    checks.append(("perm:deny 压会话 always", v == "deny" and by.startswith("rule:deny"), by))
+
+    # ② deny 可挡只读工具; 非 bash 参数串 k=v 连排; 整工具规则不误伤他工具
+    p2 = pm.Perms(rules={"deny": ["web_fetch", "read:*secret*"]})
+    checks.append(("perm:deny 可挡只读工具",
+                   p2.decide(FETCH, {"url": "https://x.com"})[0] == "deny", ""))
+    checks.append(("perm:非bash参数串 k=v 匹配",
+                   p2.decide({"name": "read", "risk": "read"},
+                             {"path": "data/secret.txt"})[0] == "deny", ""))
+    checks.append(("perm:整工具规则不误伤",
+                   p2.decide({"name": "grep", "risk": "read"},
+                             {"pattern": "secret"})[0] == "allow", ""))
+
+    # ③ 只读模式: 拒写/拒exec/放行read; normal 不受影响; mode 字段 live 切换
+    p3 = pm.Perms(ask_fn=lambda t, a: "allow", mode="readonly")
+    v, by = p3.decide(WRITE, {"path": "a.txt"})
+    checks.append(("perm:只读模式拒写(理由=readonly-mode)",
+                   (v, by) == ("deny", "readonly-mode"), by))
+    checks.append(("perm:只读模式拒 exec",
+                   p3.decide(BASH, {"command": "echo 1"})[0] == "deny", ""))
+    checks.append(("perm:只读模式放行 read",
+                   p3.decide(FETCH, {"url": "https://x"}) == ("allow", "risk:read"), ""))
+    p4 = pm.Perms(ask_fn=lambda t, a: "allow")
+    checks.append(("perm:normal 模式写走问人",
+                   p4.decide(WRITE, {"path": "a"}) == ("allow", "user-allow"), ""))
+    p4.mode = "readonly"
+    checks.append(("perm:mode 字段 live 切换立即生效",
+                   p4.decide(WRITE, {"path": "a"})[0] == "deny", ""))
+
+    # ④ load_rules: 读 perm 节 / 坏文件容错为无规则
+    import tempfile
+    d = tempfile.mkdtemp(prefix="at_v_perm_")
+    sp = os.path.join(d, "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"perm": {"allow": ["web_search"], "deny": ["bash:shutdown*"]},
+                   "chat": {"auto_memory": True}}, f, ensure_ascii=False)
+    r = pm.load_rules(sp)
+    checks.append(("perm:load_rules 读 perm 节",
+                   r == {"allow": ["web_search"], "deny": ["bash:shutdown*"]}, str(r)))
+    with open(sp, "w", encoding="utf-8") as f:
+        f.write("{broken")
+    checks.append(("perm:坏 settings 容错=无规则",
+                   pm.load_rules(sp) == {"allow": [], "deny": []}, ""))
+
+    # ⑤ 防线口径(读源码不 import 前端): 客制化/runflow/runlab 必须关持久规则
+    marks = (("frontend.py", "Perms(ask_fn=self._ask, rules={})"),
+             ("factory.py", "Perms(ask_fn=flow_ask, rules={})"),
+             ("runlab.py", 'else "deny", rules={})'))
+    for fn, mark in marks:
+        with open(os.path.join(BASE, fn), encoding="utf-8") as f:
+            src = f.read()
+        checks.append(("perm:%s 关持久规则(防线/实验口径)" % fn, mark in src, mark))
+    return checks
+
+
+def plan_selfcheck() -> list:
+    """计划模式(M24): perms.plan 拒写放读 / plan_submit 无桥降级 / 四路审批
+    (批准·取消翻 mode, 继续完善·跳过留 plan) / 注册表+BASE_RULES 接入."""
+    import perms as pm
+    import tools as tools_mod
+    import prompts as prompts_mod
+    checks = []
+    p = pm.Perms(ask_fn=None, auto="allow", mode="plan")
+    checks.append(("plan:计划模式拒写",
+                   p.decide({"name": "edit", "risk": "write"},
+                            {"path": "a"}) == ("deny", "plan-mode"), ""))
+    checks.append(("plan:计划模式拒 exec",
+                   p.decide({"name": "bash", "risk": "exec"},
+                            {"command": "x"})[0] == "deny", ""))
+    checks.append(("plan:计划模式放行读",
+                   p.decide({"name": "grep", "risk": "read"},
+                            {"pattern": "x"}) == ("allow", "risk:read"), ""))
+
+    class Ctx24:                      # 最小 ctx 桩: ask_user/perms/bus
+        def __init__(self, ask, perms=None):
+            self.ask_user, self.perms, self.bus = ask, perms, None
+
+    tr = tools_mod.run_plan_submit({"plan": "步骤"}, Ctx24(None))
+    checks.append(("plan:无审批界面降级报错",
+                   not tr.ok and "审批界面" in tr.content, tr.content[:60]))
+    tr = tools_mod.run_plan_submit({}, Ctx24(None))
+    checks.append(("plan:缺 plan 校验",
+                   not tr.ok and "缺 plan" in tr.content, ""))
+
+    def run_with(ans, perms):
+        ctx = Ctx24(lambda q, h, o: ans, perms)
+        return tools_mod.run_plan_submit({"plan": "1. 调研\n2. 改文件"}, ctx), ctx
+
+    tr, ctx = run_with({"label": "批准执行"}, pm.Perms(mode="plan"))
+    checks.append(("plan:批准→翻回 normal+开工指引",
+                   tr.ok and "已批准" in tr.content
+                   and ctx.perms.mode == "normal", ctx.perms.mode))
+    tr, ctx = run_with({"label": "取消"}, pm.Perms(mode="plan"))
+    checks.append(("plan:取消→翻回 normal+停工指引",
+                   tr.ok and "取消" in tr.content
+                   and ctx.perms.mode == "normal", ctx.perms.mode))
+    tr, ctx = run_with({"label": "继续完善"}, pm.Perms(mode="plan"))
+    checks.append(("plan:继续完善→留计划模式",
+                   tr.ok and "继续完善" in tr.content
+                   and ctx.perms.mode == "plan", ctx.perms.mode))
+    tr, ctx = run_with({"skipped": True}, pm.Perms(mode="plan"))
+    checks.append(("plan:跳过→留计划模式等答复",
+                   tr.ok and "跳过" in tr.content
+                   and ctx.perms.mode == "plan", ctx.perms.mode))
+
+    names = [t["name"] for t in tools_mod.BUILTIN]
+    checks.append(("plan:plan_submit 进注册表", "plan_submit" in names, ""))
+    checks.append(("plan:BASE_RULES 计划模式行",
+                   "plan_submit" in prompts_mod.BASE_RULES, ""))
+    return checks
+
+
+def hook_selfcheck() -> list:
+    """钩子层(M25): 加载/glob 匹配/真子进程跑(批准·否决·超时放行·坏输出放行)/
+    pre·post 两相 / agent 分发缝集成(deny 回喂) / 挂载口径源码标记."""
+    import hooks as hk
+    import tools as tools_mod
+    checks = []
+    # ① load_hooks: 临时 settings 解析 + 坏条目丢弃 + 坏文件容错
+    import tempfile
+    d = tempfile.mkdtemp(prefix="at_v_hook_")
+    sp = os.path.join(d, "settings.json")
+    with open(sp, "w", encoding="utf-8") as f:
+        json.dump({"hooks": {"pre_tool": [
+            {"match": "bash", "command": "X"},            # 合法
+            {"match": "", "command": "Y"},                # 缺 match 丢弃
+            {"match": "write", "command": ""},            # 缺 command 丢弃
+            "garbage"],                                   # 非对象丢弃
+            "post_tool": [{"match": "*", "command": "Z"}]}}, f,
+            ensure_ascii=False)
+    hh = hk.load_hooks(sp)
+    checks.append(("hook:load_hooks 解析+坏条目丢弃",
+                   hh == {"pre_tool": [{"match": "bash", "command": "X"}],
+                          "post_tool": [{"match": "*", "command": "Z"}]}, str(hh)))
+    with open(sp, "w", encoding="utf-8") as f:
+        f.write("{broken")
+    checks.append(("hook:坏 settings 容错",
+                   hk.load_hooks(sp) == {p: [] for p in hk.PHASES}, ""))
+    checks.append(("hook:glob 匹配",
+                   [e["command"] for e in hk.entries_for(
+                       {"pre_tool": [{"match": "ba*", "command": "A"},
+                                     {"match": "read", "command": "B"}]},
+                       "pre_tool", "bash")] == ["A"], ""))
+
+    # ② 真子进程: 否决/放行/超时放行(用临时脚本, 免 shell 引号地狱)
+    import sys as _sys
+    deny_py = os.path.join(d, "deny.py")
+    with open(deny_py, "w", encoding="utf-8") as f:
+        f.write("import json,sys\njson.load(sys.stdin)\n"
+                "print(json.dumps({'decision':'deny','reason':'guard said no'}))\n")
+    ok_py = os.path.join(d, "ok.py")
+    with open(ok_py, "w", encoding="utf-8") as f:
+        f.write("import json,sys\njson.load(sys.stdin)\nprint('not json')\n")
+    slow_py = os.path.join(d, "slow.py")
+    with open(slow_py, "w", encoding="utf-8") as f:
+        f.write("import json,sys,time\njson.load(sys.stdin)\ntime.sleep(30)\n")
+    py = '"%s"' % _sys.executable.replace("\\", "/")
+    hooks_deny = {"pre_tool": [{"match": "bash",
+                                "command": "%s \"%s\"" % (py, deny_py.replace("\\", "/"))}]}
+    allowed, reason, metas = hk.run_pre(hooks_deny, "bash", {"command": "echo x"})
+    checks.append(("hook:pre 否决(stderr=None, reason 回传)",
+                   (not allowed) and "guard said no" in reason
+                   and metas[0]["decision"] == "deny", reason[:60]))
+    hooks_ok = {"pre_tool": [{"match": "bash",
+                              "command": "%s \"%s\"" % (py, ok_py.replace("\\", "/"))}]}
+    allowed, _r, metas = hk.run_pre(hooks_ok, "bash", {"command": "echo x"})
+    checks.append(("hook:坏输出放行(非 JSON stdout)",
+                   allowed and metas[0]["decision"] is None and metas[0]["rc"] == 0,
+                   str(metas[0])))
+    hooks_slow = {"pre_tool": [{"match": "bash",
+                                "command": "%s \"%s\"" % (py, slow_py.replace("\\", "/"))}]}
+    allowed, _r, metas = hk.run_pre(hooks_slow, "bash", {}, timeout=1.0)
+    checks.append(("hook:超时放行+记 error",
+                   allowed and metas[0]["error"].startswith("超时"), metas[0]["error"]))
+    metas = hk.run_post({"post_tool": [{"match": "*",
+                                        "command": "%s \"%s\"" % (py, ok_py.replace("\\", "/"))}]},
+                         "write", {"path": "a"}, True, "写好了 3 行")
+    checks.append(("hook:post 记录不否决",
+                   len(metas) == 1 and metas[0]["decision"] is None, ""))
+
+    # ③ agent 分发缝: pre deny → error ToolRet 回喂; 放行 → 正常执行
+    loop = _hook_loop(hooks_deny)
+    ret = loop._gate_and_dispatch("bash", json.dumps({"command": "echo hi"}))
+    checks.append(("hook:分发缝 deny 回喂",
+                   (not ret.ok) and "钩子拒绝" in ret.content
+                   and "guard said no" in ret.content, ret.content[:70]))
+    loop2 = _hook_loop(hooks_ok)
+    ret2 = loop2._gate_and_dispatch("bash", json.dumps({"command": "echo hi"}))
+    checks.append(("hook:分发缝放行执行", ret2.ok and "hi" in ret2.content,
+                   ret2.content[:50]))
+
+    # ④ 挂载口径源码标记: REPL/one-shot/前端聊天窗注入; runlab/客制化/runflow 不挂
+    marks_yes = (("at.py", "hooks=hooks_mod.load_hooks()"),
+                 ("frontend.py", "hooks=hooks_mod.load_hooks(),"))
+    for fn, mark in marks_yes:
+        with open(os.path.join(BASE, fn), encoding="utf-8") as f:
+            src = f.read()
+        checks.append(("hook:%s 注入钩子" % fn, src.count(mark) >= (2 if fn == "at.py" else 1),
+                       mark))
+    for fn in ("runlab.py", "factory.py"):
+        with open(os.path.join(BASE, fn), encoding="utf-8") as f:
+            src = f.read()
+        checks.append(("hook:%s 不挂钩子(实验/每跑口径)" % fn,
+                       "load_hooks" not in src, ""))
+    return checks
+
+
+def _hook_loop(hooks):
+    """hook_selfcheck 用的最小 AgentLoop(perms=auto allow, 注入钩子)."""
+    import agent as agent_mod
+    import instr as instr_mod
+    import perms as pm
+    from tools import build_registry
+    return agent_mod.AgentLoop(
+        _verify_provider_stub(), build_registry(), instr_mod.EventBus("hooktest", []),
+        sysprompt="verify", perms=pm.Perms(auto="allow", rules={}), hooks=hooks)
+
+
+def _verify_provider_stub():
+    """最小 provider 桩(只满足 AgentLoop 构造, 不发请求)."""
+    class _P:
+        name, model = "fake", "fake-model"
+        key_env = ""
+        vision = False
+        def send(self, payload, on_chunk=None):
+            raise RuntimeError("hook 自检不发请求")
+    return _P()
+
+
+def bgtask_selfcheck() -> list:
+    """后台任务(M26): start→看守回调→output→list→stop 树杀→stop 幂等 /
+    工具层 run 过 exec 门(拒·放行)→bg_done 落总线→output 取回→未知 id 如实报."""
+    import time as _time
+    import re as _re_bg
+    import bgtask as bg
+    import tools as tools_mod
+    import perms as pm
+    checks = []
+    sb = tempfile.mkdtemp(prefix="at_v_bg_")
+    old_dir = bg.BG_DIR
+    bg.BG_DIR = os.path.join(sb, "bg")
+    try:
+        done = []
+        tid, _path, _meta = bg.start("echo bg_hello_check",
+                                     on_done=lambda i, rc, s: done.append((i, rc)))
+        ok_wait = False
+        for _ in range(80):                      # 最多 ~4s
+            if done:
+                ok_wait = True
+                break
+            _time.sleep(0.05)
+        checks.append(("bg:start→看守线程回调收工",
+                       ok_wait and done and done[0] == (tid, 0), str(done)))
+        out = bg.output(tid)
+        checks.append(("bg:output 含 stdout", "bg_hello_check" in out, out[:60]))
+        checks.append(("bg:info/list 结束态 rc=0",
+                       bg.info(tid)["running"] is False
+                       and bg.info(tid)["rc"] == 0, ""))
+        import sys as _s2
+        slow = '"%s" -c "import time; time.sleep(30)"' % _s2.executable.replace("\\", "/")
+        tid2, _p2, _ = bg.start(slow)
+        checks.append(("bg:慢任务在跑", bg.info(tid2)["running"] is True, ""))
+        checks.append(("bg:stop 动手", bg.stop(tid2) is True, ""))
+        _time.sleep(0.6)
+        checks.append(("bg:stop 后结束", bg.info(tid2)["running"] is False,
+                       str(bg.info(tid2))))
+        checks.append(("bg:stop 已结束返回 False", bg.stop(tid2) is False, ""))
+
+        class _Bus:
+            def __init__(self):
+                self.events = []
+
+            def emit(self, t, **d):
+                self.events.append((t, d))
+
+        class _Ctx:
+            def __init__(self, perms, bus):
+                self.perms, self.bus, self.hooks = perms, bus, None
+
+        tr = tools_mod.run_bg({"action": "run", "command": "echo x"},
+                              _Ctx(pm.Perms(auto="deny", rules={}), _Bus()))
+        checks.append(("bg:工具层 run 过 exec 门(deny 拒)",
+                       not tr.ok and "权限拒绝" in tr.content, tr.content[:60]))
+        bus = _Bus()
+        ctx = _Ctx(pm.Perms(auto="allow", rules={}), bus)
+        tr = tools_mod.run_bg({"action": "run", "command": "echo bg_tool_ok"}, ctx)
+        m = _re_bg.search(r"bg\d+", tr.content)
+        checks.append(("bg:工具层 run 放行起任务", tr.ok and m is not None,
+                       tr.content[:60]))
+        tid3 = m.group(0) if m else ""
+        for _ in range(80):
+            if any(t == "bg_done" for t, _d in bus.events):
+                break
+            _time.sleep(0.05)
+        checks.append(("bg:bg_done 事件落总线",
+                       any(t == "bg_done" and d.get("id") == tid3
+                           for t, d in bus.events), ""))
+        tr = tools_mod.run_bg({"action": "output", "id": tid3}, ctx)
+        checks.append(("bg:工具层 output 取回", tr.ok and "bg_tool_ok" in tr.content, ""))
+        tr = tools_mod.run_bg({"action": "output", "id": "bg999"}, ctx)
+        checks.append(("bg:未知 id 如实报",
+                       not tr.ok and "没有后台任务" in tr.content, ""))
+        tr = tools_mod.run_bg({"action": "list"}, ctx)
+        checks.append(("bg:list 渲染", tr.ok and tid3 in tr.content,
+                       tr.content[:60]))
+    finally:
+        bg.BG_DIR = old_dir
+    names = [t["name"] for t in tools_mod.BUILTIN]
+    checks.append(("bg:工具进注册表", "bg" in names, ""))
+    return checks
+
+
+def sched_selfcheck() -> list:
+    """定时任务(M27): cron 域解析(*/n·区间·清单·周编码)/next_fire 跨日/
+    create·delete·list 往返/坏 cron 拒/poll 触发+防重发+一次性即删/工具层过写门."""
+    from datetime import datetime as _dt
+    import sched as sc
+    import tools as tools_mod
+    import perms as pm
+    checks = []
+    # ① 域解析与匹配(周日=0 的换算: 2026-10-11 是周日)
+    f = sc.parse_cron("*/15 9-11 1,15 * 0")
+    checks.append(("sched:cron 域解析",
+                   f[0] == frozenset({0, 15, 30, 45}) and f[1] == frozenset({9, 10, 11})
+                   and f[2] == frozenset({1, 15}) and f[4] == frozenset({0}), ""))
+    checks.append(("sched:周日匹配(dow 0=周日)",
+                   sc._matches(f, _dt(2026, 11, 1, 9, 30)) is True, ""))
+    checks.append(("sched:周一不匹配 dow=0",
+                   sc._matches(sc.parse_cron("30 9 * * 0"), _dt(2026, 10, 12, 9, 30))
+                   is False, ""))
+    # ② next_fire: 当天未到→今天; 已过→明天; 不存在日→None
+    nf = sc.next_fire("30 9 * * *", _dt(2026, 10, 15, 8, 0))
+    checks.append(("sched:next_fire 当天未到",
+                   nf == _dt(2026, 10, 15, 9, 30), str(nf)))
+    nf = sc.next_fire("30 9 * * *", _dt(2026, 10, 15, 10, 0))
+    checks.append(("sched:next_fire 已过滚明天",
+                   nf == _dt(2026, 10, 16, 9, 30), str(nf)))
+    checks.append(("sched:无命中日返 None",
+                   sc.next_fire("0 0 30 2 *", _dt(2026, 10, 15)) is None, ""))
+    # ③ 存储往返 + 坏 cron/空 prompt 拒
+    import tempfile
+    d = tempfile.mkdtemp(prefix="at_v_sched_")
+    sp = os.path.join(d, "schedule.json")
+    old = sc.SCHED_FILE
+    sc.SCHED_FILE = sp
+    try:
+        e1, err = sc.create("30 9 * * *", "扫一遍微信任务", label="晨扫")
+        checks.append(("sched:create 往返", e1 and not err
+                       and e1["id"] == "t1" and e1["recurring"] is True, str(err)))
+        e2, _e = sc.create("0 18 * * 1-5", "收工提醒", recurring=False)
+        checks.append(("sched:自增 id", e2["id"] == "t2" and e2["recurring"] is False, ""))
+        _bad, err_bad = sc.create("99 * * * *", "x")
+        checks.append(("sched:坏 cron 拒", _bad is None and "不合法" in err_bad, err_bad))
+        _bad2, err2 = sc.create("* * * * *", "  ")
+        checks.append(("sched:空 prompt 拒", _bad2 is None and "prompt" in err2, ""))
+        checks.append(("sched:list", len(sc.list_entries()) == 2, ""))
+        # ④ poll: 到点触发+last_fire 防重发+一次性发完即删
+        fired = sc.poll(now=_dt(2026, 10, 15, 9, 30, 20), start=_dt(2026, 10, 15, 9, 29, 50))
+        checks.append(("sched:poll 到点触发",
+                       [e["id"] for e in fired] == ["t1"], str(fired)[:80]))
+        again = sc.poll(now=_dt(2026, 10, 15, 9, 30, 40), start=_dt(2026, 10, 15, 9, 30, 20))
+        checks.append(("sched:同分钟不重发", again == [], str(again)[:60]))
+        fired2 = sc.poll(now=_dt(2026, 10, 16, 9, 30, 5), start=_dt(2026, 10, 16, 9, 29, 40))
+        checks.append(("sched:次日再触发", [e["id"] for e in fired2] == ["t1"], ""))
+        fired3 = sc.poll(now=_dt(2026, 10, 19, 18, 0, 10), start=_dt(2026, 10, 19, 17, 59, 40))
+        checks.append(("sched:一次性(t2)触发后即删",
+                       [e["id"] for e in fired3] == ["t2"]
+                       and "t2" not in [e["id"] for e in sc.list_entries()], ""))
+        checks.append(("sched:delete", sc.delete("t1") is True
+                       and sc.delete("t1") is False, ""))
+        # ⑤ 工具层: create 过 write 门(deny 拒 / allow 放行)
+        class _Bus27:
+            def __init__(self):
+                self.events = []
+
+            def emit(self, t, **d):
+                self.events.append((t, d))
+
+        class _Ctx27:
+            def __init__(self, perms, bus):
+                self.perms, self.bus, self.hooks = perms, bus, None
+        tr = tools_mod.run_schedule(
+            {"action": "create", "cron": "30 9 * * *", "prompt": "x"},
+            _Ctx27(pm.Perms(auto="deny", rules={}), _Bus27()))
+        checks.append(("sched:工具层 create 过写门(拒)",
+                       not tr.ok and "权限拒绝" in tr.content, tr.content[:60]))
+        ctx27 = _Ctx27(pm.Perms(auto="allow", rules={}), _Bus27())
+        tr = tools_mod.run_schedule(
+            {"action": "create", "cron": "31 9 * * *", "prompt": "工具建的"}, ctx27)
+        checks.append(("sched:工具层 create 放行落库",
+                       tr.ok and any(e["prompt"] == "工具建的"
+                                     for e in sc.list_entries()), tr.content[:60]))
+        tr = tools_mod.run_schedule({"action": "list"}, ctx27)
+        checks.append(("sched:工具层 list", tr.ok and "工具建的" in tr.content, ""))
+    finally:
+        sc.SCHED_FILE = old
+    names = [t["name"] for t in tools_mod.BUILTIN]
+    checks.append(("sched:工具进注册表", "schedule" in names, ""))
+    return checks
+
+
+def mcpserver_selfcheck() -> list:
+    """MCP server 模式(M29): 进程内 serve 全链路(握手→tools/list→tools/call→
+    EOF) / 只读暴露面(bash/write 不在) / 未知工具 JSON-RPC error / 坏行不断线 /
+    ensure_ascii 线上安全."""
+    import io
+    import mcpserver as ms
+    import tools as tools_mod
+    checks = []
+    d = tempfile.mkdtemp(prefix="at_v_mcps_")
+    with open(os.path.join(d, "hello.txt"), "w", encoding="utf-8") as f:
+        f.write("mcp server 你好")
+    reg = build_registry()
+    ctx = tools_mod.ToolCtx(cwd=d)
+    lines = [
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {}}),
+        json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "read",
+                               "arguments": {"path": "hello.txt"}}}),
+        json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "bash",
+                               "arguments": {"command": "echo x"}}}),
+        "{broken json",
+        json.dumps({"jsonrpc": "2.0", "id": 6, "method": "no/such"}),
+    ]
+    out = io.StringIO()
+    ms.serve(io.StringIO("\n".join(lines) + "\n"), out, reg, ctx)
+    replies = [json.loads(ln) for ln in out.getvalue().splitlines() if ln.strip()]
+    by_id = {r.get("id"): r for r in replies if isinstance(r, dict)}
+    r1 = by_id.get(1) or {}
+    checks.append(("mcps:initialize 握手",
+                   (r1.get("result") or {}).get("serverInfo", {}).get("name")
+                   == "agent-term", str(r1)[:100]))
+    names2 = [t.get("name") for t in
+              ((by_id.get(2) or {}).get("result") or {}).get("tools", [])]
+    checks.append(("mcps:tools/list 只读暴露面(read/web 在, bash/write 不在)",
+                   set(names2) == set(ms.EXPOSED)
+                   and "bash" not in names2 and "write" not in names2,
+                   str(names2)))
+    r3 = by_id.get(3) or {}
+    text3 = ((r3.get("result") or {}).get("content") or [{}])[0].get("text", "")
+    checks.append(("mcps:tools/call read 真执行(中文内容)",
+                   (r3.get("result") or {}).get("isError") is not True
+                   and "mcp server 你好" in text3, text3[:60]))
+    r4 = by_id.get(4) or {}
+    checks.append(("mcps:未知/未暴露工具 → JSON-RPC error",
+                   "error" in r4 and "unknown tool" in str(r4["error"]), str(r4)[:80]))
+    r6 = by_id.get(6) or {}
+    checks.append(("mcps:未知 method → -32601",
+                   (r6.get("error") or {}).get("code") == -32601, ""))
+    parse_err = [r for r in replies if r.get("id") is None and "error" in r]
+    checks.append(("mcps:坏行回 parse error 且通道不断(后续 6 号包仍在)",
+                   parse_err and by_id.get(6) is not None, ""))
+    checks.append(("mcps:线上回包 ensure_ascii(纯 ASCII)",
+                   out.getvalue().isascii(), ""))
+    # 真子进程冒烟: python mcpserver.py 握手一轮(M15.2 编码红线)
+    import subprocess
+    import sys as _s3
+    p = subprocess.Popen([_s3.executable, "mcpserver.py"],
+                         cwd=BASE, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        wire = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {}}).encode("utf-8") + b"\n"
+        resp_b, _ = p.communicate(wire, timeout=20)
+        resp = json.loads(resp_b.decode("utf-8", errors="replace").splitlines()[0])
+        checks.append(("mcps:真子进程握手(中文机 utf-8 通道)",
+                       (resp.get("result") or {}).get("serverInfo", {})
+                       .get("name") == "agent-term", resp_b[:80].decode(
+                           "utf-8", errors="replace")))
+    except Exception as exc:
+        checks.append(("mcps:真子进程握手(中文机 utf-8 通道)", False, str(exc)[:80]))
+    finally:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    return checks
+
+
+def notebook_selfcheck() -> list:
+    """notebook(M30): 建格/编辑(id+序号双定位)/清输出/删格/.bak 家法/
+    坏文件拒/权限门(risk=write 默认拒)."""
+    import tools as tools_mod
+    import perms as pm
+    checks = []
+    d = tempfile.mkdtemp(prefix="at_v_nb_")
+    nb_path = os.path.join(d, "walk.ipynb")
+    seed = {"cells": [
+        {"cell_type": "code", "id": "c1", "metadata": {},
+         "source": ["print(1)\n"], "outputs": [{"text": ["1\n"]}],
+         "execution_count": 1},
+        {"cell_type": "markdown", "id": "c2", "metadata": {},
+         "source": ["# 标题"]},
+    ], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    with open(nb_path, "w", encoding="utf-8") as f:
+        json.dump(seed, f, ensure_ascii=False)
+
+    class _CtxNb:
+        perms = None
+        bus = None
+        cwd = d
+    ctx = _CtxNb()
+    run = tools_mod.run_notebook
+    r = run({"notebook_path": nb_path, "edit_mode": "insert",
+             "new_source": "x = 2", "cell_type": "code"}, ctx)
+    checks.append(("nb:insert 不给定位=插最前", r.ok and "最前" in r.content,
+                   r.content[:60]))
+    with open(nb_path, encoding="utf-8") as f:
+        nb = json.load(f)
+    checks.append(("nb:插入格结构齐(code 格带 outputs/id)",
+                   len(nb["cells"]) == 3 and nb["cells"][0]["cell_type"] == "code"
+                   and nb["cells"][0].get("outputs") == []
+                   and nb["cells"][0].get("id"), str(nb["cells"][0])[:80]))
+    r = run({"notebook_path": nb_path, "edit_mode": "edit", "cell_id": "c2",
+             "new_source": "# 新标题"}, ctx)
+    checks.append(("nb:edit 按 id 定位(markdown)", r.ok and "c2" in r.content, ""))
+    r = run({"notebook_path": nb_path, "edit_mode": "edit", "cell_id": "3",
+             "new_source": "y = 3"}, ctx)
+    with open(nb_path, encoding="utf-8") as f:
+        nb = json.load(f)
+    checks.append(("nb:edit 按序号定位+code 清旧输出",
+                   r.ok and nb["cells"][2]["source"] == ["y = 3"]
+                   and nb["cells"][2].get("execution_count") is None, ""))
+    r = run({"notebook_path": nb_path, "edit_mode": "delete", "cell_id": "c1"}, ctx)
+    with open(nb_path, encoding="utf-8") as f:
+        nb = json.load(f)
+    checks.append(("nb:delete 按 id", r.ok and len(nb["cells"]) == 2
+                   and all(c.get("id") != "c1" for c in nb["cells"]), ""))
+    checks.append(("nb:.bak 家法(覆写留底)", os.path.exists(nb_path + ".bak"), ""))
+    r = run({"notebook_path": os.path.join(d, "nope.ipynb"), "edit_mode": "edit",
+             "cell_id": "1", "new_source": "x"}, ctx)
+    checks.append(("nb:文件不存在拒", not r.ok and "不存在" in r.content, ""))
+    bad = os.path.join(d, "bad.ipynb")
+    with open(bad, "w", encoding="utf-8") as f:
+        f.write("{}")
+    r = run({"notebook_path": bad, "edit_mode": "edit", "cell_id": "1",
+             "new_source": "x"}, ctx)
+    checks.append(("nb:不像 ipynb 拒", not r.ok and "不像" in r.content, ""))
+    r = run({"notebook_path": nb_path, "edit_mode": "edit", "cell_id": "99",
+             "new_source": "x"}, ctx)
+    checks.append(("nb:找不到格如实报+指路 read", not r.ok and "read" in r.content,
+                   r.content[:60]))
+    # 权限门: risk=write, 默认 deny 的 perms 在 loop 层拦(这里验注册表标注)
+    nb_tool = next(t for t in tools_mod.BUILTIN if t["name"] == "notebook")
+    checks.append(("nb:risk=write 标注", nb_tool.get("risk") == "write", ""))
+    return checks
+
+
+def web_selfcheck() -> list:
+    """联网层(M22): SSRF 守卫 / 跨站重定向回执 / html→文本 / 截断 / DDG 解析 /
+    注册表与提示词接入. 全程打桩(web 模块级缝 _open/_resolve/_search_fetch), 零联网."""
+    import web as w
+    import tools as tools_mod
+    import prompts as prompts_mod
+    checks = []
+    saved = (w._open, w._resolve, w._search_fetch)
+
+    def fake_resolve(host, port, proto=None):
+        # 按主机名指路: private→私网, loopback→回环, 其它→公网; 不真解析
+        ip = "127.0.0.1" if "loopback" in host else (
+            "10.0.0.5" if "private" in host else "93.184.216.34")
+        return [(2, 1, 6, "", (ip, port))]
+
+    # ① SSRF: 私网/回环拒绝, 公网放行(_open 打桩不真出网)
+    w._resolve = fake_resolve
+    w._open = lambda url, timeout=20.0: (200, url, "text/html",
+                                         b"<html><body>ok</body></html>")
+    r = w.fetch("https://private.example.com/x")
+    checks.append(("web:SSRF 拒私网",
+                   not r["ok"] and "非公网" in r.get("error", ""), r.get("error", "")))
+    r = w.fetch("https://loopback.example.com/")
+    checks.append(("web:SSRF 拒回环",
+                   not r["ok"] and "非公网" in r.get("error", ""), r.get("error", "")))
+    r = w.fetch("public.example.com/")           # 裸域名自动补 https
+    checks.append(("web:公网放行+裸域名补scheme+抓取",
+                   r.get("ok") and r.get("text") == "ok"
+                   and r.get("final_url", "").startswith("https://"), str(r)[:100]))
+
+    # ② 跨站重定向: 不自动跟, 回执新地址; 工具层转成指路结果
+    def raise_cross(url, timeout=20.0):
+        raise w._CrossHostRedirect("https://other.example.org/new")
+    w._open = raise_cross
+    r = w.fetch("https://public.example.com/a")
+    checks.append(("web:跨站重定向回执(不自动跟)",
+                   r.get("redirect") == "https://other.example.org/new"
+                   and not r.get("ok"), str(r)[:100]))
+    tr = tools_mod.run_web_fetch({"url": "https://public.example.com/a"}, None)
+    checks.append(("web:工具层把回执转指路",
+                   tr.ok and "other.example.org/new" in tr.content, tr.content[:80]))
+
+    # ③ html→文本: 剥 script/style、title、块级换行; 正文截断
+    page = ("<html><head><title>测试页</title><style>body{color:red}</style></head>"
+            "<body><script>var x=1;</script><h1>标题一</h1><p>第一段</p><p>第二段</p>"
+            "</body></html>")
+    title, text, trunc = w.html_to_text(page)
+    checks.append(("web:html转文本(剥脚本样式/收title/块级换行)",
+                   title == "测试页" and "var x" not in text
+                   and "color:red" not in text and "标题一" in text
+                   and "第一段" in text and "第二段" in text and "\n" in text,
+                   repr(text)[:100]))
+    _t2, text2, tr2 = w.html_to_text("<p>" + "字" * 20000 + "</p>", max_chars=100)
+    checks.append(("web:正文按上限截断", tr2 and len(text2) == 100, ""))
+
+    # ④ 尺寸闸: 超 2MB 标截断
+    big = b"<html><body>" + b"x" * (w.MAX_BYTES + 10) + b"</body></html>"
+    w._open = lambda url, timeout=20.0: (200, url, "text/html", big)
+    r = w.fetch("https://public.example.com/big")
+    checks.append(("web:2MB 尺寸闸", r.get("ok") and r.get("truncated"),
+                   str(r.get("bytes"))))
+
+    # ⑤ 搜索解析: DDG(uddg 解包/snippet 归属/limit) + Bing(ck/a base64 解包/strong 标题/
+    #    b_caption 摘要) + 后端链回退 + 零结果如实报
+    w._search_fetch = lambda q: ("ddg",
+        '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa&amp;rut=x">例站一</a>'
+        '<a class="result__snippet">摘 要 一</a>'
+        '<a class="result__a" href="https://plain.example.org/b">例站二</a>'
+        '<a class="result__snippet">摘要二</a>')
+    r = w.search("测试", limit=1)
+    checks.append(("web:DDG 解析(uddg 解包/snippet 归属/limit)",
+                   r.get("ok") and len(r["results"]) == 1
+                   and r["results"][0]["url"] == "https://example.com/a"
+                   and r["results"][0]["snippet"] == "摘 要 一", str(r)[:120]))
+    bing_html = ('<li class="b_algo" data-id iid="SERP.1">'
+                 '<h2><a target="_blank" href="https://www.bing.com/ck/a?!&&p=0&u=aHR0cHM6Ly9leGFtcGxlLmNvbS9h&ntb=1">'
+                 '<strong>例站甲</strong> - 官网</a></h2>'
+                 '<div class="b_caption"><p class="b_lineclamp2">摘要甲</p></div></li>'
+                 '<li class="b_algo" data-id iid="SERP.2">'
+                 '<h2><a href="https://plain.example.org/b">例站乙</a></h2>'
+                 '<div class="b_caption"><p>摘要乙</p></div></li>')
+    w._search_fetch = lambda q: ("bing", bing_html)
+    r = w.search("测试")
+    checks.append(("web:Bing 解析(ck/a base64 解包/strong 标题/摘要)",
+                   r.get("ok") and len(r["results"]) == 2
+                   and r["results"][0]["url"] == "https://example.com/a"
+                   and r["results"][0]["title"] == "例站甲 - 官网"
+                   and r["results"][0]["snippet"] == "摘要甲"
+                   and r["results"][1]["url"] == "https://plain.example.org/b",
+                   str(r)[:140]))
+    # 后端链: bing 挂 → ddg 接管(用真链函数, 只打桩两个单后端)
+    def bing_down(q):
+        raise w.WebError("bing 不可达")
+    saved_bing, saved_ddg = w._bing_fetch, w._ddg_fetch
+    w._search_fetch = w._search_chain
+    w._bing_fetch = bing_down
+    w._ddg_fetch = lambda q: "<a class='result__a' href='https://f.example.net/x'>兜底结果</a>"
+    r = w.search("测试")
+    checks.append(("web:后端链回退(bing 挂→ddg 接管)",
+                   r.get("ok") and r["results"][0]["url"] == "https://f.example.net/x",
+                   str(r)[:100]))
+    w._bing_fetch, w._ddg_fetch = saved_bing, saved_ddg
+    w._search_fetch = lambda q: ("bing", "<html>没有结果的页面</html>")
+    r = w.search("测试")
+    checks.append(("web:零结果如实报错",
+                   not r.get("ok") and "没解析到结果" in r.get("error", ""),
+                   r.get("error", "")[:60]))
+
+    # ⑥ 注册表 + 提示词接入
+    names = [t["name"] for t in tools_mod.BUILTIN]
+    checks.append(("web:两个工具进 BUILTIN 注册表",
+                   "web_fetch" in names and "web_search" in names, ""))
+    checks.append(("web:BASE_RULES 指路行",
+                   "web_search" in prompts_mod.BASE_RULES, ""))
+
+    w._open, w._resolve, w._search_fetch = saved
+    return checks
+
+
 def main(argv):
     update = "--update-golden" in argv
+    # M21: 整场自检的账本指向临时目录 —— 场景/自检里的真 spawn 会挂真账,
+    # 不换会把 fake/rule 假账写进用户真账本(2026-10-14 实锤污染 20 条)
+    import ledger as ledger_mod
+    _ledger_real = ledger_mod.LEDGER_DIR
+    _ledger_sb = tempfile.mkdtemp(prefix="at_v_ledrun_")
+    ledger_mod.LEDGER_DIR = _ledger_sb
+    # M23: 持久权限规则指向沙箱里的空 settings —— 用户机器上的真实规则
+    # 不得渗进回放/golden(与账本同款口径: 灭用户环境方差)
+    import perms as perms_mod
+    perms_mod.RULES_PATH = os.path.join(_ledger_sb, "settings.json")
+    # M25: 钩子同理指向沙箱(用户真实 hooks 不进回放)
+    import hooks as hooks_mod_sb
+    hooks_mod_sb.HOOKS_PATH = os.path.join(_ledger_sb, "settings.json")
+    # M26: 后台任务日志指沙箱
+    import bgtask as bgtask_mod_sb
+    bgtask_mod_sb.BG_DIR = os.path.join(_ledger_sb, "bg")
+    # M27: 定时任务存储指沙箱
+    import sched as sched_mod_sb
+    sched_mod_sb.SCHED_FILE = os.path.join(_ledger_sb, "schedule.json")
     paths = sorted(glob.glob(os.path.join(REQ, "*.jsonl")))
     if not paths:
         print("req/ 里没有场景文件")
@@ -2291,6 +3781,24 @@ def main(argv):
         if not ok:
             n_fail += 1
 
+    print("== 流水线删除/体检/执行自检 (M18) ==")
+    for name, ok, detail in factory_run_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 分包账本自检 (M19) ==")
+    for name, ok, detail in ledger_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 图示节点/导出自检 (M20) ==")
+    for name, ok, detail in diagram_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
     print("== 客制化与回滚自检 (M12a) ==")
     for name, ok, detail in version_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
@@ -2362,6 +3870,63 @@ def main(argv):
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1
+
+    print("== 技能包自检 (M17) ==")
+    for name, ok, detail in skills_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 联网层自检 (M22) ==")
+    for name, ok, detail in web_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 持久权限规则/只读模式自检 (M23) ==")
+    for name, ok, detail in perms_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 计划模式自检 (M24) ==")
+    for name, ok, detail in plan_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 工具钩子自检 (M25) ==")
+    for name, ok, detail in hook_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 后台任务自检 (M26) ==")
+    for name, ok, detail in bgtask_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 定时任务自检 (M27) ==")
+    for name, ok, detail in sched_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== MCP server 自检 (M29) ==")
+    for name, ok, detail in mcpserver_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== notebook 自检 (M30) ==")
+    for name, ok, detail in notebook_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    ledger_mod.LEDGER_DIR = _ledger_real        # 还原真账本指针
+    shutil.rmtree(_ledger_sb, ignore_errors=True)
 
     print()
     if n_fail:

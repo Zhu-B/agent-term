@@ -114,7 +114,7 @@ def run_cell(job, rep, provider_get, out_dir, sb_root):
     trace_path = os.path.join(out_dir, cell + ".trace.jsonl")
     bus = instr.EventBus("lab_" + cell,
                          [instr.raw_store_sink(), instr.jsonl_sink(trace_path)])
-    perms = perms_mod.Perms(auto="allow" if job.get("yes") else "deny")
+    perms = perms_mod.Perms(auto="allow" if job.get("yes") else "deny", rules={})  # M23: 实验自变量, 不吃用户规则
     # M14: 批跑排除 spawn —— 研究自变量是 model/knobs, 格里的 agent 偷偷派分身换模型
     # 会毁掉整批数据的可比性(将来想研究跨族委派, 再加 job 字段开的口子).
     registry = (build_registry(exclude=("spawn",)) if job.get("tools", True)

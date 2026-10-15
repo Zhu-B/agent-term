@@ -291,6 +291,46 @@ def revert_overwrite(title: str) -> tuple:
         return True, "已撤回: 旧版内容已写回「%s」; 被撤下的新内容另存为「%s」" % (t, cand)
 
 
+def merge_cards(target: str, sources: list) -> tuple:
+    """忆库页「合并」(2026-10-14 用户拍板): 把源卡内容并入目标卡(每张源卡带
+    「### 卡名」分隔头), 源卡移入遗忘区 —— 页面上看得见、可拖回留档区恢复、
+    周末自动清理(与 agent 的 merge_from 不同: 那是删源留 .bak).
+    目标卡覆写留 .bak(同写卡规矩). 返回 (ok, 人话说明)."""
+    t = _safe_title(target)
+    if not t:
+        return False, "目标卡名无效"
+    with _WRITE_LOCK:
+        body = read_card(t)
+        if not body:
+            return False, "目标卡「%s」不存在" % t
+        parts = [body]
+        merged, missing = [], []
+        for src_raw in (sources or [])[:10]:       # 上限 10 张, 防手滑全选
+            s = _safe_title(src_raw)
+            if not s or s == t:
+                continue
+            src_body = read_card(s)
+            if not src_body:
+                missing.append(s)
+                continue
+            parts.append("\n\n### %s\n%s" % (s, src_body))
+            merged.append(s)
+        if not merged:
+            return False, "没有可合并的源卡(都找不到, 或就是目标卡本身)"
+        if not write_card(t, "\n".join(parts)):     # 先落目标(失败则一张不动)
+            return False, "写回目标卡失败, 未做任何改动"
+        for s in merged:                            # 后移源卡进遗忘区
+            z = find_zone(s)
+            if z and z != "forget":
+                move_zone(s, z, "forget")
+        note = ("已把 %d 张并入「%s」(目标旧版已留 .bak; 源卡已移入遗忘区, "
+                "周末自动清理, 拖回留档区可恢复): %s"
+                % (len(merged), t, "、".join(merged)))
+        if missing:
+            note += "; 没找到未动: %s" % "、".join(missing)
+        return True, note
+
+
 def purge_forget() -> int:
     """清空遗忘区(硬删全部 .md). 返回清掉的卡数."""
     with _WRITE_LOCK:

@@ -237,8 +237,10 @@ def repl(p, args, editor_factory=None):
     """交互主循环(终端壳). editor_factory 是测试缝: 注入 ScriptedEditor 即可无 tty
     全链路测(测试模式不自动挂真 MCP, 免得单测去 spawn wechat-eye)."""
     perms = perms_mod.Perms(ask_fn=tui.confirm)   # 交互模式: 写/执行类弹确认框
+    import hooks as hooks_mod   # M25: REPL 同吃 pre/post 钩子(设置页 hooks 节)
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
+                   hooks=hooks_mod.load_hooks(),
                    resume=getattr(args, "resume", False), mode="repl",
                    stream=getattr(args, "stream", False),
                    auto_memory=getattr(args, "auto_memory", False))
@@ -301,8 +303,10 @@ def run_oneshot(providers, args):
         p.model = args.model
     # one-shot 无 stdin 可问人: 默认全拒写/执行(安全), --yes 才放行
     perms = perms_mod.Perms(auto="allow" if args.yes else "deny")
+    import hooks as hooks_mod   # M25: one-shot 同吃钩子(fail-open, 不拦就放行)
     app = AgentApp(p, cwd=args.cwd or os.getcwd(), plain=args.plain, perms=perms,
                    registry=build_registry(), knobs=_collect_knobs(args),
+                   hooks=hooks_mod.load_hooks(),
                    resume=getattr(args, "resume", False), mode="oneshot",
                    stream=getattr(args, "stream", False),
                    auto_memory=getattr(args, "auto_memory", False))

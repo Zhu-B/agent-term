@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import json
 import os
 import queue
@@ -35,8 +36,10 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
 import at as at_mod                       # 复用 pick_provider / _collect_knobs
+import ledger as ledger_mod               # M19 分包账本
 import memory as mem_mod
 import provider as provider_mod
+import skills as skills_mod               # M17 技能包存储层
 import version as version_mod             # M12a 客制化与回滚
 import voice as voice_mod                 # M11 语音转文字底座
 from driver import AgentApp
@@ -254,6 +257,9 @@ def project(ev):
     if t == "memory_digest":               # M9.3: 轮末整理收尾(空轮也要有反馈)
         return {"type": t, "n": len(d.get("cards") or []),
                 "err": (d.get("err") or "")[:80]}
+    if t == "bg_done":                      # M26: 后台任务收工(跨轮通知)
+        return {"type": t, "id": d.get("id"), "rc": d.get("rc"),
+                "seconds": d.get("seconds"), "cmd_head": (d.get("cmd_head") or "")[:80]}
     if t == "turn_end":
         return {"type": t, "iters": d.get("iterations"),
                 "usage": d.get("usage_total") or {}, "aborted": bool(d.get("aborted"))}
@@ -344,6 +350,16 @@ class SessionPanel:
         self._allow_all = False
         self.btn_allow = mk_btn(head, "本会话全放行", self._toggle_allow)
         self.btn_allow.pack(side="right", padx=5)
+        # M23: 只读胶囊 —— 写/执行类一律拒(人话理由回喂), 只读工具不受影响;
+        # 决策序里压过「本会话全放行」, live 切换
+        self._readonly = False
+        self.btn_readonly = mk_btn(head, "只读", self._toggle_readonly)
+        self.btn_readonly.pack(side="right", padx=5)
+        # M24: 计划胶囊 —— 开=只读调研+plan_submit 审批门; 批准/取消会从工具侧
+        # 翻回 normal, 胶囊视觉由 _tick_status 同步
+        self._plan_on = False
+        self.btn_plan = mk_btn(head, "计划", self._toggle_plan)
+        self.btn_plan.pack(side="right", padx=5)
 
         body = tk.Frame(self.root, bg=C["bg"])
         # body 的 pack 延后到输入区之后(见本方法底部): pack 按调用序分配空间,
@@ -486,6 +502,67 @@ class SessionPanel:
         self.input.insert("insert", "\n")
         self.input.see("insert")
         return "break"
+
+    def _toggle_plan(self):
+        """M24 计划胶囊: 开=perms.mode=plan + 注入计划模式指令; 关=翻回 normal.
+        plan_submit 审批批准/取消也会翻 mode —— _tick_status 的同步会把胶囊
+        视觉跟回去(工具侧动的状态, 胶囊不能撒谎)."""
+        self._plan_on = not self._plan_on
+        perms = getattr(self.app, "perms", None)
+        if perms is not None:
+            perms.mode = "plan" if self._plan_on else "normal"
+        if self.app is not None:
+            try:
+                self.app.inject_note(PLAN_SP if self._plan_on else PLAN_SP_OFF,
+                                     kind="plan")
+            except Exception:
+                pass
+        self._style_plan()
+        self._insert("· 计划模式已开启: agent 先出计划等你批准(写/执行被拦)\n"
+                     if self._plan_on else
+                     "· 计划模式已关闭, 恢复正常工具口径\n", "dim")
+
+    def _style_plan(self):
+        if self._plan_on:
+            self.btn_plan.configure(text="● 计划", bg=C["accent"], fg="#ffffff",
+                                    activebackground=C["accent2"],
+                                    activeforeground="#ffffff")
+            for tag in ("<Enter>", "<Leave>"):
+                self.btn_plan.unbind(tag)
+        else:
+            self.btn_plan.configure(text="○ 计划", bg=C["toggle_off"],
+                                    fg=C["toggle_off_fg"],
+                                    activebackground="#e4e7ec",
+                                    activeforeground=C["toggle_off_fg"])
+            self.btn_plan.bind("<Enter>",
+                               lambda e: self.btn_plan.configure(bg="#e4e7ec"))
+            self.btn_plan.bind(
+                "<Leave>", lambda e: self.btn_plan.configure(bg=C["toggle_off"]))
+
+    def _toggle_readonly(self):
+        """M23 只读胶囊: 开=本窗 perms.mode=readonly(写/执行拒, 只读放行);
+        样式同全放行胶囊(开=实心带●保持底色, 关=空心○带 hover)."""
+        self._readonly = not self._readonly
+        perms = getattr(self.app, "perms", None)
+        if perms is not None:
+            perms.mode = "readonly" if self._readonly else "normal"
+        if self._readonly:
+            self.btn_readonly.configure(text="● 只读", bg=C["yellow"],
+                                        fg="#ffffff",
+                                        activebackground="#d97706",
+                                        activeforeground="#ffffff")
+            for tag in ("<Enter>", "<Leave>"):   # 开启态保持底色, hover 不闪
+                self.btn_readonly.unbind(tag)
+        else:
+            self.btn_readonly.configure(text="○ 只读",
+                                        bg=C["toggle_off"], fg=C["toggle_off_fg"],
+                                        activebackground="#e4e7ec",
+                                        activeforeground=C["toggle_off_fg"])
+            self.btn_readonly.bind("<Enter>",
+                                   lambda e: self.btn_readonly.configure(bg="#e4e7ec"))
+            self.btn_readonly.bind(
+                "<Leave>",
+                lambda e: self.btn_readonly.configure(bg=C["toggle_off"]))
 
     def _toggle_allow(self):
         """胶囊开关: 点击换底色(开=蓝底白字●, 关=灰底○)."""
@@ -1043,6 +1120,10 @@ class SessionPanel:
                     self.shell.refresh_memcols()
                 else:
                     self.refresh_cards()
+        elif t == "bg_done":                   # M26: 后台任务收工通知(哪怕本轮已收)
+            self._insert("⚙ 后台任务 %s 完成 rc=%s (%ss): %s\n"
+                         % (ev.get("id"), ev.get("rc"), ev.get("seconds"),
+                            ev.get("cmd_head") or ""), "dim")
         elif t == "memory_digest":             # M9.3: 整理收尾反馈("无"不能鸦雀无声)
             if ev.get("err"):
                 self._insert("· 记忆整理未成: %s\n" % ev["err"], "dim")
@@ -1116,6 +1197,13 @@ class SessionPanel:
         else:
             self.status.configure(text="● 空闲", fg=C["dim"])
         self.btn_stop.configure(state="normal" if self.busy else "disabled")
+        # M24: plan_submit 批准/取消会在工具侧翻 perms.mode —— 胶囊视觉跟真相同步
+        perms = getattr(self.app, "perms", None)
+        if perms is not None:
+            plan_now = perms.mode == "plan"
+            if plan_now != self._plan_on:
+                self._plan_on = plan_now
+                self._style_plan()
         # 发送键不再随 busy 禁用: 忙时点击/Enter = 排队(M8.8)
 
     def _set_busy(self, on):
@@ -1529,8 +1617,9 @@ class SessionPanel:
     # ---- platform(M13.2: agent 直控平台界面) — 同 ask_user 管道:
     # worker 线程等 Event; 请求入队 → UI 线程执行(跳页即刻 / 生成挂抽屉 on_done) ----
     PAGE_NAMES = {"chat": "会话", "models": "模型", "memlib": "忆库",
-                  "factory": "组装厂", "voice": "语音转文字",
-                  "custom": "客制化", "rollback": "回滚", "settings": "设置"}
+                  "factory": "组装厂", "skills": "技能", "ledger": "账本",
+                  "voice": "语音转文字", "custom": "客制化", "rollback": "回滚",
+                  "settings": "设置"}
 
     def platform(self, action, **kw):
         """worker 线程调用(platform 工具). 返回 {"ok", "result"/"err"}; 中断可解锁,
@@ -1669,10 +1758,36 @@ class SessionPanel:
         except Exception:
             return True
 
+    # M15.1 自动继续词面: 只认"要不要继续"式是非问句, 别的问句一律不动.
+    _AC_GO = ("继续", "接着", "下一步")            # 续做语义: 问句里必须有其一
+    _AC_ASKWHAT = ("做什么", "干什么", "继续什么", "哪个", "哪些", "哪条",
+                   "哪部分", "怎么继续", "还是")    # 澄清问句: 问"继续啥"而非"继不继续"
+    _AC_YOUSIDE = ("你可以", "你自己", "可自行", "手工", "手动")   # 用户侧动作
+    _AC_DONE = ("全部完成", "任务完成", "已完成", "已生成", "已搞定",
+                "搞定了", "做好了", "装好了", "弄好了", "✅")      # 整单完成宣告
+    _AC_OFFER = ("帮你", "帮我", "需要我帮", "要我帮", "微调", "优化",
+                 "补充", "调整一下", "加什么", "还有什么", "还要")  # 完成后顺手帮忙的 offer
+
+    @staticmethod
+    def _last_question(final):
+        """收尾文本的最后一个问句(与它前面最近的分界标点之间);
+        问号后面还有实质内容(问句不是收尾)或无问号时返回空串."""
+        qm = max(final.rfind("？"), final.rfind("?"))
+        if qm < 0 or final[qm + 1:].strip():
+            return ""
+        start = qm
+        while start > 0 and final[start - 1] not in "。！？；\n":
+            start -= 1
+        return final[start:qm + 1].strip()
+
     def _maybe_auto_continue(self, ev):
-        # M15.1(用户拍板"别一遍遍要人敲继续"): 轮收工时若收尾明显在问要不要继续/
-        # 等下一步, 自动替你发一条"继续"(≤3 连; 用户亲手发话即清零; 中断/报错轮不动)。
-        # 聊天流以暗行注明, 设置页可关。
+        # M15.1(用户拍板"别一遍遍要人敲继续"): 轮收工时若收尾是明确的"要不要继续"式
+        # 是非问句, 自动替你发一条"继续"(≤3 连; 用户亲手发话即清零; 中断/报错轮不动)。
+        # 只认最后一个问句(2026-10-14 实弹教训: 160 字窗口会跨句串味 ——
+        # "你可以点画布继续手工调整。需要我帮你微调吗?" 被误判成续任务, 白跑一轮
+        # 还弹"继续做什么"空转问句): 问句必须带续做词; 问"继续做什么/哪个/还是"
+        # (要用户挑)、"你可以自己继续"(用户侧动作)、整单已宣告完成后问的帮忙
+        # offer(帮你微调/加什么), 都不动。聊天流以暗行注明, 设置页可关。
         if ev.get("aborted") or ev.get("errored"):
             return False
         final = (ev.get("final") or "").strip()
@@ -1683,17 +1798,21 @@ class SessionPanel:
                 self._insert("· 已自动继续 3 次, 先停一下 —— 你说句话我继续\n", "dim")
                 self._auto_streak += 1
             return False
-        tail = final[-160:]
-        if ("？" in tail or "?" in tail) and any(
-                k in tail for k in ("继续", "要不要", "是否", "需要我", "要我",
-                                    "下一步", "确认", "同意")):
-            self._auto_streak += 1
-            self._insert("· 自动继续(%d/3): %s —— 可在设置关\n"
-                         % (self._auto_streak,
-                            tail.replace("\n", " ").strip()[:60]), "dim")
-            self._launch("继续")
-            return True
-        return False
+        q = self._last_question(final)
+        if not q or not any(k in q for k in self._AC_GO):
+            return False
+        if any(k in q for k in self._AC_ASKWHAT) or any(
+                k in q for k in self._AC_YOUSIDE):
+            return False
+        if any(k in final[:final.rfind(q)] for k in self._AC_DONE) and any(
+                k in q for k in self._AC_OFFER):
+            return False
+        self._auto_streak += 1
+        self._insert("· 自动继续(%d/3): %s —— 可在设置关\n"
+                     % (self._auto_streak,
+                        q.replace("\n", " ").strip()[:60]), "dim")
+        self._launch("继续")
+        return True
 
 
 # chips 治理阈值: ≤12 平铺如旧(小清单/冒烟走这条); 超了才上搜索框+折叠分组.
@@ -2561,6 +2680,353 @@ class ModelPanel:
         self._build()
 
 
+class LedgerPanel:
+    """账本页(M19): 分包客观账 —— 平台在每笔分身收工时自动落账, 这里跨会话可查.
+    顶部筛选(模型子串)+合计行(总笔数/总 tokens/按发起者→分身模型聚总)+账卡列;
+    点卡看全任务与结论头. 只读页(账由 spawn 自动记, 无手写入口)."""
+
+    def __init__(self, parent):
+        self.parent = parent
+        self._build()
+        self.refresh()
+
+    def _build(self):
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="账本", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 wraplength=720,
+                 text="分包客观账: agent 每派一笔分身(聊天窗 / 流水线节点)自动记一条"
+                      " —— 时间 / 发起会话 / 发起者 → 分身模型 / 任务 / tokens / "
+                      "成败 / 结论头. 跨会话可查可导出(append-only JSONL); 只记客观项."
+                 ).pack(anchor="w", pady=(4, 8))
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(0, 6))
+        tk.Label(bar, text="模型筛选", bg=C["bg"], fg=C["dim"], font=F(9)
+                 ).pack(side="left")
+        self.filter_var = tk.StringVar(value="")
+        self.filter_var.trace_add("write", lambda *a: self.refresh())
+        tk.Entry(bar, textvariable=self.filter_var, bg=C["input"], fg=C["text"],
+                 insertbackground=C["text"], relief="flat", font=F(10), width=22,
+                 highlightthickness=1, highlightbackground=C["border"],
+                 highlightcolor=C["accent"]).pack(side="left", padx=(8, 0),
+                                                  ipady=3, ipadx=6)
+        mk_btn(bar, "刷新", self.refresh).pack(side="left", padx=8)
+        self.total_label = tk.Label(bar, text="", bg=C["bg"], fg=C["dim"],
+                                    font=F(9))
+        self.total_label.pack(side="left", padx=(10, 0))
+        body = tk.Frame(self.parent, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=30, pady=(0, 24))
+        self.cards = ScrollFrame(body, bg=C["bg"])
+        self.cards.pack(side="left", fill="both")
+        viewer = tk.Frame(body, bg=C["asstbg"])
+        viewer.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        tk.Label(viewer, text="账目详情", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(anchor="w", padx=12, pady=(8, 0))
+        self.viewer = tk.Text(viewer, bg=C["asstbg"], fg=C["text"], font=(MONO, 10),
+                              relief="flat", padx=12, pady=8, wrap="word",
+                              state="disabled", highlightthickness=0)
+        self.viewer.pack(fill="both", expand=True, padx=12, pady=10)
+        self._render_viewer(None)
+
+    def refresh(self):
+        holder = self.cards.inner
+        for w in holder.winfo_children():
+            w.destroy()
+        rows = ledger_mod.list_entries(limit=100,
+                                       model=self.filter_var.get().strip())
+        groups = ledger_mod.aggregate()
+        tot_tok = sum(g["tokens"]["total_tokens"] for g in groups)
+        self.total_label.configure(
+            text="共 %d 笔 · %d tokens · %d 组配对" % (
+                sum(g["calls"] for g in groups), tot_tok, len(groups)))
+        if not rows:
+            tk.Label(holder, text="（空）还没有分包记录 —— agent 派分身后自动落账",
+                     bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                     wraplength=280).pack(anchor="w", pady=6)
+            return
+        for r in rows:
+            self._card(holder, r)
+
+    def _card(self, holder, r):
+        row = tk.Frame(holder, bg=C["bg"], cursor="hand2")
+        row.pack(fill="x", pady=3, padx=4)
+        inner = tk.Frame(row, bg=C["bg"])
+        inner.pack(side="left", fill="x", expand=True, padx=(9, 4), pady=7)
+        top = tk.Frame(inner, bg=C["bg"])
+        top.pack(fill="x")
+        tk.Label(top, text="%s → %s" % (r.get("parent"), r.get("model")),
+                 bg=C["bg"], fg=C["text"], font=F(10, "bold"),
+                 anchor="w").pack(side="left")
+        tk.Label(top, text="ok" if r.get("ok") else "FAIL",
+                 bg="#f0fdf4" if r.get("ok") else "#fee2e2",
+                 fg=C["green"] if r.get("ok") else C["red"], font=F(8)
+                 ).pack(side="left", padx=(6, 0))
+        tk.Label(inner, text=(r.get("task") or "")[:40], bg=C["bg"], fg=C["dim"],
+                 font=F(8), anchor="w", justify="left",
+                 wraplength=280).pack(fill="x", pady=(2, 0))
+        tk.Label(inner, text="%s · %s · in %s/out %s tokens · %.1fs" % (
+            ledger_mod.fmt_ts(r.get("ts")), (r.get("sid") or "")[-8:],
+            (r.get("tokens") or {}).get("prompt_tokens", 0),
+            (r.get("tokens") or {}).get("completion_tokens", 0),
+            r.get("wall_s") or 0),
+            bg=C["bg"], fg=C["dim"], font=F(8), anchor="w").pack(fill="x")
+        if r.get("result_head"):
+            tk.Label(inner, text="结论: " + r["result_head"][:48],
+                     bg=C["asstbg"], fg=C["dim"], font=F(8), anchor="w",
+                     justify="left", wraplength=280).pack(fill="x", pady=(2, 0))
+
+        def bind_all(w):
+            w.bind("<Button-1>", lambda e: self._render_viewer(r))
+            for ch in w.winfo_children():
+                bind_all(ch)
+        bind_all(row)
+
+    def _render_viewer(self, r):
+        self.viewer.configure(state="normal")
+        self.viewer.delete("1.0", "end")
+        if r is None:
+            self.viewer.insert("1.0", "← 点一笔账看详情")
+        else:
+            self.viewer.insert(
+                "1.0",
+                "时间: %s\n发起会话: %s\n发起者: %s\n分身: %s(%s)\n"
+                "结果: %s\n墙钟: %.1fs\ntokens: in %s / out %s / total %s\n\n"
+                "── 任务 ──\n%s\n\n── 结论头 ──\n%s" % (
+                    ledger_mod.fmt_ts(r.get("ts")), r.get("sid"),
+                    r.get("parent"), r.get("sub"), r.get("model"),
+                    "ok" if r.get("ok") else "FAIL", r.get("wall_s") or 0,
+                    (r.get("tokens") or {}).get("prompt_tokens", 0),
+                    (r.get("tokens") or {}).get("completion_tokens", 0),
+                    (r.get("tokens") or {}).get("total_tokens", 0),
+                    r.get("task") or "(无)", r.get("result_head") or "(无)"))
+        self.viewer.configure(state="disabled")
+
+
+class SkillsPanel:
+    """技能页(M17): 技能包管理 —— 两层(仓库 skills/ + 个人 ~/.agent-term/skills/,
+    同名个人技能覆盖仓库版)合并列出; 点卡看正文, 可新建/编辑/删除(删除进 .trash).
+    新建默认进个人层; 仓库层是随软件发布的精选集(可用层选择器手动加)."""
+
+    def __init__(self, parent):
+        self.parent = parent
+        self.sel = None          # 当前选中条目(list_skills 的行)
+        self._build()
+        self.refresh()
+
+    def _build(self):
+        head = tk.Frame(self.parent, bg=C["bg"])
+        head.pack(fill="x", padx=30, pady=(26, 4))
+        tk.Label(head, text="技能", bg=C["bg"], fg=C["text"],
+                 font=F(15, "bold")).pack(anchor="w")
+        tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                 wraplength=720,
+                 text="技能包 = 打包好的操作手册: agent 在任务对得上时用 skill 工具加载"
+                      "正文照着做(系统提示词「可用技能」清单只列生效版). 两层: 仓库 "
+                      "skills/(随软件发布、预置) + 个人 ~/.agent-term/skills/(同名覆盖"
+                      "仓库版); 删除进 .trash 可找回."
+                 ).pack(anchor="w", pady=(4, 8))
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(0, 6))
+        mk_btn(bar, "＋ 新建", self._new_dlg, "accent").pack(side="left")
+        mk_btn(bar, "编辑", self._edit_dlg).pack(side="left", padx=6)
+        mk_btn(bar, "删除", self._delete, "danger").pack(side="left", padx=6)
+        mk_btn(bar, "刷新", self.refresh).pack(side="left", padx=6)
+        self._msg = tk.Label(bar, text="", bg=C["bg"], fg=C["yellow"], font=F(9))
+        self._msg.pack(side="left", padx=(12, 0))
+        body = tk.Frame(self.parent, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=30, pady=(0, 24))
+        self.cards = ScrollFrame(body, bg=C["bg"])
+        self.cards.pack(side="left", fill="both")
+        viewer = tk.Frame(body, bg=C["asstbg"])
+        viewer.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        tk.Label(viewer, text="技能正文", bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(anchor="w", padx=12, pady=(8, 0))
+        self.viewer = tk.Text(viewer, bg=C["asstbg"], fg=C["text"], font=(MONO, 10),
+                              relief="flat", padx=12, pady=8, wrap="word",
+                              state="disabled", highlightthickness=0)
+        self.viewer.pack(fill="both", expand=True, padx=12, pady=10)
+        self._render_viewer(None)
+
+    def refresh(self):
+        holder = self.cards.inner
+        for w in holder.winfo_children():
+            w.destroy()
+        items = skills_mod.list_skills()
+        if not items:
+            tk.Label(holder, text="（空）还没有技能 —— 点「＋ 新建」写第一份",
+                     bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
+                     wraplength=260).pack(anchor="w", pady=6)
+        for s in items:
+            self._card(holder, s)
+        if self.sel is not None and not any(
+                s["name"] == self.sel["name"] and s["source"] == self.sel["source"]
+                for s in items):
+            self.sel = None
+            self._render_viewer(None)
+
+    def _card(self, holder, s):
+        on = (self.sel is not None and self.sel["name"] == s["name"]
+              and self.sel["source"] == s["source"])
+        bg = "#e3ecfb" if on else C["bg"]
+        row = tk.Frame(holder, bg=bg, cursor="hand2")
+        row.pack(fill="x", pady=3, padx=4)
+        inner = tk.Frame(row, bg=bg)
+        inner.pack(side="left", fill="x", expand=True, padx=(9, 4), pady=7)
+        top = tk.Frame(inner, bg=bg)
+        top.pack(fill="x")
+        tk.Label(top, text=s["name"], bg=bg, fg=C["text"], font=F(10, "bold"),
+                 anchor="w").pack(side="left")
+        tk.Label(top, text="个人" if s["source"] == "user" else "仓库",
+                 bg=C["asstbg"], fg=C["dim"], font=F(8)).pack(side="left", padx=(6, 0))
+        if s["shadowed"]:
+            tk.Label(top, text="被覆盖", bg="#fee2e2", fg=C["red"], font=F(8)
+                     ).pack(side="left", padx=(6, 0))
+        tk.Label(inner, text=s["description"] or "", bg=bg, fg=C["dim"], font=F(8),
+                 anchor="w", justify="left", wraplength=260).pack(fill="x", pady=(2, 0))
+        tk.Label(inner, text="%s · %dB" % (skills_mod.fmt_mtime(s["mtime"]), s["size"]),
+                 bg=bg, fg=C["dim"], font=F(8), anchor="w").pack(fill="x")
+
+        def bind_all(w):
+            w.bind("<Button-1>", lambda e: self._select(s))
+            for ch in w.winfo_children():
+                bind_all(ch)
+        bind_all(row)
+
+    def _select(self, s):
+        self.sel = s
+        self._render_viewer(s)
+        self.refresh()          # 重画高亮
+
+    def _own_body(self, s):
+        """选中卡自己的文件正文(不是合并后的生效版) —— 看被覆盖的仓库卡也看它自己."""
+        try:
+            with open(s["path"], encoding="utf-8", errors="replace") as f:
+                _, body, _ = skills_mod.parse_frontmatter(f.read())
+        except OSError:
+            return ""
+        if len(body) > skills_mod.CONTENT_CAP:
+            body = body[:skills_mod.CONTENT_CAP] + "\n…(超 %d 字符已截断)" \
+                % skills_mod.CONTENT_CAP
+        return body
+
+    def _render_viewer(self, s):
+        self.viewer.configure(state="normal")
+        self.viewer.delete("1.0", "end")
+        if s is None:
+            self.viewer.insert("1.0", "← 点一张技能卡看正文")
+        else:
+            note = ""
+            if s["shadowed"]:
+                note = " · 已被个人同名覆盖(生效的是个人版)"
+            elif s["source"] == "user" and any(
+                    r["name"] == s["name"] and r["source"] == "repo"
+                    for r in skills_mod.list_skills()):
+                note = " · 覆盖仓库同名技能"
+            self.viewer.insert(
+                "1.0", "【%s】%s层%s\n%s\n\n%s" % (
+                    s["name"], "个人" if s["source"] == "user" else "仓库", note,
+                    "─" * 42, self._own_body(s)))
+        self.viewer.configure(state="disabled")
+
+    # ---- 新建/编辑对话框(name+description+正文, 校验错误内联显示) ----
+    def _new_dlg(self):
+        return self._dlg(edit=None)
+
+    def _edit_dlg(self):
+        if self.sel is None:
+            self._msg.configure(text="先点选一张技能卡再编辑")
+            return None
+        return self._dlg(edit=self.sel)
+
+    def _dlg(self, edit):
+        box = tk.Toplevel(self.parent)
+        box.title("新建技能" if edit is None else "编辑技能: %s" % edit["name"])
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        tk.Label(box, text="name(小写字母/数字/连字符, 即文件名)", bg=C["panel"],
+                 fg=C["dim"], font=F(9)).pack(anchor="w")
+        ent_name = tk.Entry(box, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                            relief="flat", font=F(11), width=34, highlightthickness=1,
+                            highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent_name.pack(fill="x", ipady=5, ipadx=6, pady=(2, 8))
+        tk.Label(box, text="description(一句话用途, 进系统提示词「可用技能」清单)",
+                 bg=C["panel"], fg=C["dim"], font=F(9)).pack(anchor="w")
+        ent_desc = tk.Entry(box, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                            relief="flat", font=F(11), width=34, highlightthickness=1,
+                            highlightbackground=C["border"], highlightcolor=C["accent"])
+        ent_desc.pack(fill="x", ipady=5, ipadx=6, pady=(2, 8))
+        tk.Label(box, text="正文(给 agent 的工作规程)", bg=C["panel"], fg=C["dim"],
+                 font=F(9)).pack(anchor="w")
+        txt = tk.Text(box, bg=C["input"], fg=C["text"], insertbackground=C["text"],
+                      relief="flat", font=F(10), padx=10, pady=8, height=12,
+                      wrap="word", highlightthickness=1,
+                      highlightbackground=C["border"], highlightcolor=C["accent"])
+        txt.pack(fill="both", expand=True, pady=(2, 6))
+        src_row = tk.Frame(box, bg=C["panel"])
+        src_row.pack(anchor="w")
+        tk.Label(src_row, text="层:", bg=C["panel"], fg=C["dim"], font=F(9)
+                 ).pack(side="left")
+        src_var = tk.StringVar(value="user" if edit is None else edit["source"])
+        for val, lab in (("user", "个人"), ("repo", "仓库")):
+            tk.Radiobutton(src_row, text=lab, value=val, variable=src_var,
+                           bg=C["panel"], fg=C["text"], selectcolor=C["panel"],
+                           activebackground=C["panel"], activeforeground=C["text"],
+                           font=F(9)).pack(side="left", padx=(10, 0))
+        msg = tk.Label(box, text="", bg=C["panel"], fg=C["yellow"], font=F(9))
+        msg.pack(anchor="w", pady=(6, 0))
+        if edit is not None:
+            ent_name.insert(0, edit["name"])
+            ent_name.configure(state="disabled")   # 名字=文件名, 编辑改名=另存, 先锁住
+            try:
+                with open(edit["path"], encoding="utf-8", errors="replace") as f:
+                    meta, _, _ = skills_mod.parse_frontmatter(f.read())
+                ent_desc.insert(0, (meta or {}).get("description", ""))
+            except OSError:
+                pass
+            txt.insert("1.0", self._own_body(edit))
+
+        def save():
+            name = ent_name.get().strip()
+            source = src_var.get()
+            ok, err = skills_mod.write_skill(name, ent_desc.get().strip(),
+                                             txt.get("1.0", "end").strip(), source)
+            if not ok:
+                msg.configure(text=err)
+                return
+            box.destroy()
+            self._msg.configure(text="✓ 已保存 %s(%s层)" % (
+                name, "个人" if source == "user" else "仓库"))
+            self.refresh()
+
+        row = tk.Frame(box, bg=C["panel"])
+        row.pack(anchor="e", pady=(8, 0))
+        mk_btn(row, "保存", save, "accent").pack(side="left", padx=4)
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        box._ent_name, box._ent_desc, box._txt, box._msg, box._save = (
+            ent_name, ent_desc, txt, msg, save)
+        return box
+
+    def _delete(self):
+        if self.sel is None:
+            self._msg.configure(text="先点选一张技能卡再删除")
+            return
+        s = self.sel
+        if not messagebox.askyesno(
+                "删除技能", "把「%s」(%s层)移入 .trash? 可找回."
+                % (s["name"], "个人" if s["source"] == "user" else "仓库")):
+            return
+        ok, err = skills_mod.delete_skill(s["name"], s["source"])
+        if not ok:
+            self._msg.configure(text=err)
+            return
+        self.sel = None
+        self._msg.configure(text="✓ 已移入 .trash: %s" % s["name"])
+        self.refresh()
+        self._render_viewer(None)
+
+
 class MemoryLibPanel:
     """忆库(M9.1): 记忆卡两区管理页. 留档区=默认(所有会话可读); 遗忘区=拖进去的卡
     移出读取范围, 每周末自动清理(也可手动清). 卡片按住拖到另一区即换区;
@@ -2572,6 +3038,7 @@ class MemoryLibPanel:
         self.zcount = {}
         self.zones = {}
         self._drag = None
+        self.checked = set()             # 合并勾选: 卡名集合(两区卡名唯一)
         self._build()
         self.refresh()
 
@@ -2583,8 +3050,14 @@ class MemoryLibPanel:
         tk.Label(head, bg=C["bg"], fg=C["dim"], font=F(9), justify="left",
                  wraplength=660,
                  text="记忆卡两区: 留档区的卡所有会话可读(聊天窗点卡 / agent 的 memory 工具); "
-                      "拖到遗忘区 = 移出读取, 每周末自动清理; ✕ = 彻底删除, 直接消失不进遗忘区."
+                      "拖到遗忘区 = 移出读取, 每周末自动清理; ✕ = 彻底删除, 直接消失不进遗忘区; "
+                      "勾选 ≥2 张点「合并勾选」= 内容并入目标卡, 源卡进遗忘区."
                  ).pack(anchor="w", pady=(4, 8))
+        bar = tk.Frame(self.parent, bg=C["bg"])
+        bar.pack(fill="x", padx=30, pady=(0, 6))
+        mk_btn(bar, "合并勾选 →", self._merge_dlg, "accent").pack(side="left")
+        self.chk_label = tk.Label(bar, text="", bg=C["bg"], fg=C["dim"], font=F(9))
+        self.chk_label.pack(side="left", padx=(10, 0))
         body = tk.Frame(self.parent, bg=C["bg"])
         body.pack(fill="both", expand=True, padx=30, pady=(0, 24))
         for key, name, note in (("archive", "留档区", "默认 · 所有会话可读"),
@@ -2608,12 +3081,14 @@ class MemoryLibPanel:
             self.zones[key] = sf
 
     def refresh(self):
+        live = set()
         for key in ("archive", "forget"):
             holder = self.zones[key].inner
             for w in holder.winfo_children():
                 w.destroy()
             cards = mem_mod.list_cards(zone=key)
             self.zcount[key].configure(text="%d 张" % len(cards))
+            live |= {c["title"] for c in cards}
             if not cards:
                 tk.Label(holder, text=("（空）还没有记忆卡 —— 在聊天窗左列点＋新建, "
                                        "或让 agent 自己存" if key == "archive" else "（空）"),
@@ -2622,12 +3097,84 @@ class MemoryLibPanel:
                 continue
             for c in cards:
                 self._card(holder, key, c)
+        self.checked &= live                  # 勾过的卡没了(被删/合并)自动出勾
+        self._sync_merge_label()
+
+    def _sync_merge_label(self):
+        n = len(self.checked)
+        self.chk_label.configure(
+            fg=C["dim"],
+            text=("已勾 %d 张 · 点「合并勾选」: 内容并入目标卡, 源卡移入遗忘区" % n
+                  if n else "勾选 2 张以上可合并(勾选框在卡左侧): 内容并入目标卡, "
+                            "源卡移入遗忘区"))
+
+    def _toggle(self, title):
+        if title in self.checked:
+            self.checked.discard(title)
+        else:
+            self.checked.add(title)
+        self._sync_merge_label()
+
+    def _merge_dlg(self):
+        """合并勾选卡: 弹框挑目标 → merge_cards(内容并入+源卡移入遗忘区) → 刷新.
+        勾 <2 张只提示不弹框."""
+        titles = sorted(self.checked)
+        if len(titles) < 2:
+            self.chk_label.configure(fg=C["yellow"],
+                                     text="至少勾选 2 张卡才能合并(勾选框在卡左侧)")
+            return None
+        box = tk.Toplevel(self.parent)
+        box.title("合并记忆卡")
+        box.configure(bg=C["panel"], padx=16, pady=14)
+        box.transient(self.parent)
+        tk.Label(box, text="选哪张当目标卡? 其余 %d 张的内容会并入目标(各自带"
+                           "「### 卡名」分隔头), 源卡移入遗忘区 —— 页面上看得见、"
+                           "拖回留档区可恢复, 周末自动清理."
+                 % (len(titles) - 1), bg=C["panel"], fg=C["text"], font=F(10),
+                 justify="left", wraplength=380).pack(anchor="w", pady=(0, 8))
+        target = tk.StringVar(value=titles[0])
+        for t in titles:
+            tk.Radiobutton(box, text=t[:20] + ("…" if len(t) > 20 else ""),
+                           value=t, variable=target, bg=C["panel"], fg=C["text"],
+                           selectcolor=C["panel"], activebackground=C["panel"],
+                           activeforeground=C["text"], anchor="w", font=F(10)
+                           ).pack(anchor="w")
+        msg = tk.Label(box, text="", bg=C["panel"], fg=C["yellow"], font=F(9))
+        msg.pack(anchor="w", pady=(6, 0))
+
+        def do():
+            t = target.get()
+            ok, note = mem_mod.merge_cards(t, [x for x in titles if x != t])
+            if not ok:
+                msg.configure(text=note)
+                return
+            box.destroy()
+            self.checked.clear()
+            self.refresh()
+            self.chk_label.configure(text="✓ %s" % note, fg=C["green"])
+            if self.on_change is not None:      # 广播: 各聊天窗卡列同步
+                try:
+                    self.on_change()
+                except Exception:
+                    pass
+
+        row = tk.Frame(box, bg=C["panel"])
+        row.pack(anchor="e", pady=(10, 0))
+        mk_btn(row, "合并", do, "accent").pack(side="left", padx=4)
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        box._do, box._target = do, target
+        return box
 
     def _card(self, holder, zone, c):
         title = c["title"]
         bg = "#ffffff" if zone == "archive" else C["panel2"]
         row = tk.Frame(holder, bg=bg, cursor="fleur")
         row.pack(fill="x", pady=3)
+        var = tk.BooleanVar(value=title in self.checked)
+        chk = tk.Checkbutton(row, variable=var, bg=bg, activebackground=bg,
+                             highlightthickness=0, bd=0,
+                             command=lambda t=title: self._toggle(t))
+        chk.pack(side="left", padx=(6, 0))
         inner = tk.Frame(row, bg=bg, cursor="fleur")
         inner.pack(side="left", fill="x", expand=True, padx=(9, 4), pady=7)
         shown = title[:16] + ("…" if len(title) > 16 else "")
@@ -2809,9 +3356,10 @@ class SettingsPanel:
     语音转文字的引擎/key 配置在「语音转文字」页 —— 那是功能页; 这里只放跨模块
     偏好, 以后新设置项往这里加节."""
 
-    # 顺序=导航列顺序(会话/模型/忆库/组装厂, 底部组语音...) —— 与左栏所见一致
+    # 顺序=导航列顺序(会话/模型/忆库/组装厂/技能/账本, 底部组语音...) —— 与左栏所见一致
     START_PAGES = (("chat", "会话"), ("models", "模型"), ("memlib", "忆库"),
-                   ("factory", "组装厂"), ("voice", "语音转文字"))
+                   ("factory", "组装厂"), ("skills", "技能"), ("ledger", "账本"),
+                   ("voice", "语音转文字"))
     ON_OFF = (("on", "开"), ("off", "关"))
     MEM_LEVELS = (("quiet", "保守"), ("standard", "标准"), ("eager", "积极"))
     MEM_OVERWRITE = (("ask", "先问"), ("keep", "不覆盖·另存"), ("auto", "直接覆盖"))
@@ -2919,8 +3467,9 @@ class SettingsPanel:
                  font=F(10)).pack(side="left")
         ac = (s.get("chat") or {}).get("auto_continue", True)
         self._pills(row, self.ON_OFF, "on" if ac else "off", self._set_auto_continue)
-        tk.Label(row, text="模型收尾问\"要不要继续\"时自动替你回\"继续\"(≤3 连, "
-                           "你亲手发一句话即归零); 关=每步都停下来等你",
+        tk.Label(row, text="模型收尾明确问\"要不要继续/接着做\"时自动替你回\"继续\""
+                           "(≤3 连, 你亲手发一句话即归零); 问\"继续做什么/哪个\"或"
+                           "已完成后的收尾帮忙问题不自动; 关=每步都停下来等你",
                  bg=C["asstbg"], fg=C["dim"], font=F(9),
                  wraplength=430, justify="left").pack(side="left", padx=(12, 0))
 
@@ -2938,6 +3487,45 @@ class SettingsPanel:
                            "当前对话模型, 点名换模型会被拒; 改后下一个 spawn 生效",
                  bg=C["asstbg"], fg=C["dim"], font=F(9),
                  wraplength=430, justify="left").pack(side="left", padx=(12, 0))
+
+        # ---- 权限(M23): 跨会话 allow/deny 规则(对齐 CC 权限清单) ----
+        self._sec("权限")
+        tk.Label(self.parent, text=(
+            "跨会话的工具放行/拒绝规则, 对已开聊天窗即时生效. 规则形态: 工具名 或 "
+            "工具名:参数通配 —— 如 bash:git status*(只放行 git status 开头) / web_fetch"
+            "(整个工具) / read:*secret*(按参数拒). 拒绝压过允许; 客制化/流水线真跑/批跑"
+            "不吃这些规则(保各自防线与实验口径)."),
+            bg=C["bg"], fg=C["dim"], font=F(9), wraplength=620,
+            justify="left").pack(anchor="w", padx=30, pady=(2, 4))
+        prow = tk.Frame(self.parent, bg=C["bg"])
+        prow.pack(anchor="w", padx=30, pady=2)
+        self._perm_side = "allow"
+        self._perm_side_btns = {}
+        for key, lab in (("allow", "允许"), ("deny", "拒绝")):
+            b = mk_btn(prow, lab, lambda k=key: self._pick_perm_side(k))
+            b.pack(side="left", padx=(0, 6))
+            self._perm_side_btns[key] = b
+        self._perm_ent = tk.Entry(prow, width=40, font=(MONO, 10),
+                                  bg="#ffffff", fg=C["text"], relief="flat",
+                                  highlightthickness=1,
+                                  highlightbackground=C["border"],
+                                  highlightcolor=C["accent"])
+        self._perm_ent.pack(side="left", padx=(4, 0), ipady=3)
+        mk_btn(prow, "添加", self._perm_add).pack(side="left", padx=6)
+        self._perm_rows = tk.Frame(self.parent, bg=C["bg"])
+        self._perm_rows.pack(anchor="w", padx=30, pady=(4, 0))
+        self._perm_refresh()
+
+        # ---- 定时任务(M27): 列条目 + 删除(建走 agent 的 schedule 工具/设置页) ----
+        self._sec("定时任务")
+        tk.Label(self.parent, text=(
+            "到点把预设的话发进默认聊天窗(提醒/例行扫描). 只在面板开着时触发; "
+            "cron=分 时 日 月 周. 让 agent \"每天九点半提醒我…\"即可代建(schedule 工具)."),
+            bg=C["bg"], fg=C["dim"], font=F(9), wraplength=620,
+            justify="left").pack(anchor="w", padx=30, pady=(2, 4))
+        self._sched_rows = tk.Frame(self.parent, bg=C["bg"])
+        self._sched_rows.pack(anchor="w", padx=30, pady=(4, 0))
+        self._sched_refresh()
 
         self._msg = tk.Label(self.parent, text="", bg=C["bg"], fg=C["green"],
                              font=F(9), justify="left")
@@ -2986,6 +3574,95 @@ class SettingsPanel:
         provider_mod.save_settings(s)
         self._msg.configure(text="✓ 分身允许用非当前模型: %s —— 下一个 spawn 起生效"
                              % ("开(agent 可自己挑)" if on_off == "on" else "关"))
+
+    # ---- 权限规则(M23): settings.json perm 节; Perms 按 mtime 热刷新即时生效 ----
+    def _pick_perm_side(self, key):
+        self._perm_side = key
+        for k, b in self._perm_side_btns.items():
+            if k == key:
+                b.configure(bg=C["accent"], fg="#ffffff",
+                            activebackground=C["accent2"],
+                            activeforeground="#ffffff")
+            else:
+                b.configure(bg=C["toggle_off"], fg=C["toggle_off_fg"],
+                            activebackground="#e4e7ec",
+                            activeforeground=C["toggle_off_fg"])
+
+    def _perm_add(self):
+        rule = self._perm_ent.get().strip()
+        if not rule:
+            self._msg.configure(text="✗ 规则不能为空 —— 形态如 bash:git status* 或 web_fetch")
+            return
+        s = provider_mod.load_settings()
+        s.setdefault("perm", {}).setdefault(self._perm_side, []).append(rule)
+        provider_mod.save_settings(s)
+        self._perm_ent.delete(0, "end")
+        self._perm_refresh()
+        self._msg.configure(text="✓ 已加%s规则: %s —— 对所有已开聊天窗即时生效"
+                            % ("允许" if self._perm_side == "allow" else "拒绝", rule))
+
+    def _perm_del(self, side, rule):
+        s = provider_mod.load_settings()
+        node = s.get("perm") or {}
+        node[side] = [x for x in (node.get(side) or []) if x != rule]
+        s["perm"] = node
+        provider_mod.save_settings(s)
+        self._perm_refresh()
+        self._msg.configure(text="✓ 已删%s规则: %s"
+                            % ("允许" if side == "allow" else "拒绝", rule))
+
+    def _perm_refresh(self):
+        for w in self._perm_rows.winfo_children():
+            w.destroy()
+        node = provider_mod.load_settings().get("perm") or {}
+        color = {"allow": C["green"], "deny": C["red"]}
+        lab = {"allow": "允许", "deny": "拒绝"}
+        n = 0
+        for side in ("allow", "deny"):
+            for rule in node.get(side) or []:
+                r = tk.Frame(self._perm_rows, bg=C["bg"])
+                r.pack(fill="x", pady=1)
+                tk.Label(r, text="● %s" % lab[side], bg=C["bg"], fg=color[side],
+                         font=F(9), width=5, anchor="w").pack(side="left")
+                tk.Label(r, text=rule, bg=C["bg"], fg=C["text"],
+                         font=(MONO, 10)).pack(side="left")
+                mk_btn(r, "✕", lambda s_=side, r_=rule: self._perm_del(s_, r_)).pack(
+                    side="left", padx=6)
+                n += 1
+        if not n:
+            tk.Label(self._perm_rows,
+                     text="暂无规则 —— 默认口径: 只读工具放行, 写/执行弹框问人",
+                     bg=C["bg"], fg=C["dim"], font=F(9)).pack(anchor="w")
+
+    # ---- 定时任务(M27): 条目列表 + 删除 ----
+    def _sched_refresh(self):
+        import sched as sched_mod
+        for w in self._sched_rows.winfo_children():
+            w.destroy()
+        entries = sched_mod.list_entries()
+        if not entries:
+            tk.Label(self._sched_rows, text="暂无定时任务",
+                     bg=C["bg"], fg=C["dim"], font=F(9)).pack(anchor="w")
+            return
+        for e in entries:
+            nf = sched_mod.next_fire(e["cron"])
+            r = tk.Frame(self._sched_rows, bg=C["bg"])
+            r.pack(fill="x", pady=1)
+            tk.Label(r, text="⏰ %s" % (e.get("label") or e["id"]),
+                     bg=C["bg"], fg=C["text"], font=F(9), width=16,
+                     anchor="w").pack(side="left")
+            tk.Label(r, text="%s cron=%s%s"
+                     % ("循环" if e.get("recurring", True) else "一次", e["cron"],
+                        (" 下次 %s" % nf.strftime("%m-%d %H:%M") if nf else " 无命中")),
+                     bg=C["bg"], fg=C["dim"], font=(MONO, 9)).pack(side="left")
+            mk_btn(r, "✕", lambda i_=e["id"]: self._sched_del(i_)).pack(
+                side="left", padx=6)
+
+    def _sched_del(self, tid):
+        import sched as sched_mod
+        sched_mod.delete(tid)
+        self._sched_refresh()
+        self._msg.configure(text="✓ 已删定时任务 %s" % tid)
 
 
 class VoicePanel:
@@ -3328,6 +4005,12 @@ class VoicePanel:
 # 客制化 agent 的专属约束块(M12b): AgentApp(sysprompt_extra=...) 追加在系统提示词
 # 最末(近因最强) = 行为层防线; 结构层 = write/edit 硬拒 + 收工 check_protected
 # 自动还原(不靠模型听话); 兜底层 = 版本闭环 + python version.py 命令行逃生口.
+# M24 计划模式: 开/关时注入的系统注记(短, 行为细则在 plan_submit 工具描述+BASE_RULES)
+PLAN_SP = ("【计划模式】用户已开启计划模式: 先用只读工具调研(read/grep/glob/web_fetch 等), "
+           "产出完整计划(目标/步骤/涉及文件/风险), 然后调 plan_submit 提交等审批. "
+           "批准之前写/执行类工具都会被拒(设计如此), 不要反复尝试.")
+PLAN_SP_OFF = "【计划模式】用户关闭了计划模式, 恢复正常工具口径."
+
 CUSTOM_SP = (
     "【客制化模式】用户让你修改 agent-term 这个软件自身的代码 —— 这是本仓库的"
     "正当用途, 但有一条铁律:\n"
@@ -3339,8 +4022,8 @@ CUSTOM_SP = (
     "(会自动入版可回滚).\n"
     "4. 遵循仓库既有风格: 颜色用 C 字典、按钮用 mk_btn、纯 tkinter 零依赖、"
     "中文注释、与相邻代码写法一致.\n"
-    "5. 不要动 run/ 与 tmp/ 目录、~/.agent-term/ 本地配置、providers.json、"
-    "mcp.json.\n"
+    "5. 不要动 run/ 与 tmp/ 目录、~/.agent-term/ 本地配置(含 skills/)、providers.json、"
+    "mcp.json; 仓库 skills/ 是技能包内容(可改, 与 kb 同待遇).\n"
     "6. 改完自验: 用 bash 跑 python -m py_compile <改过的.py 文件> 确认语法; "
     "能顺带跑测试就跑.\n"
     "7. 收工用中文向用户交代: 改了哪些文件、为什么这么改、重启 agent-term 后生效、"
@@ -3906,7 +4589,8 @@ class CustomizePanel:
         err, aborted = "", False
         try:
             app = AgentApp(pc, cwd=self.cwd, quiet=True,
-                           perms=perms_mod.Perms(ask_fn=self._ask),
+                           # M23: rules={} —— 持久 allow 规则不得绕开受保护文件硬拒
+                           perms=perms_mod.Perms(ask_fn=self._ask, rules={}),
                            # M14: 客制化排除 spawn —— 单线改软件任务派分身收益低, 且多路
                            # 改动+快照收工归属乱; 想留口子时去掉这个 exclude 即可
                            registry=build_registry(exclude=("spawn",)),
@@ -4137,7 +4821,7 @@ class AppShell:
     聊天窗口(AgentApp+SessionPanel)懒装配 —— 没配 key 前不建会话不落空档."""
 
     MODULES = (("chat", "会  话"), ("models", "模  型"), ("memlib", "忆  库"),
-               ("factory", "组装厂"))
+               ("factory", "组装厂"), ("skills", "技  能"), ("ledger", "账  本"))
     # 底部组(M11): 贴导航列底边 —— 语音转文字在上, 客制化次之, 回滚再次之,
     # 设置最贴底(用户拍板: 客制化放回滚上面、语音转文字下面).
     BOTTOM_MODULES = (("voice", "语音转文字"), ("custom", "客制化"),
@@ -4153,6 +4837,9 @@ class AppShell:
         self.chips_ui = {}       # 家名 → {query, expanded, others}: chips 展示态(跨翻页保留)
         self.frames = {}
         self.current = None
+        # M27: 定时任务心跳(30s 一拍; mainloop 不跑就不触发, 冒烟无干扰)
+        self._sched_last = None
+        self.root.after(30000, self._sched_tick)
         try:
             mem_mod.weekend_purge()      # 周末启动: 遗忘区自动清空(每 ISO 周一次)
         except Exception:
@@ -4267,6 +4954,20 @@ class AppShell:
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.panel = MemoryLibPanel(fr, on_change=self.refresh_memcols)
             self.frames["memlib"] = fr
+        if mod == "skills":     # 技能页(M17): 每次进重建, 清单随增删刷新
+            old = self.frames.pop("skills", None)
+            if old is not None:
+                old.destroy()
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.panel = SkillsPanel(fr)
+            self.frames["skills"] = fr
+        if mod == "ledger":     # 账本页(M19): 每次进重建, 账随新分包刷新
+            old = self.frames.pop("ledger", None)
+            if old is not None:
+                old.destroy()
+            fr = tk.Frame(self.content, bg=C["bg"])
+            fr.panel = LedgerPanel(fr)
+            self.frames["ledger"] = fr
         if mod == "voice":      # 语音转文字页(M11): 每次进重建(引擎/表单随配置刷)
             old = self.frames.pop("voice", None)
             if old is not None:
@@ -4324,6 +5025,40 @@ class AppShell:
         if getattr(self.args, "resume", False) and not self.chats:
             self.open_chat("%s/%s" % (p.name, p.model), resume=True)
         return True
+
+    # ---- M27 定时任务: 心跳→poll→发进(默认/最近)聊天窗 ----
+    def _sched_tick(self):
+        try:
+            import sched as sched_mod
+            now = datetime.datetime.now()
+            for e in sched_mod.poll(now=now, start=self._sched_last):
+                try:
+                    self._fire_sched(e)
+                except Exception:
+                    pass
+            self._sched_last = now
+        except Exception:
+            pass
+        finally:
+            self.root.after(30000, self._sched_tick)
+
+    def _fire_sched(self, entry):
+        """把一条到点任务发进聊天窗(没开窗就开默认窗). UI 线程调用."""
+        import sched as sched_mod
+        if not self.chats:
+            p = self._pick()
+            if p is None:
+                return
+            self.open_chat("%s/%s" % (p.name, p.model))
+        key = self._chat_order()[-1] if hasattr(self, "_chat_order") \
+            else sorted(self.chats)[-1]
+        panel = self.chats.get(key)
+        if panel is None:
+            return
+        panel._insert("· ⏰ 定时任务 %s(%s) 触发\n"
+                      % (entry.get("label") or entry["id"], entry["id"]), "dim")
+        panel._launch("⏰ [定时任务 %s] %s"
+                      % (entry.get("label") or entry["id"], entry["prompt"]))
 
     # ---- 同模型多窗(M8.7): 名册键=(label, 序号); 单扇=裸名, 多扇=每扇带 (1)(2) ----
     def _next_chat_no(self, label):
@@ -4387,8 +5122,10 @@ class AppShell:
         if pc is None:
             return None
         import perms as perms_mod
+        import hooks as hooks_mod   # M25: 聊天窗吃 pre/post 钩子(快照, 新开窗生效)
         app = AgentApp(pc, cwd=self.args.cwd or os.getcwd(), quiet=True,
                        perms=perms_mod.Perms(auto="allow" if self.args.yes else "deny"),
+                       hooks=hooks_mod.load_hooks(),
                        knobs=at_mod._collect_knobs(self.args),
                        resume=resume, mode="frontend", stream=True,
                        # M9.3 轮末自动记忆默认开; 设置页可关(settings.json chat 节)
@@ -4660,8 +5397,8 @@ def main(argv=None):
     ap.add_argument("--cwd", help="agent 工作目录(默认当前目录)")
     ap.add_argument("--resume", action="store_true", help="续最近一次会话")
     ap.add_argument("--page",
-                    choices=["chat", "models", "memlib", "factory", "custom",
-                             "rollback", "voice", "settings"],
+                    choices=["chat", "models", "memlib", "factory", "skills",
+                             "ledger", "custom", "rollback", "voice", "settings"],
                     help="启动进哪页(默认: 有可用家进会话, 没 key 进模型页)")
     ap.add_argument("--yes", action="store_true", help="默认放行写/执行")
     ap.add_argument("--effort")

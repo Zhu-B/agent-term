@@ -40,8 +40,9 @@ class AgentApp:
                  stream=False, auto_memory=False, sysprompt_extra=None,
                  ask_user=None, platform=None, memory_level="standard",
                  memory_overwrite=None, sub_provider_fn=None, sub_models=None,
-                 sub_allow_other=None, image_gen=None):
+                 sub_allow_other=None, image_gen=None, hooks=None):
         self.provider = provider
+        self.hooks = hooks   # M25: 工具前后钩子快照(前端/REPL 注入; None=不挂)
         self.cwd = cwd or os.getcwd()
         self.plain = plain
         self.quiet = quiet    # 前端模式: 不挂终端渲染 sink(UI 从事件总线订阅)
@@ -94,7 +95,8 @@ class AgentApp:
                                     sub_provider_fn=self.sub_provider_fn,
                                     sub_models=self.sub_models,
                                     sub_allow_other=self.sub_allow_other,
-                                    image_gen=self.image_gen)
+                                    image_gen=self.image_gen,
+                                    hooks=self.hooks)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]
@@ -148,6 +150,12 @@ class AgentApp:
                            "content": "【记忆卡·%s】用户指定注入的跨会话记忆, "
                                       "作为本会话的既有事实使用:\n\n%s" % (title, content)})
         self.bus.emit("memory_read", title=title)
+
+    def inject_note(self, text, kind="note"):
+        """把一条系统注记注入当前会话(M24 计划模式开关等): 只进 messages+transcript,
+        不发 memory_read(那会误标卡列已读). note_injected 事件供 UI 同步, 不渲染正文."""
+        self.loop._append({"role": "system", "content": text})
+        self.bus.emit("note_injected", kind=kind, length=len(text))
 
     def interrupt(self):
         """请求中断当前轮(线程安全标志; REPL 的 Ctrl+C 走 KeyboardInterrupt, 前端走这)."""

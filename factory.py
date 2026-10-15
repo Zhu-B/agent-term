@@ -15,6 +15,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -26,6 +27,10 @@ FLOW_DIR = os.environ.get("AT_FACTORY_DIR") or os.path.join(
     os.path.expanduser("~"), ".agent-term", "factory")
 _BAD = re.compile(r'[\\/:*?"<>|\r\n\t]')
 NODE_W, NODE_H = 176, 64
+# M18.1 连线调色板: 每条连线按序取色(同一个节点分出去的多条线各不一样,
+# 一眼看得出哪根去哪); 线上标签=prompt 头(≤14 字)
+EDGE_COLORS = ("#0ea5e9", "#f59e0b", "#8b5cf6", "#10b981", "#ef4444",
+               "#ec4899", "#6366f1", "#14b8a6")
 
 
 def _safe_name(name: str) -> str:
@@ -83,6 +88,394 @@ def load_flow(name: str):
     fm = FlowModel()
     fm.load_dict(d)
     return fm
+
+
+def _round_rect_pts(x, y, w, h, r):
+    """圆角矩形 16 点序列(Tk 8.6 无 create_round_rect; smooth=True 抹圆角)."""
+    r = min(int(r), w // 2, h // 2)
+    return [x, y + r, x + r, y,
+            x + w - r, y, x + w, y + r,
+            x + w, y + h - r, x + w - r, y + h,
+            x + r, y + h, x, y + h - r]
+
+
+def is_diagram(fm: "FlowModel") -> bool:
+    """纯图示判定(M20): 没有任何可执行块(input/agent/output)且至少有一个节点
+    —— 画的是流程图, 不参与体检/真跑, 允许环."""
+    kinds = {n.get("kind", "agent") for n in fm.nodes}
+    return bool(fm.nodes) and not (kinds & {"input", "agent", "output"})
+
+
+# ---- M20 图示导出(与画布同一套布局) ----
+_EXP_STYLE = {"input": ("#f0fdf4", "#16a34a", "rect"),
+              "output": ("#fffbeb", "#a16207", "rect"),
+              "decision": ("#fff7ed", "#d97706", "diamond"),
+              "store": ("#eff6ff", "#2563eb", "cyl"),
+              "event": ("#ecfdf5", "#059669", "round"),
+              "note": ("#fefce8", "#ca8a04", "rect")}
+
+
+def _exp_style(kind):
+    return _EXP_STYLE.get(kind, ("#ffffff", "#d0d5dd", "rect"))
+
+
+def _exp_esc(s):
+    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _exp_bbox(fm):
+    xs = [n["x"] for n in fm.nodes] or [0]
+    ys = [n["y"] for n in fm.nodes] or [0]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def flow_to_svg(fm: "FlowModel", path: str) -> tuple:
+    """导出手绘 SVG(纯 stdlib, 零依赖): 与画布同一套布局与配色.
+    返回 (ok, err)."""
+    S = 2.0                     # 模型坐标 → SVG 像素倍率
+    if not fm.nodes:
+        return False, "画布是空的"
+    minx, miny, maxx, maxy = _exp_bbox(fm)
+    m = 40
+    minx, miny = minx - m, miny - m
+    W = (maxx - minx) * S + 2 * m + NODE_W * S
+    H = (maxy - miny) * S + 2 * m + NODE_H * S
+
+    def px(v):
+        return (v - minx) * S
+
+    def py(v):
+        return (v - miny) * S
+
+    parts = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+             'font-family="Microsoft YaHei, PingFang SC, sans-serif">' % (W, H),
+             '<defs><marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" '
+             'markerWidth="6" markerHeight="6" orient="auto-start-reverse">'
+             '<path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/></marker>'
+             '</defs>']
+    for i, e in enumerate(fm.edges):
+        a, b = fm.node(e["from"]), fm.node(e["to"])
+        if a is None or b is None:
+            continue
+        col = EDGE_COLORS[i % len(EDGE_COLORS)]
+        x1, y1 = px(a["x"] + NODE_W), py(a["y"]) + NODE_H * S / 2
+        x2, y2 = px(b["x"]), py(b["y"]) + NODE_H * S / 2
+        parts.append('<path d="M%d,%d C%d,%d %d,%d %d,%d" fill="none" '
+                     'stroke="%s" stroke-width="2" marker-end="url(#arw)"/>'
+                     % (x1, y1, x1 + 44 * S, y1, x2 - 44 * S, y2, x2, y2, col))
+        head = (e.get("prompt") or "").strip()
+        if head:
+            label = head[:14] + ("…" if len(head) > 14 else "")
+            parts.append('<text x="%d" y="%d" font-size="11" fill="%s" '
+                         'text-anchor="middle">%s</text>'
+                         % ((x1 + x2) / 2, (y1 + y2) / 2 - 8, col, _exp_esc(label)))
+    for n in fm.nodes:
+        x, y, w, h = px(n["x"]), py(n["y"]), NODE_W * S, NODE_H * S
+        fill, border, shape = _exp_style(n.get("kind", "agent"))
+        title = n.get("label") or n.get("agent") or n.get("kind", "")
+        sub = (n.get("text") or "").strip()
+        if shape == "diamond":
+            parts.append('<polygon points="%d,%d %d,%d %d,%d %d,%d" fill="%s" '
+                         'stroke="%s" stroke-width="2"/>'
+                         % (x + w / 2, y, x + w, y + h / 2, x + w / 2, y + h,
+                            x, y + h / 2, fill, border))
+            parts.append('<text x="%d" y="%d" font-size="13" font-weight="bold" '
+                         'text-anchor="middle">%s</text>'
+                         % (x + w / 2, y + h / 2 - (8 if sub else 0),
+                            _exp_esc(title[:20])))
+            if sub:
+                parts.append('<text x="%d" y="%d" font-size="10" fill="#71767f" '
+                             'text-anchor="middle">%s</text>'
+                             % (x + w / 2, y + h / 2 + 12, _exp_esc(sub[:20])))
+        elif shape == "cyl":
+            parts.append('<ellipse cx="%d" cy="%d" rx="%d" ry="8" fill="%s" '
+                         'stroke="%s" stroke-width="2"/>'
+                         % (x + w / 2, y + 8, w / 2 - 2, fill, border))
+            parts.append('<rect x="%d" y="%d" width="%d" height="%d" fill="%s" '
+                         'stroke="%s" stroke-width="2"/>'
+                         % (x + 2, y + 8, w - 4, h - 16, fill, border))
+            parts.append('<path d="M%d,%d A%d,8 0 0 0 %d,%d" fill="none" '
+                         'stroke="%s" stroke-width="2"/>'
+                         % (x + 2, y + h - 8, w / 2 - 2, x + w - 2, y + h - 8,
+                            border))
+            parts.append('<text x="%d" y="%d" font-size="13" font-weight="bold" '
+                         'text-anchor="start">%s</text>'
+                         % (x + 14, y + 22, _exp_esc(title[:18])))
+            if sub:
+                parts.append('<text x="%d" y="%d" font-size="10" fill="#71767f" '
+                             'text-anchor="start">%s</text>'
+                             % (x + 14, y + 42, _exp_esc(sub[:22])))
+        elif shape == "round":
+            parts.append('<rect x="%d" y="%d" width="%d" height="%d" rx="14" '
+                         'fill="%s" stroke="%s" stroke-width="2"/>'
+                         % (x, y, w, h, fill, border))
+            parts.append('<text x="%d" y="%d" font-size="13" font-weight="bold" '
+                         'text-anchor="start">%s</text>'
+                         % (x + 14, y + 20, _exp_esc(title[:18])))
+            if sub:
+                parts.append('<text x="%d" y="%d" font-size="10" fill="#71767f" '
+                             'text-anchor="start">%s</text>'
+                             % (x + 14, y + 40, _exp_esc(sub[:26])))
+        else:
+            parts.append('<rect x="%d" y="%d" width="%d" height="%d" fill="%s" '
+                         'stroke="%s" stroke-width="2"/>'
+                         % (x, y, w, h, fill, border))
+            parts.append('<text x="%d" y="%d" font-size="13" font-weight="bold" '
+                         'text-anchor="start">%s</text>'
+                         % (x + 14, y + 20, _exp_esc(title[:18])))
+            if sub:
+                parts.append('<text x="%d" y="%d" font-size="10" fill="#71767f" '
+                             'text-anchor="start">%s</text>'
+                             % (x + 14, y + 40, _exp_esc(sub[:26])))
+    parts.append('</svg>')
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(parts))
+        return True, ""
+    except OSError as ex:
+        return False, "写 SVG 失败: %s" % ex
+
+
+def _exp_cjk_font():
+    """导出用中文字体(Windows 雅黑 / Mac 苹方), 都缺回退默认."""
+    import matplotlib.font_manager as fm
+    for cand in (r"C:\Windows\Fonts\msyh.ttc",
+                 "/System/Library/Fonts/PingFang.ttc"):
+        if os.path.exists(cand):
+            return fm.FontProperties(fname=cand)
+    return None
+
+
+def flow_to_png(fm: "FlowModel", path: str) -> tuple:
+    """导出 PNG(matplotlib 渲染; 没装 matplotlib 报 err 优雅降级 —— 核心零依赖
+    不变). 返回 (ok, err)."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Polygon, Rectangle, FancyBboxPatch, \
+            FancyArrowPatch
+    except Exception as ex:
+        return False, "本机没有 matplotlib(可选依赖) —— 先导出 SVG: %s" % ex
+    if not fm.nodes:
+        return False, "画布是空的"
+    S = 2.0
+    minx, miny, maxx, maxy = _exp_bbox(fm)
+    m = 40
+    minx, miny = minx - m, miny - m
+    W = (maxx - minx) * S + 2 * m + NODE_W * S
+    H = (maxy - miny) * S + 2 * m + NODE_H * S
+    font = _exp_cjk_font()
+
+    def px(v):
+        return (v - minx) * S
+
+    def py(v):
+        return (v - miny) * S
+
+    fig = plt.figure(figsize=(W / 100, H / 100), dpi=150)
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, W)
+    ax.set_ylim(H, 0)               # 画布系: y 向下
+    ax.axis("off")
+    for i, e in enumerate(fm.edges):
+        a, b = fm.node(e["from"]), fm.node(e["to"])
+        if a is None or b is None:
+            continue
+        col = EDGE_COLORS[i % len(EDGE_COLORS)]
+        x1, y1 = px(a["x"] + NODE_W), py(a["y"]) + NODE_H * S / 2
+        x2, y2 = px(b["x"]), py(b["y"]) + NODE_H * S / 2
+        ax.add_patch(FancyArrowPatch((x1, y1), (x2, y2),
+                                     connectionstyle="arc3,rad=0.08",
+                                     arrowstyle="-|>", mutation_scale=14,
+                                     linewidth=1.6, color=col))
+        head = (e.get("prompt") or "").strip()
+        if head:
+            label = head[:14] + ("…" if len(head) > 14 else "")
+            ax.text((x1 + x2) / 2, (y1 + y2) / 2 - 10, label, ha="center",
+                    fontsize=8, color=col, fontproperties=font)
+    for n in fm.nodes:
+        x, y, w, h = px(n["x"]), py(n["y"]), NODE_W * S, NODE_H * S
+        fill, border, shape = _exp_style(n.get("kind", "agent"))
+        title = n.get("label") or n.get("agent") or n.get("kind", "")
+        sub = (n.get("text") or "").strip()
+        if shape == "diamond":
+            ax.add_patch(Polygon(
+                [(x + w / 2, y), (x + w, y + h / 2), (x + w / 2, y + h),
+                 (x, y + h / 2)], closed=True, facecolor=fill,
+                edgecolor=border, linewidth=1.6))
+            ax.text(x + w / 2, y + h / 2 - (8 if sub else 0), title[:20],
+                    ha="center", va="center", fontsize=10, fontweight="bold",
+                    fontproperties=font)
+            if sub:
+                ax.text(x + w / 2, y + h / 2 + 12, sub[:20], ha="center",
+                        va="center", fontsize=7.5, color="#71767f",
+                        fontproperties=font)
+        elif shape == "cyl":
+            from matplotlib.patches import Ellipse
+            ax.add_patch(Rectangle((x + 2, y + 8), w - 4, h - 16, facecolor=fill,
+                                   edgecolor="none"))
+            ax.add_patch(Ellipse((x + w / 2, y + 8), w - 4, 16, facecolor=fill,
+                                 edgecolor=border, linewidth=1.6))
+            ax.add_patch(Ellipse((x + w / 2, y + h - 8), w - 4, 16,
+                                 facecolor=fill, edgecolor=border, linewidth=1.6))
+            ax.text(x + 14, y + 22, title[:18], ha="left", fontsize=10,
+                    fontweight="bold", fontproperties=font)
+            if sub:
+                ax.text(x + 14, y + 42, sub[:22], ha="left", fontsize=7.5,
+                        color="#71767f", fontproperties=font)
+        elif shape == "round":
+            ax.add_patch(FancyBboxPatch((x, y), w, h,
+                                        boxstyle="round,pad=0,rounding_size=14",
+                                        facecolor=fill, edgecolor=border,
+                                        linewidth=1.6))
+            ax.text(x + 14, y + 20, title[:18], ha="left", fontsize=10,
+                    fontweight="bold", fontproperties=font)
+            if sub:
+                ax.text(x + 14, y + 40, sub[:26], ha="left", fontsize=7.5,
+                        color="#71767f", fontproperties=font)
+        else:
+            ax.add_patch(Rectangle((x, y), w, h, facecolor=fill,
+                                   edgecolor=border, linewidth=1.6))
+            ax.text(x + 14, y + 20, title[:18], ha="left", fontsize=10,
+                    fontweight="bold", fontproperties=font)
+            if sub:
+                ax.text(x + 14, y + 40, sub[:26], ha="left", fontsize=7.5,
+                        color="#71767f", fontproperties=font)
+    try:
+        fig.savefig(path, facecolor="white")
+        plt.close(fig)
+        return True, ""
+    except Exception as ex:
+        plt.close(fig)
+        return False, "写 PNG 失败: %s" % ex
+
+
+def flow_waves(fm: "FlowModel") -> dict:
+    """拓扑分层(Kahn 层号, 0 起): 同层节点互不依赖 —— 开扇出并行时同层齐跑.
+    环里的节点给个兜底层号(体检反正会拦环). 返回 {nid: 层号}."""
+    indeg = {n["id"]: 0 for n in fm.nodes}
+    for e in fm.edges:
+        indeg[e["to"]] = indeg.get(e["to"], 0) + 1
+    waves = {}
+    frontier = [n["id"] for n in fm.nodes if indeg.get(n["id"], 0) == 0]
+    level = 0
+    while frontier:
+        nxt = []
+        for nid in frontier:
+            waves[nid] = level
+            for e in fm.edges:
+                if e["from"] == nid:
+                    indeg[e["to"]] -= 1
+                    if indeg[e["to"]] == 0:
+                        nxt.append(e["to"])
+        frontier = nxt
+        level += 1
+    for n in fm.nodes:                     # 环残留: 给个号免得徽章缺角
+        if n["id"] not in waves:
+            waves[n["id"]] = level
+    return waves
+
+
+def delete_flow(name: str) -> tuple:
+    """删一条流水线(M18): 主文件连同 .bak 历史一起移入 FLOW_DIR/.trash/
+    (不真删, 可手工找回). 撞名加 -2/-3 后缀(与 save_flow 的 .bak 轮转同款).
+    返回 (ok, 人话说明)."""
+    safe = _safe_name(name)
+    if not safe:
+        return False, "名字不可用"
+    try:
+        cands = sorted(n for n in os.listdir(FLOW_DIR)
+                       if n == safe + ".json" or n.startswith(safe + ".json.bak"))
+    except OSError:
+        return False, "目录读不了"
+    if not cands:
+        return False, "没有这条流水线"
+    trash = os.path.join(FLOW_DIR, ".trash")
+    os.makedirs(trash, exist_ok=True)
+    try:
+        for n in cands:
+            dst = os.path.join(trash, n)
+            i = 2
+            while os.path.exists(dst):
+                dst = os.path.join(trash, "%s-%d" % (n, i))
+                i += 1
+            shutil.move(os.path.join(FLOW_DIR, n), dst)
+    except OSError:
+        return False, "移入回收区失败"
+    return True, "已挪进回收区(.trash), 可手工找回"
+
+
+def check_flow(fm: "FlowModel", available_labels: list) -> tuple:
+    """流水线体检(M18): 零花费结构校验 → (errors, warnings) 两列人话问题.
+    errors 拦真跑; warnings 提示但不拦. available_labels = 当前可用 agent 标签
+    (家/型号, 跑前现场取 —— key 库可能变过)."""
+    errors, warnings = [], []
+    if is_diagram(fm):                 # M20: 纯图示零报(有环/缺块都是图, 不是病)
+        return errors, warnings
+    inputs = [n for n in fm.nodes if n.get("kind", "agent") == "input"]
+    outputs = [n for n in fm.nodes if n.get("kind", "agent") == "output"]
+    agents = [n for n in fm.nodes if n.get("kind", "agent") == "agent"]
+    ids = {n["id"] for n in fm.nodes}
+    cyc = fm.find_cycle()
+    if cyc:
+        names = [fm.node(i)["label"] or fm.node(i)["agent"] or i for i in cyc
+                 if fm.node(i)]
+        errors.append("有环(会死循环): %s" % " → ".join(names))
+    for e in fm.edges:                          # 悬空端点(手改 JSON 可能出现)
+        if e["from"] not in ids or e["to"] not in ids:
+            errors.append("连线端点悬空: %s → %s" % (e["from"], e["to"]))
+            continue
+        if fm.node(e["from"]).get("kind", "agent") == "output" or \
+           fm.node(e["to"]).get("kind", "agent") == "input":
+            errors.append("端口违规(输出块只进不出/输入块只出不进): %s → %s"
+                          % (e["from"], e["to"]))
+    if not inputs:
+        errors.append("没有输入块(▶ 输入, 流水线起点)")
+    elif not any(n["text"].strip() for n in inputs):
+        errors.append("输入块是空的(没有起点文本)")
+    if len(inputs) > 1:
+        warnings.append("有 %d 个输入块, 只用第一个" % len(inputs))
+    if not outputs:
+        errors.append("没有输出块(■ 输出, 结果汇点)")
+    if len(outputs) > 1:
+        warnings.append("有 %d 个输出块, 只用第一个" % len(outputs))
+    if not agents:
+        errors.append("没有 agent 块(中间干活的全没有)")
+    known = set(available_labels or [])
+    for n in agents:
+        if (n.get("agent") or "") not in known:
+            errors.append("节点 %s 的 agent 现在不可用: %r(去模型页查/换节点)"
+                          % (n["label"] or n["id"], n.get("agent")))
+    # 可达性: 从输入块出发, 输出块不可达 = 白跑; 不可达 agent = 永不执行
+    if inputs:
+        seen = set()
+        stack = [n["id"] for n in inputs]
+        while stack:
+            nid = stack.pop()
+            if nid in seen:
+                continue
+            seen.add(nid)
+            stack.extend(e["to"] for e in fm.edges if e["from"] == nid)
+        if outputs and not (seen & {n["id"] for n in outputs}):
+            errors.append("输出块从输入块不可达(连不上)")
+        for n in agents:
+            if n["id"] not in seen:
+                warnings.append("节点 %s 从输入不可达(永不执行)"
+                                % (n["label"] or n["id"]))
+    indeg = {n["id"]: 0 for n in fm.nodes}
+    outdeg = {n["id"]: 0 for n in fm.nodes}
+    for e in fm.edges:
+        indeg[e["to"]] = indeg.get(e["to"], 0) + 1
+        outdeg[e["from"]] = outdeg.get(e["from"], 0) + 1
+    for n in agents:
+        if indeg.get(n["id"], 0) == 0 and outdeg.get(n["id"], 0) == 0:
+            warnings.append("节点 %s 孤立(无入边也无出边)"
+                            % (n["label"] or n["id"]))
+        elif indeg.get(n["id"], 0) == 0:
+            warnings.append("节点 %s 没有入边(空输入照跑)"
+                            % (n["label"] or n["id"]))
+    return errors, warnings
 
 
 # ------ 数据模型(纯逻辑) ------
@@ -838,8 +1231,12 @@ class FactoryEditor(tk.Frame):
         self._drag = None          # 节点拖动
         self._wire = None          # 连线拖动 {from, item}
         self._zk = 1.0             # 画布缩放系数(只影响渲染, 模型坐标不变)
+        self._run_busy = False     # M18: 真跑进行中(顶栏按钮禁用/状态行保护)
+        self._run_abort = None     # M18: 本轮 run 级中断旗(agent.AbortFlag)
+        self.run_q = queue.Queue() # M18: worker/事件总线 → UI 线程队列
         self._build()
         self._render_all()
+        self.after(200, self._drain_run)   # M18: 运行事件轮询(GenDrawer 同款)
 
     # ---- 布局 ----
     def _build(self):
@@ -857,10 +1254,30 @@ class FactoryEditor(tk.Frame):
                        highlightbackground=C["border"], highlightcolor=C["accent"])
         ent.pack(side="left", padx=(14, 0), ipady=4, ipadx=6)
         from frontend import mk_btn            # 同款按钮(局部 import 免循环)
-        mk_btn(head, "保存", self._save, "accent").pack(side="right", padx=3)
-        mk_btn(head, "打开", self._open).pack(side="right", padx=3)
-        mk_btn(head, "新建", self._new).pack(side="right", padx=3)
-        mk_btn(head, "⚙ 设置", self._settings).pack(side="right", padx=3)
+        self.btn_save = mk_btn(head, "保存", self._save, "accent")
+        self.btn_save.pack(side="right", padx=3)
+        self.btn_open = mk_btn(head, "打开", self._open)
+        self.btn_open.pack(side="right", padx=3)
+        self.btn_del = mk_btn(head, "删除当前", self._delete_current, "danger")
+        self.btn_del.pack(side="right", padx=3)
+        self.btn_new = mk_btn(head, "新建", self._new)
+        self.btn_new.pack(side="right", padx=3)
+        self.btn_settings = mk_btn(head, "⚙ 设置", self._settings)
+        self.btn_settings.pack(side="right", padx=3)
+        self.btn_check = mk_btn(head, "体检", self._checkup)
+        self.btn_check.pack(side="right", padx=3)
+        self.btn_export = mk_btn(head, "导出", self._export_dlg)   # M20: PNG/SVG
+        self.btn_export.pack(side="right", padx=3)
+        self.btn_run = mk_btn(head, "▶ 真跑", self._run_click, "accent")
+        self.btn_run.pack(side="right", padx=3)
+        # M20 修: 单键双态(换 text/command/配色) —— 不搞 pack_forget/pack 换身:
+        # 在 after 回调里先 forget 再 pack 会把按钮窗口留在 unmapped(2026-10-14
+        # 实锤: 收工按钮"还原"后 winfo_ismapped 恒 0, smoke §18 全红).
+        self._run_on = False
+        self.btn_run.bind("<Enter>",
+                          lambda e: self.btn_run.configure(bg=self._run_hover()))
+        self.btn_run.bind("<Leave>",
+                          lambda e: self.btn_run.configure(bg=self._run_bg()))
         self.status = tk.Label(head, text="", bg=C["bg"], fg=C["green"], font=F(9))
         self.status.pack(side="right", padx=8)
 
@@ -869,9 +1286,17 @@ class FactoryEditor(tk.Frame):
         bar = self.bar = AgentBar(self, self.agents_fn, self._add_agent_node,
                                   C, F)
         bar.pack(fill="x", padx=24, pady=(6, 2))
-        # 输入/输出接口块: 流水线的起点文本与结果汇点
+        # 输入/输出接口块: 流水线的起点文本与结果汇点; M20 图示四类(流程图用)
         mk_btn(bar, "＋ 输入", self._add_input_node).pack(side="left", padx=(0, 6))
-        mk_btn(bar, "＋ 输出", self._add_output_node).pack(side="left", padx=(0, 14))
+        mk_btn(bar, "＋ 输出", self._add_output_node).pack(side="left", padx=(0, 6))
+        mk_btn(bar, "＋ 决策", lambda: self._add_diagram_node("decision")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(bar, "＋ 存储", lambda: self._add_diagram_node("store")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(bar, "＋ 事件", lambda: self._add_diagram_node("event")
+               ).pack(side="left", padx=(0, 6))
+        mk_btn(bar, "＋ 注释", lambda: self._add_diagram_node("note")
+               ).pack(side="left", padx=(0, 14))
         tk.Label(bar, text="激活的 agent", bg=C["bg"], fg=C["dim"],
                  font=F(9)).pack(side="left", padx=(0, 8))
         bar.reflow()                     # lead 摆完再排一遍(avail 扣掉 lead)
@@ -901,6 +1326,7 @@ class FactoryEditor(tk.Frame):
         self.cv.bind("<Button-1>", self._on_press)
         self.cv.bind("<B1-Motion>", self._on_motion)
         self.cv.bind("<ButtonRelease-1>", self._on_release)
+        self.cv.bind("<Motion>", self._on_hover)       # M18.1: 悬停认线
         self.cv.bind_all("<MouseWheel>",
                          lambda e: self._wheel(e), add="+")
         # 属性面板
@@ -973,6 +1399,8 @@ class FactoryEditor(tk.Frame):
     def _render_all(self):
         self.cv.delete("all")
         self._wire = None
+        self._hover_edge = None
+        self._waves = flow_waves(self.fm)   # M18.1: 拓扑层(徽章+同层并行提示)
         for n in self.fm.nodes:
             self._draw_node(n)
         for e in self.fm.edges:
@@ -990,43 +1418,128 @@ class FactoryEditor(tk.Frame):
         sel = self.sel == ("node", nid)
         x, y = self._sx(n["x"]), self._sx(n["y"])
         w, h = self._sx(NODE_W), self._sx(NODE_H)
-        # 输入块=绿(只出不进), 输出块=琥珀(只进不出), agent=白
+        # 输入块=绿(只出不进), 输出块=琥珀(只进不出), agent=白;
+        # M20 图示四类: 决策=菱形琥珀, 存储=圆柱蓝, 事件=圆角绿, 注释=便签黄(无端口)
         style = {"input": ("#f0fdf4", "#16a34a", "▶ 输入", "输入源·流水线起点"),
-                 "output": ("#fffbeb", "#a16207", "■ 输出", "输出汇·结果落点")}.get(
+                 "output": ("#fffbeb", "#a16207", "■ 输出", "输出汇·结果落点"),
+                 "decision": ("#fff7ed", "#d97706", "◇ 决策", ""),
+                 "store": ("#eff6ff", "#2563eb", "▭ 存储", ""),
+                 "event": ("#ecfdf5", "#059669", "◈ 事件", ""),
+                 "note": ("#fefce8", "#ca8a04", "✎ 注释", "")}.get(
                      kind, ("#ffffff", None, None, None))
         bg = style[0]
         border = style[1] or ("#d0d5dd" if not sel else C["accent"])
         if sel:
             border = C["accent"]
+        # M18 运行描边: 跑中=蓝, 完成=绿, 失败=红(不落盘: to_dict 剥 _ 键)
+        run = n.get("_run")
+        if run == "run":
+            border = C["accent"]
+        elif run == "done":
+            border = "#16a34a"
+        elif run == "error":
+            border = C["red"]
         title = (n["label"] or (style[2].split(" ", 1)[-1] if style[2] else n["agent"])
                  ) if kind != "agent" else (n["label"] or n["agent"])
-        prefix = (style[2].split(" ")[0] + " ") if style[2] else ""
-        sub = style[3] if kind != "agent" else n["agent"]
+        # 图示节点有 label 时不加"◇决策"前缀(形状自己会说话, 流程图标题要干净)
+        prefix = (style[2].split(" ")[0] + " ") if style[2] and not (
+            kind in ("decision", "store", "event", "note") and n["label"]) else ""
+        sub = ((n.get("text") or "").strip() or
+               (style[3] if kind != "agent" else n["agent"]))
+        w2 = 2 if (sel or run) else 1
         items = []
-        items.append(self.cv.create_rectangle(
-            x, y, x + w, y + h, fill=bg,
-            outline=border, width=2 if sel else 1, tags=("node:%s" % nid,)))
-        items.append(self.cv.create_text(
-            x + self._sx(14), y + self._sx(10), anchor="nw", font=self._f(10, "bold"),
-            fill=C["text"], text=(prefix + title)[:18], tags=("node:%s" % nid,)))
-        items.append(self.cv.create_text(
-            x + self._sx(14), y + self._sx(32), anchor="nw", font=self._f(8),
-            fill=C["dim"], text=(sub or "")[:26], tags=("node:%s" % nid,)))
+        if kind == "decision":                         # 菱形
+            items.append(self.cv.create_polygon(
+                x + w // 2, y, x + w, y + h // 2, x + w // 2, y + h, x, y + h // 2,
+                fill=bg, outline=border, width=w2, tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + w // 2, y + h // 2 - (self._sx(8) if sub else 0),
+                font=self._f(9, "bold"), fill=C["text"], justify="center",
+                width=w - self._sx(30), text=(prefix + title)[:20],
+                tags=("node:%s" % nid,)))
+            if sub:
+                items.append(self.cv.create_text(
+                    x + w // 2, y + h // 2 + self._sx(10), font=self._f(8),
+                    fill=C["dim"], justify="center", width=w - self._sx(30),
+                    text=sub[:20], tags=("node:%s" % nid,)))
+        elif kind == "store":                          # 圆柱(顶弧+身+底弧)
+            r = self._sx(10)
+            for pts, st in (((x + 2, y, x + w - 2, y + r * 2), (0, 180)),
+                            ((x + 2, y + h - r * 2, x + w - 2, y + h), (180, 180))):
+                items.append(self.cv.create_arc(
+                    *pts, start=st[0], extent=st[1], style=tk.CHORD, fill=bg,
+                    outline=border, width=w2, tags=("node:%s" % nid,)))
+            items.append(self.cv.create_rectangle(
+                x + 2, y + r, x + w - 2, y + h - r, fill=bg, outline=border,
+                width=w2, tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + self._sx(14), y + self._sx(12), anchor="nw",
+                font=self._f(10, "bold"), fill=C["text"],
+                text=(prefix + title)[:18], tags=("node:%s" % nid,)))
+            if sub:
+                items.append(self.cv.create_text(
+                    x + self._sx(14), y + self._sx(34), anchor="nw",
+                    font=self._f(8), fill=C["dim"], text=sub[:22],
+                    tags=("node:%s" % nid,)))
+        elif kind == "event":                          # 圆角(16 点 + smooth)
+            items.append(self.cv.create_polygon(
+                *_round_rect_pts(x, y, w, h, self._sx(12)), smooth=True,
+                fill=bg, outline=border, width=w2, tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + self._sx(14), y + self._sx(10), anchor="nw",
+                font=self._f(10, "bold"), fill=C["text"],
+                text=(prefix + title)[:18], tags=("node:%s" % nid,)))
+            if sub:
+                items.append(self.cv.create_text(
+                    x + self._sx(14), y + self._sx(32), anchor="nw",
+                    font=self._f(8), fill=C["dim"], text=sub[:26],
+                    tags=("node:%s" % nid,)))
+        elif kind == "note":                           # 便签(无端口)
+            items.append(self.cv.create_rectangle(
+                x, y, x + w, y + h, fill=bg, outline=border, width=w2,
+                tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + self._sx(14), y + self._sx(10), anchor="nw",
+                font=self._f(10, "bold"), fill=C["text"],
+                text=(prefix + title)[:18], tags=("node:%s" % nid,)))
+            if sub:
+                items.append(self.cv.create_text(
+                    x + self._sx(14), y + self._sx(32), anchor="nw",
+                    font=self._f(8), fill=C["dim"], text=sub[:26],
+                    tags=("node:%s" % nid,)))
+        else:                                          # 白块(input/output/agent)
+            items.append(self.cv.create_rectangle(
+                x, y, x + w, y + h, fill=bg, outline=border, width=w2,
+                tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + self._sx(14), y + self._sx(10), anchor="nw",
+                font=self._f(10, "bold"), fill=C["text"],
+                text=(prefix + title)[:18], tags=("node:%s" % nid,)))
+            items.append(self.cv.create_text(
+                x + self._sx(14), y + self._sx(32), anchor="nw", font=self._f(8),
+                fill=C["dim"], text=(sub or "")[:26], tags=("node:%s" % nid,)))
         if kind == "agent" and (n["in_p"] or n["out_p"] or n["label"]):
             items.append(self.cv.create_oval(          # prompt 标记点
                 x + w - self._sx(15), y + self._sx(8), x + w - self._sx(7),
                 y + self._sx(16), fill=C["accent"], outline="",
                 tags=("node:%s" % nid,)))
-        if kind != "input":                            # 输入口(左): 输入块没有
+        if kind != "input" and kind != "note":         # 输入口(左): 输入块/注释没有
             items.append(self.cv.create_oval(
                 x - 5, y + h // 2 - 5, x + 5, y + h // 2 + 5,
                 fill="#ffffff", outline=border if style[1] else C["accent"],
                 width=2, tags=("node:%s" % nid, "port_in:%s" % nid, "portoval")))
-        if kind != "output":                           # 出口(右): 输出块没有
+        if kind != "output" and kind != "note":        # 出口(右): 输出块/注释没有
             items.append(self.cv.create_oval(
                 x + w - 5, y + h // 2 - 5, x + w + 5, y + h // 2 + 5,
                 fill=C["accent"], outline=C["accent"],
                 tags=("node:%s" % nid, "port_out:%s" % nid, "portoval")))
+        wv = (self._waves or {}).get(nid)              # M18.1: 拓扑层徽章(只给可执行块)
+        if wv is not None and kind in ("input", "agent", "output"):
+            items.append(self.cv.create_text(
+                x + w - self._sx(6), y + h - self._sx(6), anchor="se",
+                font=self._f(9, "bold"), fill="#94a3b8",
+                text=("⓪①②③④⑤⑥⑦⑧⑨⑩"[wv] if wv < 11 else str(wv)),
+                tags=("node:%s" % nid,)))
         n["_items"] = items
 
     def _edge_geom(self, e):
@@ -1040,16 +1553,25 @@ class FactoryEditor(tk.Frame):
         eid = e["id"]
         x1, y1, x2, y2 = self._edge_geom(e)
         sel = self.sel == ("edge", eid)
+        hover = getattr(self, "_hover_edge", None) == eid
+        idx = next((i for i, x in enumerate(self.fm.edges) if x["id"] == eid), 0)
+        col = EDGE_COLORS[idx % len(EDGE_COLORS)]       # M18.1: 每条线自己的颜色
         items = [self.cv.create_line(
             x1, y1, x1 + self._sx(44), y1, x2 - self._sx(44), y2, x2, y2,
             smooth=True, splinesteps=12,
-            width=2, fill=C["accent"] if sel else "#94a3b8", arrow=tk.LAST,
+            width=3 if (sel or hover) else 2,
+            fill=C["accent"] if sel else col, arrow=tk.LAST,
             tags=("edge:%s" % eid,))]
         mx, my = (x1 + x2) // 2, (y1 + y2) // 2
-        items.append(self.cv.create_oval(          # 连线中点把手(点击选中/有prompt变蓝)
+        items.append(self.cv.create_oval(          # 连线中点把手(点击选中)
             mx - 6, my - 6, mx + 6, my + 6,
-            fill=C["accent"] if e["prompt"] else "#cbd5e1", outline="#ffffff",
+            fill=C["accent"] if sel else col, outline="#ffffff",
             width=1, tags=("edge:%s" % eid,)))
+        head = (e.get("prompt") or "").strip()
+        if head:                                    # M18.1: 线上标签=prompt 头
+            items.append(self.cv.create_text(
+                mx, my - 12, text=head[:14] + ("…" if len(head) > 14 else ""),
+                font=self._f(8), fill=col, anchor="s", tags=("edge:%s" % eid,)))
         e["_items"] = items
 
     def _redraw_edges_of(self, nid):
@@ -1058,6 +1580,44 @@ class FactoryEditor(tk.Frame):
                 for it in e.get("_items") or []:
                     self.cv.delete(it)
                 self._draw_edge(e)
+
+    def _on_hover(self, ev):
+        """M18.1: 鼠标悬停连线 → 加粗 + 状态行报"从谁 → 到谁 + prompt". 拖拽中不动."""
+        if self._drag is not None or self._wire is not None:
+            return
+        try:
+            cur = self.cv.find_withtag("current")
+        except tk.TclError:
+            return
+        tags = self.cv.gettags(cur[0]) if cur else ()
+        eid = _tag_id(tags, "edge")
+        if eid == self._hover_edge:
+            return
+        if self._hover_edge:                # 还原旧悬停线
+            old = next((x for x in self.fm.edges if x["id"] == self._hover_edge),
+                       None)
+            if old is not None:
+                for it in old.get("_items") or []:
+                    self.cv.delete(it)
+                self._draw_edge(old)
+        self._hover_edge = eid
+        if eid:
+            e = next((x for x in self.fm.edges if x["id"] == eid), None)
+            if e is not None:
+                for it in e.get("_items") or []:
+                    self.cv.delete(it)
+                self._draw_edge(e)
+                a, b = self.fm.node(e["from"]), self.fm.node(e["to"])
+                head = (e.get("prompt") or "").strip()
+                self.status.configure(
+                    text="连线: %s → %s%s" % (
+                        (a["label"] or a["agent"] or "?") if a else "?",
+                        (b["label"] or b["agent"] or "?") if b else "?",
+                        (" · " + head[:30] + ("…" if len(head) > 30 else ""))
+                        if head else ""),
+                    fg=self.C["dim"])
+        else:
+            self._clear_status()
 
     # ---- 交互 ----
     def _on_press(self, ev):
@@ -1159,6 +1719,17 @@ class FactoryEditor(tk.Frame):
         self.fm.add_node("", 30, 60 + (n % 6) * 96, kind="input",
                          label="输入%d" % (1 + sum(1 for x in self.fm.nodes
                                                    if x.get("kind") == "input")))
+        self._render_all()
+
+    def _add_diagram_node(self, kind):
+        """M20: 图示节点(决策/存储/事件/注释) —— 画流程图用, 不参与执行."""
+        names = {"decision": "决策", "store": "存储", "event": "事件",
+                 "note": "注释"}
+        n = len(self.fm.nodes)
+        self.fm.add_node("", 700, 60 + (n % 6) * 96, kind=kind,
+                         label="%s%d" % (names.get(kind, kind),
+                                         1 + sum(1 for x in self.fm.nodes
+                                                 if x.get("kind") == kind)))
         self._render_all()
 
     def _add_output_node(self):
@@ -1279,9 +1850,18 @@ class FactoryEditor(tk.Frame):
             if nkind == "output":
                 tk.Label(self.side, text="输出块", bg=C["bg"], fg=C["yellow"],
                          font=F(11, "bold")).pack(anchor="w", padx=6, pady=(10, 6))
-                tk.Label(self.side, text="执行(试车场)的结果会汇到这个块.", bg=C["bg"],
-                         fg=C["dim"], font=F(9), wraplength=240,
-                         justify="left").pack(anchor="w", padx=6)
+                if n.get("_result"):        # M18: 上次真跑的结果
+                    tk.Label(self.side, text="上次真跑结果", bg=C["bg"], fg=C["dim"],
+                             font=F(9)).pack(anchor="w", padx=6, pady=(0, 4))
+                    rt = tk.Text(self.side, bg=C["asstbg"], fg=C["text"],
+                                 relief="flat", font=F(9), height=8, wrap="word")
+                    rt.pack(fill="x", padx=6)
+                    rt.insert("1.0", n["_result"])
+                    rt.configure(state="disabled")
+                else:
+                    tk.Label(self.side, text="真跑的结果会汇到这个块.", bg=C["bg"],
+                             fg=C["dim"], font=F(9), wraplength=240,
+                             justify="left").pack(anchor="w", padx=6)
                 var = tk.StringVar(value=n["label"])
                 var.trace_add("write", lambda *a: n.__setitem__("label", var.get()))
                 tk.Label(self.side, text="备注(块上显示名)", bg=C["bg"], fg=C["dim"],
@@ -1293,9 +1873,50 @@ class FactoryEditor(tk.Frame):
                 mk_btn(self.side, "删除节点", lambda: self._del_node(kid), "danger"
                        ).pack(anchor="w", padx=6, pady=12)
                 return
+            if nkind in ("decision", "store", "event", "note"):
+                # M20 图示节点: 备注 + 说明(画布上显示) + 删除
+                names = {"decision": "决策", "store": "存储", "event": "事件",
+                         "note": "注释"}
+                tk.Label(self.side, text="%s块" % names[nkind], bg=C["bg"],
+                         fg=C["text"], font=F(11, "bold")
+                         ).pack(anchor="w", padx=6, pady=(10, 6))
+                var = tk.StringVar(value=n["label"])
+                var.trace_add("write", lambda *a: n.__setitem__("label", var.get()))
+                tk.Label(self.side, text="标题(块上显示)", bg=C["bg"], fg=C["dim"],
+                         font=F(9)).pack(anchor="w", padx=6)
+                tk.Entry(self.side, textvariable=var, bg=C["input"], fg=C["text"],
+                         insertbackground=C["text"], relief="flat", font=F(10),
+                         highlightthickness=1, highlightbackground=C["border"],
+                         highlightcolor=C["accent"]).pack(fill="x", padx=6, ipady=4)
+                tk.Label(self.side, text="说明(第二行, 可写机制注)", bg=C["bg"],
+                         fg=C["dim"], font=F(9)).pack(anchor="w", padx=6, pady=(8, 0))
+                txt = tk.Text(self.side, bg=C["input"], fg=C["text"],
+                              insertbackground=C["text"], relief="flat", font=F(9),
+                              height=4, wrap="word", highlightthickness=1,
+                              highlightbackground=C["border"],
+                              highlightcolor=C["accent"])
+                txt.insert("1.0", n.get("text") or "")
+                txt.bind("<KeyRelease>", lambda ev, n=n, t=txt:
+                         n.__setitem__("text", t.get("1.0", "end").rstrip("\n")))
+                txt.pack(fill="x", padx=6)
+                tk.Label(self.side, text="纯图示节点: 不参与真跑, 连线只表达流向.",
+                         bg=C["bg"], fg=C["dim"], font=F(8), wraplength=240,
+                         justify="left").pack(anchor="w", padx=6, pady=(6, 0))
+                mk_btn(self.side, "删除节点", lambda: self._del_node(kid), "danger"
+                       ).pack(anchor="w", padx=6, pady=12)
+                return
             tk.Label(self.side, text="节点 · %s" % n["agent"], bg=C["bg"],
                      fg=C["text"], font=F(11, "bold"), wraplength=240,
                      justify="left").pack(anchor="w", padx=6, pady=(10, 6))
+            wv = (self._waves or {}).get(kid)          # M18.1: 拓扑层说明
+            if wv is not None:
+                peers = sum(1 for x in self.fm.nodes
+                            if (self._waves or {}).get(x["id"]) == wv) - 1
+                tk.Label(self.side,
+                         text=("第 %d 层%s" % (wv + 1, " · 开⚙「扇出并行」时与同层"
+                               " %d 个节点齐跑" % peers if peers else "")),
+                         bg=C["bg"], fg=C["dim"], font=F(8)
+                         ).pack(anchor="w", padx=6, pady=(0, 4))
             var = tk.StringVar(value=n["label"])
             var.trace_add("write", lambda *a: n.__setitem__("label", var.get()))
             tk.Label(self.side, text="备注(块上显示名)", bg=C["bg"], fg=C["dim"],
@@ -1355,10 +1976,10 @@ class FactoryEditor(tk.Frame):
     # ---- 文件 ----
     def _save(self):
         cyc = self.fm.find_cycle()
-        if cyc:
+        if cyc and not is_diagram(self.fm):        # M20: 纯图示有环天经地义, 不拦
             names = [self.fm.node(i)["agent"] if self.fm.node(i) else i for i in cyc]
             if not messagebox.askokcancel(
-                    "有环", "图里有环: %s\n执行(试车场)语义未定, 可能死循环. 仍保存?"
+                    "有环", "图里有环: %s\n真跑会拒绝执行(体检报错). 仍保存?"
                     % " → ".join(names)):
                 return
         t = save_flow(self.fm)
@@ -1366,6 +1987,8 @@ class FactoryEditor(tk.Frame):
         self.after(2500, self._clear_status)
 
     def _clear_status(self):
+        if self._run_busy:
+            return                      # M18: 定时清空不许冲掉运行状态行
         try:
             if self.status.winfo_exists():
                 self.status.configure(text="")
@@ -1382,6 +2005,378 @@ class FactoryEditor(tk.Frame):
         self.fm = fm
         self.name_var.set(fm.name)
         self._select(None)
+
+    # ---- M18: 体检 / 真跑 / 删除当前 ----
+    def _checkup(self):
+        """免费体检: 结构校验(环/悬空/端口/缺块/agent 可用性/空输入), 零花费."""
+        if is_diagram(self.fm):                    # M20: 纯图示不体检
+            self.status.configure(text="✓ 纯图示(流程图), 不参与真跑",
+                                  fg=self.C["green"])
+            return True
+        errors, warnings = check_flow(self.fm,
+                                      [m["label"] for m in self.agents_fn()])
+        if errors:
+            messagebox.showerror("体检: 有错误",
+                                 "\n".join("- " + x for x in errors))
+            self.status.configure(text="✗ 体检不过: %d 处错误" % len(errors),
+                                  fg=self.C["red"])
+            return False
+        if warnings:
+            messagebox.showinfo("体检: 通过(有提醒)",
+                                "\n".join("- " + x for x in warnings))
+            self.status.configure(text="体检通过, %d 条提醒(不拦真跑)" % len(warnings),
+                                  fg=self.C["yellow"])
+            return True
+        self.status.configure(text="✓ 体检通过, 可以真跑", fg=self.C["green"])
+        return True
+
+    def _run_click(self):
+        if self._run_busy:
+            return
+        if is_diagram(self.fm):                    # M20: 纯图示没有可跑的块
+            self.status.configure(text="这是纯图示(流程图), 没有可跑的 agent 块 —— "
+                                       "用「导出」存成图片",
+                                  fg=self.C["yellow"])
+            return
+        errors, warnings = check_flow(self.fm,
+                                      [m["label"] for m in self.agents_fn()])
+        if errors:
+            messagebox.showerror("不能真跑", "\n".join("- " + x for x in errors))
+            return
+        if warnings and not messagebox.askokcancel(
+                "体检提醒", "\n".join("- " + x for x in warnings) + "\n\n仍要真跑?"):
+            return
+        self._run_dialog()
+
+    def _run_dialog(self):
+        s = self.fm.settings or {}
+        rounds = int(s.get("rounds") or 0)
+        box = tk.Toplevel(self)
+        box.title("真跑流水线")
+        box.configure(bg=self.C["panel"], padx=16, pady=14)
+        box.transient(self)
+        try:
+            box.update_idletasks()
+            x = self.winfo_rootx() + (self.winfo_width() - box.winfo_width()) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        agents = [n for n in self.fm.nodes if n.get("kind", "agent") == "agent"]
+        summary = "%d 个节点 × %s · 扇出并行%s · 单节点最多 %d 轮工具循环 · 时限 %ss" % (
+            len(agents),
+            ("%d 轮" % rounds) if rounds > 0 else "收敛模式(输出不变即停, 顶 10 轮)",
+            "开" if s.get("parallel") else "关",
+            max(1, int(s.get("node_max_iters") or 1)),
+            int(s.get("time_limit_s") or 300))
+        # M18.1: 图里有可并行分支时把话说破(画布上同层徽章同号 = 开并行齐跑)
+        waves = flow_waves(self.fm)
+        forks = sum(1 for wv in set(waves.values())
+                    if sum(1 for x in self.fm.nodes
+                           if waves.get(x["id"]) == wv) > 1)
+        if forks:
+            summary += ("\n此图有 %d 处可并行分支(画布上同号徽章=同层) —— "
+                        % forks
+                        + ("扇出并行已开: 同层节点会齐跑." if s.get("parallel")
+                           else "扇出并行现为关: 会串行跑, 开⚙「扇出并行」可同时跑."))
+        tk.Label(box, text=summary, bg=self.C["panel"], fg=self.C["text"],
+                 font=("default", 10, "bold"), wraplength=380,
+                 justify="left").pack(anchor="w", pady=(0, 6))
+        tk.Label(box, text="真跑花真 key; 轮数/时限/并行在「⚙ 设置」里调.",
+                 bg=self.C["panel"], fg=self.C["dim"], font=("default", 9)
+                 ).pack(anchor="w", pady=(0, 8))
+        var_write = tk.BooleanVar(value=False)
+        tk.Checkbutton(box, text="允许节点写文件/执行命令(本session, 默认只读)",
+                       variable=var_write, bg=self.C["panel"], fg=self.C["text"],
+                       selectcolor=self.C["panel"], activebackground=self.C["panel"],
+                       activeforeground=self.C["text"], font=("default", 9)
+                       ).pack(anchor="w")
+        var_spawn = tk.BooleanVar(value=False)
+        tk.Checkbutton(box, text="允许节点派分身(成本倍增, 默认关)",
+                       variable=var_spawn, bg=self.C["panel"], fg=self.C["text"],
+                       selectcolor=self.C["panel"], activebackground=self.C["panel"],
+                       activeforeground=self.C["text"], font=("default", 9)
+                       ).pack(anchor="w", pady=(2, 0))
+
+        def start():
+            box.destroy()
+            self._start_run(var_write.get(), var_spawn.get())
+
+        row = tk.Frame(box, bg=self.C["panel"])
+        row.pack(anchor="e", pady=(10, 0))
+        from frontend import mk_btn
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        mk_btn(row, "开始", start, "accent").pack(side="left", padx=4)
+        box._start = start
+        return box
+
+    def _start_run(self, allow_write, allow_spawn):
+        # P6: UI 线程一次预解析 label→Provider; 缺 key 直接拦(不花一分钱)
+        resolve = {}
+        for n in self.fm.nodes:
+            if n.get("kind", "agent") == "agent" and self.shell is not None:
+                pc = self.shell._provider_for(n["agent"])
+                if pc is None:
+                    self.status.configure(
+                        text="✗ 节点 %s 的 agent 现在不可用(没 key)"
+                             % (n["label"] or n["id"]), fg=self.C["red"])
+                    return
+                resolve[n["agent"]] = pc
+        # P1: UI 线程快照(worker 只读快照; 画布再改不炸它)
+        snap = FlowModel()
+        snap.load_dict(self.fm.to_dict())
+        import agent as agent_mod
+        self._run_abort = agent_mod.AbortFlag()
+        for n in self.fm.nodes:
+            n.pop("_run", None)
+            n.pop("_result", None)
+        self._render_all()
+        self._run_busy = True
+        for b in (self.btn_save, self.btn_open, self.btn_del, self.btn_new,
+                  self.btn_settings, self.btn_check, self.btn_export):
+            b.configure(state="disabled")
+        self._set_run_btn(running=True)
+        self.status.configure(text="◷ 真跑准备中…", fg=self.C["dim"])
+        threading.Thread(target=self._run_worker,
+                         args=(snap, resolve, allow_write, allow_spawn),
+                         daemon=True).start()
+
+    def _run_worker(self, snap, resolve, allow_write, allow_spawn):
+        """worker 线程: 只 put 队列, 绝不碰控件(前端铁律)."""
+        import runflow
+        import perms as perms_mod
+        import instr
+
+        def flow_ask(tool, args):
+            name = tool.get("name", "?")
+            if name == "ledger_score":
+                return "allow"          # M21: 分包评分是环A自己的账, 恒放行
+            return "allow" if allow_write else "deny"
+
+        bus = instr.EventBus("flow:%s" % _safe_name(snap.name or "未命名"),
+                             [self._flow_sink])
+        try:
+            d = runflow.run_flow(
+                snap, resolve.get, bus, abort=self._run_abort,
+                cwd=(self.shell.args.cwd or os.getcwd())
+                if self.shell is not None else os.getcwd(),
+                perms=perms_mod.Perms(ask_fn=flow_ask, rules={}),   # M23: 每跑独立勾选, 不吃持久规则
+                allow_spawn=allow_spawn,
+                # M21: 节点内的 spawn 挑模型三件(与聊天窗同款接线)
+                sub_provider_fn=(self.shell._sub_provider_for
+                                 if self.shell is not None else None),
+                sub_models=(lambda: [x["label"] for x in self.shell.available_models()]
+                            if self.shell is not None else []),
+                sub_allow_other=(lambda: bool(
+                    (provider_mod.load_settings().get("chat") or {})
+                    .get("sub_allow_other", False))))
+            self.run_q.put({"kind": "done", "d": d})
+        except Exception as ex:
+            self.run_q.put({"kind": "err",
+                            "err": "%s: %s" % (type(ex).__name__, ex)})
+
+    def _flow_sink(self, ev):
+        self.run_q.put(ev)          # 事件总线回调(worker 线程) → UI 队列
+
+    def _drain_run(self):
+        try:
+            if not self.winfo_exists():
+                return
+            while True:
+                try:
+                    item = self.run_q.get_nowait()
+                except queue.Empty:
+                    break
+                self._handle_run_item(item)
+        finally:
+            try:
+                self.after(200, self._drain_run)
+            except tk.TclError:
+                pass
+
+    def _handle_run_item(self, item):
+        if item.get("type") == "flow_node_start":
+            d = item.get("data") or {}
+            n = self.fm.node(d.get("nid"))
+            if n is not None:
+                n["_run"] = "run"
+            self.status.configure(text="◷ 运行中 · 第%d轮 · %s"
+                                       % (d.get("pass_no", 1),
+                                          d.get("label") or d.get("nid")),
+                                  fg=self.C["dim"])
+            self._render_all()
+        elif item.get("type") == "flow_node_finish":
+            d = item.get("data") or {}
+            n = self.fm.node(d.get("nid"))
+            if n is not None:
+                n["_run"] = "error" if not d.get("ok") else "done"
+            self._render_all()
+        elif item.get("kind") == "done":
+            # 收工只认 worker 的权威汇总(flow_run_end 事件不管: 防双弹结果框)
+            self._finish_run(item.get("d") or {})
+        elif item.get("kind") == "err":
+            self._finish_run({"errors": [("run", "执行器", item.get("err") or "")]})
+
+    def _run_bg(self):
+        return "#fdecec" if self._run_on else self.C["accent"]
+
+    def _run_hover(self):
+        return "#f8d7d7" if self._run_on else self.C["accent2"]
+
+    def _set_run_btn(self, running):
+        self._run_on = running
+        self.btn_run.configure(
+            state="normal",
+            text=("■ 中止" if running else "▶ 真跑"),
+            command=(self._abort_run if running else self._run_click),
+            bg=self._run_bg(), fg=(self.C["red"] if running else "#ffffff"),
+            activebackground=self._run_hover(),
+            activeforeground=(self.C["red"] if running else "#ffffff"))
+
+    def _abort_run(self):
+        if self._run_abort is not None:
+            self._run_abort.set()
+        self.status.configure(text="◷ 中止中…(在飞节点后台收尾)", fg=self.C["yellow"])
+        self.btn_run.configure(state="disabled")
+
+    def _finish_run(self, d):
+        self._run_busy = False
+        for b in (self.btn_save, self.btn_open, self.btn_del, self.btn_new,
+                  self.btn_settings, self.btn_check, self.btn_export):
+            b.configure(state="normal")
+        self._set_run_btn(running=False)
+        out_node = next((n for n in self.fm.nodes
+                         if n.get("kind", "agent") == "output"), None)
+        if out_node is not None and d.get("output"):
+            out_node["_result"] = d["output"]
+        tot = sum(u.get("total_tokens", 0) or 0
+                  for u in (d.get("usage_by_node") or {}).values())
+        if d.get("aborted"):
+            self.status.configure(text="◼ 已中止 · %d 轮 · %d tokens"
+                                       % (d.get("passes_done", 0), tot),
+                                  fg=self.C["yellow"])
+        elif d.get("timed_out"):
+            self.status.configure(text="✗ 超时 · %d 轮 · %d tokens"
+                                       % (d.get("passes_done", 0), tot),
+                                  fg=self.C["red"])
+        elif d.get("errors"):
+            first = (d["errors"][0][2] if d["errors"] and len(d["errors"][0]) > 2
+                     else "执行失败")
+            self.status.configure(text="✗ 失败: %s" % str(first)[:40],
+                                  fg=self.C["red"])
+        else:
+            self.status.configure(text="✓ 完成 · %d 轮 · %d tokens · %.1fs"
+                                       % (d.get("passes_done", 0), tot,
+                                          d.get("wall_s", 0)),
+                                  fg=self.C["green"])
+        self._render_all()
+        self._show_result(d)
+
+    def _show_result(self, d):
+        box = tk.Toplevel(self)
+        box.title("运行结果 · %s" % self.name_var.get())
+        box.configure(bg=self.C["panel"], padx=14, pady=12)
+        box.transient(self)
+        try:
+            box.update_idletasks()
+            x = self.winfo_rootx() + (self.winfo_width() - box.winfo_width()) // 2
+            y = self.winfo_rooty() + (self.winfo_height() - box.winfo_height()) // 2
+            box.geometry("+%d+%d" % (x, y))
+        except Exception:
+            pass
+        state = ("◼ 已中止" if d.get("aborted") else "⏱ 超时"
+                 if d.get("timed_out") else "✗ 失败" if d.get("errors")
+                 else "✓ 完成")
+        head = "%s · %d 轮 · %.1fs · 共 %d tokens" % (
+            state, d.get("passes_done", 0), d.get("wall_s", 0), sum(
+                u.get("total_tokens", 0) or 0
+                for u in (d.get("usage_by_node") or {}).values()))
+        tk.Label(box, text=head, bg=self.C["panel"], fg=self.C["text"],
+                 font=("default", 11, "bold")).pack(anchor="w")
+        txt = tk.Text(box, bg="#ffffff", fg=self.C["text"], relief="flat",
+                      font=self.F(9), width=72, height=20, wrap="word",
+                      highlightthickness=1, highlightbackground=self.C["border"])
+        txt.pack(fill="both", expand=True, pady=8)
+        lines = []
+        if d.get("output"):
+            lines.append("── 最终输出 ──\n" + d["output"])
+        lines.append("\n── 各节点用量 ──")
+        for nid, u in sorted((d.get("usage_by_node") or {}).items()):
+            n = self.fm.node(nid)
+            label = (n["label"] or n["agent"] or nid) if n else nid
+            lines.append("- %s: in %s / out %s / total %s" % (
+                label, u.get("prompt_tokens", 0), u.get("completion_tokens", 0),
+                u.get("total_tokens", 0)))
+        if d.get("errors"):
+            lines.append("\n── 错误 ──")
+            for e in d["errors"]:
+                lines.append("- %s: %s" % (e[1] if len(e) > 1 else "?",
+                                           e[2] if len(e) > 2 else str(e)))
+        txt.insert("1.0", "\n".join(lines))
+        txt.configure(state="disabled")
+        from frontend import mk_btn
+        mk_btn(box, "关闭", box.destroy, "accent").pack(anchor="e", pady=(8, 0))
+        box._txt = txt
+        return box
+
+    def _export_dlg(self):
+        """M20: 导出 PNG/SVG(默认存桌面, 文件名=流水线名)."""
+        from tkinter import filedialog
+        name = _safe_name(self.name_var.get()) or "流水线"
+        box = tk.Toplevel(self)
+        box.title("导出图示")
+        box.configure(bg=self.C["panel"], padx=16, pady=14)
+        box.transient(self)
+        fmt_var = tk.StringVar(value="png")
+        tk.Label(box, text="格式", bg=self.C["panel"], fg=self.C["text"],
+                 font=("default", 10, "bold")).pack(anchor="w")
+        for val, lab in (("png", "PNG(微信可发/入 Word, 需本机有 matplotlib)"),
+                         ("svg", "SVG(纯向量, 可无限放大入报告)")):
+            tk.Radiobutton(box, text=lab, value=val, variable=fmt_var,
+                           bg=self.C["panel"], fg=self.C["text"],
+                           selectcolor=self.C["panel"],
+                           activebackground=self.C["panel"],
+                           activeforeground=self.C["text"], font=("default", 9)
+                           ).pack(anchor="w")
+
+        def do():
+            fmt = fmt_var.get()
+            path = filedialog.asksaveasfilename(
+                initialdir=os.path.join(os.path.expanduser("~"), "Desktop"),
+                initialfile="%s.%s" % (name, fmt),
+                defaultextension="." + fmt,
+                filetypes=[("PNG 图片", "*.png"), ("SVG 矢量图", "*.svg")])
+            if not path:
+                return
+            ok, err = (flow_to_png if fmt == "png" else flow_to_svg)(self.fm,
+                                                                     path)
+            box.destroy()
+            self.status.configure(text=("✓ 已导出 %s" % path) if ok
+                                  else "✗ %s" % err,
+                                  fg=self.C["green"] if ok else self.C["red"])
+
+        row = tk.Frame(box, bg=self.C["panel"])
+        row.pack(anchor="e", pady=(10, 0))
+        from frontend import mk_btn
+        mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        mk_btn(row, "导出", do, "accent").pack(side="left", padx=4)
+        box._do, box._fmt = do, fmt_var
+        return box
+
+    def _delete_current(self):
+        name = self.name_var.get().strip()
+        if not name:
+            self.status.configure(text="先给流水线起个名字", fg=self.C["yellow"])
+            return
+        if not messagebox.askokcancel(
+                "删除流水线", "把「%s」从流水线库移入回收区(.trash)? "
+                "画布还是草稿, 不受影响." % name):
+            return
+        ok, note = delete_flow(name)
+        self.status.configure(
+            text=("✓ %s(画布仍是草稿, 保存会重新落盘)" % note) if ok
+            else "✗ %s" % note,
+            fg=self.C["green"] if ok else self.C["red"])
 
     def _open(self):
         flows = list_flows()
@@ -1424,9 +2419,34 @@ class FactoryEditor(tk.Frame):
             self.name_var.set(fm.name)
             self._select(None)
 
+        def do_delete():
+            sel = lb.curselection()
+            if not sel:
+                return
+            name = flows[sel[0]]["name"]
+            if not messagebox.askokcancel("删除流水线",
+                                          "把「%s」移入回收区(.trash)? 可手工找回." % name):
+                return
+            ok, note = delete_flow(name)
+            if not ok:
+                messagebox.showerror("删除流水线", note)
+                return
+            flows[:] = list_flows()
+            lb.delete(0, "end")                     # 原地重建列表
+            for fl in flows:
+                lb.insert("end", "%s  (%s)" % (fl["name"], _t.strftime(
+                    "%m-%d %H:%M", _t.localtime(fl["mtime"]))))
+            if flows:
+                lb.selection_set(min(sel[0], len(flows) - 1))
+            else:
+                box.destroy()
+            self.status.configure(text="✓ 已删除「%s」(在 .trash)" % name,
+                                  fg=self.C["green"])
+
         from frontend import mk_btn
         row = tk.Frame(box, bg=self.C["bg"])
         row.pack(anchor="e")
         mk_btn(row, "取消", box.destroy).pack(side="left", padx=4)
+        mk_btn(row, "🗑 删除", do_delete, "danger").pack(side="left", padx=4)
         mk_btn(row, "打开", do_open, "accent").pack(side="left", padx=4)
         lb.bind("<Double-Button-1>", lambda e: do_open())

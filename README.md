@@ -191,8 +191,9 @@ setx DEEPSEEK_API_KEY <你的key>   # 或 ZHIPU_API_KEY / DASHSCOPE_API_KEY…(e
 
 ### M9.2：文件进聊天窗
 
-- 结论：Python 3.13 + tkinter 的 OS 拖放三路全灭（COM 回调重入崩/事件零到）→ 最终方案：资源管理器 **Ctrl+C → 输入框 Ctrl+V 插路径**（模型用 read 读文件）。
+- 结论：Python 3.13 + tkinter 的 OS 拖放自实现三路全灭（COM 回调重入崩/事件零到）→ 保底方案：资源管理器 **Ctrl+C → 输入框 Ctrl+V 插路径**（模型用 read 读文件）；同时保留 OLE 初始化+DragAcceptFiles 的 wndproc 路线③（WM_DROPFILES 消息可到时接住）。
 - 顺手定版键盘语义：**Enter 恒发送**（不信修饰键）、Ctrl+Enter 换行、小键盘回车一并绑。
+- **M31 真拖拽（可选依赖，2026-10-15）**：装 `pip install tkinterdnd2` 后根窗换 DnD 增强类、聊天窗注册 `DND_Files` 落点——**按住文件真拖进聊天窗**（资源管理器/桌面，以及微信/钉钉/飞书等 OLE 拖拽源；IM 应用落的是它们的临时文件路径，agent 照样能读）；未装则静默降级回 Ctrl+V 路（零依赖家法不动，M20 matplotlib 可选依赖同款先例）。路径解析 `dropfiles.parse_dnd_paths`（Tcl 列表串，含空格路径带花括号）。
 
 ### M9.3：轮末自动记忆
 

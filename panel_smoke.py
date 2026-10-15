@@ -1851,7 +1851,10 @@ def main():
     # ---- 12) M14 分身: 聊天窗 spawn 全链(● spawn/⤷ 行/收工行/结论回填) +
     #          子代理 ask_user 卡([标签] 归属 + 答案回子线程) ----
     import agent as agent_mod
+    import ledger as led12
     d12 = tempfile.mkdtemp(prefix="at_smoke_spawn_")
+    old_led12 = led12.LEDGER_DIR          # M31账本防污染: §12 真跑 spawn, 不指
+    led12.LEDGER_DIR = tempfile.mkdtemp(prefix="at_smoke_led_")  # 沙箱就往真账本灌假账
     with open(os.path.join(d12, "a.txt"), "w", encoding="utf-8") as f:
         f.write("l1\nl2\nl3\n")
     old_sp12 = agent_mod.build_sub_sysprompt
@@ -1974,6 +1977,7 @@ def main():
             return 1
     finally:
         agent_mod.build_sub_sysprompt = old_sp12
+        led12.LEDGER_DIR = old_led12      # 账本指针还原(§12 的 spawn 不落真账)
         shutil.rmtree(d12, ignore_errors=True)
 
     # ---- 13) Mac 平替按钮 shim(_FlatLabelBtn): 类本身与平台无关, 在 Windows 直接测
@@ -3282,7 +3286,63 @@ def main():
     finally:
         root27.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务)")
+    # ---- 31) M31 真拖拽(可选依赖): tkdnd 解析/落点插入/未装降级不炸 ----
+    import dropfiles as df31
+    # 根必须是 DnD 根(装了包时) —— 普通根解释器里没有 tkdnd, dnd_bind 会被
+    # SessionPanel 的 try/except 吞掉(冒烟必须测真实装配路, 不是方法存在性)
+    root31 = (fe.TkinterDnD.Tk() if fe.DND_OK else tk.Tk())
+    root31.withdraw()
+    try:
+        # 纯函数: Tcl 列表串(含花括号包空格路径)解析
+        got31 = df31.parse_dnd_paths("{C:/a b/c.txt} C:/d.txt  ")
+        if got31 != ["C:/a b/c.txt", "C:/d.txt"]:
+            print("PANEL SMOKE FAIL(31) dnd 路径串解析: %r" % got31)
+            return 1
+        if df31.parse_dnd_paths("") != [] or df31.parse_dnd_paths(None) != []:
+            print("PANEL SMOKE FAIL(31) 空串解析不返回空表")
+            return 1
+        fp31 = _verify.FakeProvider([{"content": "ok"}])
+        app31 = AgentApp(fp31, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny", rules={}))
+        pan31 = fe.SessionPanel(tk.Frame(root31), app31)
+
+        class _Ev31:
+            pass
+        ev31 = _Ev31()
+        ev31.data = "{C:/tmp dir/x.txt} C:/y.txt"
+        pan31._on_dnd_files(ev31)
+        t31 = pan31.input.get("1.0", "end")
+        if "C:/tmp dir/x.txt" not in t31 or "C:/y.txt" not in t31:
+            print("PANEL SMOKE FAIL(31) 拖放落点没把路径插进输入框: %r" % t31[:80])
+            return 1
+        # 降级路: DND_OK=False 时 SessionPanel 构造不炸(不走注册分支)
+        old31 = fe.DND_OK
+        fe.DND_OK = False
+        try:
+            pan31b = fe.SessionPanel(tk.Frame(root31), app31)
+            if getattr(pan31b, "root", None) is None:
+                print("PANEL SMOKE FAIL(31) 未装包时面板构造崩")
+                return 1
+        finally:
+            fe.DND_OK = old31
+        if fe.DND_OK:
+            if not hasattr(pan31.root, "drop_target_register"):
+                print("PANEL SMOKE FAIL(31) 本机装了 tkdnd 但面板没有 drop_target_register")
+                return 1
+            # 落点必须注册到指针真正停的控件(聊天流/输入框), 只挂容器会被子控件挡拒
+            if not hasattr(pan31.chat, "drop_target_register") or \
+                    not hasattr(pan31.input, "drop_target_register"):
+                print("PANEL SMOKE FAIL(31) 聊天流/输入框没有 drop_target_register")
+                return 1
+            # 绑定的事件名必须是真实存在的 <<Drop>>(dnd_bind); 绑到不存在的
+            # 虚拟事件上=注册全对但处理器永不触发(第一版的病, 实人实拖才暴露)
+            if not pan31.chat.bind("<<Drop>>") or not pan31.input.bind("<<Drop>>"):
+                print("PANEL SMOKE FAIL(31) <<Drop>> 绑定缺失(dnd_bind 没挂上)")
+                return 1
+    finally:
+        root31.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务+真拖拽可选依赖)")
     return 0
 
 

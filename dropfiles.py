@@ -181,3 +181,25 @@ def enable_drop(window, handler):
         except Exception:
             pass
     return disable
+
+
+def parse_dnd_paths(data):
+    """M31: tkdnd <<DropFile>> 的 data(Tcl 列表串) → 路径列表.
+
+    形如 `{C:/a b/c.txt} C:/d.txt` —— 含空格的条目被花括号包住, 其余空格分隔;
+    解析失败/空串返回 [](调用方走"没拖到任何文件"分支, 不炸)."""
+    out, buf, brace = [], [], False
+    for ch in str(data or ""):
+        if ch == "{":
+            brace = True
+        elif ch == "}":
+            brace = False
+        elif ch == " " and not brace:
+            if buf:
+                out.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        out.append("".join(buf))
+    return out

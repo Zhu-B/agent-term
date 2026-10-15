@@ -32,6 +32,15 @@ import tkinter as tk
 from collections import deque
 from tkinter import messagebox
 
+# M31 真拖拽(可选依赖): 装了 tkinterdnd2 → 聊天窗可按住真拖文件(资源管理器/桌面/
+# 微信钉钉飞书等 OLE 拖拽源); 没装 → 静默降级, Ctrl+V 插路径(M9.2 路线⑤)照旧.
+# 零依赖家法不动(先例: M20 matplotlib 可选依赖优雅降级).
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+    DND_OK = True
+except Exception:                       # ImportError / 装了但缺 tkdnd 二进制
+    TkinterDnD, DND_FILES, DND_OK = None, None, False
+
 BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
@@ -319,6 +328,21 @@ class SessionPanel:
             self._disable_drop = dropfiles.enable_drop(parent, self._on_drop_files)
             self._disable_enter = dropfiles.watch_enter(parent, self._os_enter_cb)
         self._build_widgets()
+        # M31 真拖拽: tkdnd 语义=注册哪个控件哪个控件接 —— 只注册容器时,
+        # 拖到聊天流/输入框这些子控件上指针底下没落点会被拒. 所以三处都挂:
+        # 聊天流 / 输入框 / 容器(没装包=静默降级回 Ctrl+V 路).
+        # 事件名是 <<Drop>>(配 dnd_bind) —— 没有 <<DropFile>> 这号事件
+        # (第一版绑错名, 注册全对但处理器永不触发, 实拖零反应).
+        if DND_OK:
+            for w in (getattr(self, "chat", None),
+                      getattr(self, "input", None), self.root):
+                if w is not None and hasattr(w, "drop_target_register"):
+                    try:
+                        w.drop_target_register(DND_FILES)
+                        w.dnd_bind("<<Drop>>", self._on_dnd_files)
+                        w.dnd_bind("<<DropEnter>>", self._on_dnd_enter)
+                    except Exception:
+                        pass
         self.refresh_header()
         self._after = self.root.after(120, self._drain)
 
@@ -944,6 +968,21 @@ class SessionPanel:
             return None
         self._on_drop_files(files)
         return "break"
+
+    def _on_dnd_enter(self, event):
+        """M31 拖入悬停诊断: 控制台一行(证明 OLE 送到本窗了; 不渲染进聊天流)."""
+        print("[拖拽] DropEnter: %s" % (getattr(event, "data", "") or "")[:80])
+        return None
+
+    def _on_dnd_files(self, event):
+        """M31 真拖拽落点: tkdnd 的 data 是 Tcl 列表串(含空格路径被花括号包住),
+        解析后与 Ctrl+V/旧拖放同一条处理路."""
+        import dropfiles
+        paths = dropfiles.parse_dnd_paths(getattr(event, "data", "") or "")
+        if paths:
+            self._on_drop_files(paths)
+            return "break"
+        return None
 
     def _on_drop_files(self, paths):
         """拖文件进聊天窗: 路径(转正斜杠)插到输入框光标处 —— 发送前可编辑,
@@ -5412,7 +5451,10 @@ def main(argv=None):
     if not providers:
         at_mod.die("找不到 providers.json")
 
-    root = tk.Tk()
+    root = TkinterDnD.Tk() if DND_OK else tk.Tk()   # M31: 装了可选包走 DnD 根窗
+    print("[启动] 真拖拽: %s" % ("已启用(tkinterdnd2, 拖文件到聊天流/输入框)"
+                                if DND_OK else
+                                "未启用(缺 tkinterdnd2, 可用 Ctrl+C 文件 + Ctrl+V 插路径)"))
     root.title("agent-term")
     root.geometry("1160x800")
     root.minsize(880, 600)

@@ -131,6 +131,9 @@ setx DEEPSEEK_API_KEY <你的key>   # 或 ZHIPU_API_KEY / DASHSCOPE_API_KEY…(e
 | M28 | 子代理形态学（spawn 加 agent_type=explore 只读探查 + inherit=N 继承主对话背景） |
 | M29 | MCP server 模式（python mcpserver.py：把 agent-term 的只读工具子集暴露给别家挂） |
 | M30 | notebook 工具（ipynb 单元格 edit/insert/delete，.bak 家法，code 格顺手清旧输出） |
+| M31 | 真拖拽（tkinterdnd2 可选依赖：按住文件真拖进聊天窗；未装静默降级 Ctrl+V 路） |
+| M32 | 识图委派（spawn 带 images 派识图分身 + look_image 单发，本地图片路径可进对话）+ 滚轮治理（设置页滚动 / bind_all 顶绑修复） |
+| M33 | 关闭行为设置（直接关闭 / 后台待机系统托盘；纯 ctypes 消息线程版，定时任务后台照跑） |
 
 ### M8：tkinter 前端雏形（2026-10-09）
 
@@ -401,6 +404,13 @@ setx DEEPSEEK_API_KEY <你的key>   # 或 ZHIPU_API_KEY / DASHSCOPE_API_KEY…(e
 - **M29 MCP server 模式**：`python mcpserver.py` ——与 mcpclient 同协议反向（每行一个 JSON-RPC：initialize/tools/list/tools/call），暴露**只读工具子集**（read/grep/glob/web_fetch/web_search），别的 MCP 客户端（包括 Claude Code、另一个 agent-term）可把 agent-term 当工具服务器挂；坏行回 parse error 不断线；stdin/stdout 双向 utf-8 + `ensure_ascii`（M15.2 中文通道红线同款）。
 - **M30 notebook 工具**：ipynb 单元格 `edit/insert/delete`（cell_id 认 id 字段或 1 基序号；insert 不给定位=插最前；code 格编辑顺手清旧输出——旧输出对应旧代码留着骗人）；覆写留 `.bak`（write 工具家法）；看内容用 read（它就是 JSON 文本）。risk=write 与 write/edit 同门。
 - 测试：spawn 自检扩 4 项（入参透传/explore 只读视图/只读系统词全流程/inherit 三条背景）；`mcpserver_selfcheck` 8 项（进程内全链路+**真子进程握手**）；`notebook_selfcheck` 9 项；golden 重铸 ×2（spawn schema 修改、+notebook——审计脚本扩"允许修改的既有工具"档）审计零夹带。
+
+### M32–M33：识图委派 / 关闭行为托盘（2026-10-16）
+
+- **M32 识图委派**：当前模型看不了图也不耽误看图活——`look_image(path, question)` 单次视觉调用回传文字结论（读截图/看图表这类一眼活）；`spawn` 加 `images` 参数 = 识图分身（图随任务进子对话，一次最多 2 张，多轮看图+调工具的复杂活）。两者都指向「模型」页勾了「能看图」的条目（跨模型花费进分包账本）；用户拖进来的图片路径就是给这两件用的；系统提示词有"两档"指路行。
+- **M32.1 滚轮治理**：设置页挂进 ScrollFrame（条目多窗小时有滚动条+滚轮）；修 bind_all 无 `add` 顶绑——组装厂滚轮"进过模型页就失灵"的根（ScrollFrame 改类级单条分发）。
+- **M33 关闭行为**：设置页「关闭」节可选「直接关闭」（默认）或「后台待机(托盘)」（仅 Windows）——选托盘后点主窗关闭键，主窗+全部聊天窗藏进系统托盘（◆ 图标：左键还原、右键菜单打开/退出），定时任务与后台任务照常跑（到点目标聊天窗自动弹出来，不憋在隐藏窗里）。`tray.py` 纯 ctypes：**专用消息线程** + message-only 窗口（在 Tk 窗口上子类化截投递型消息的 ctypes 回调会 GIL 崩，路线史在模块头）；托盘任何失败自动回退"直接关闭"，绝不因托盘坏而关不掉窗。
+- 测试：识图自检 10 项 + look_image 回放场景 + golden 全量重铸审计零夹带（M32）；冒烟 §32–§34（识图接线 / 滚轮绑定共存锚 / 托盘真 NIM_ADD+PostMessage 路由 + 整 app 藏/还原/quit 分流全流程）。
 
 ---
 

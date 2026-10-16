@@ -140,3 +140,20 @@
   dispatch + 活实例表, 重建不累积, 分发时惰性清死件); 旗标挂各自根(多 Tk 根
   =多解释器, 各绑各的). 冒烟锚: 页面重建后数全局绑定条数不变.
 - 出处: agent-term M32.1(2026-10-16), 设置页加滚动条时顺藤摸出组装厂失灵根.
+
+### A18 Tk 窗口上子类化截"投递型"消息的 ctypes 回调必崩(GIL); 正解=专用消息线程
+
+- 现象: 托盘(Shell_NotifyIcon)/PostMessage 类**投递型**消息, 用 dropfiles.py 同款
+  SetWindowLongPtrW 子类化 Tk 窗口去截, 回调一进来就
+  `PyEval_RestoreThread: GIL released`(fatal, 进程死), update() 与 mainloop()
+  双双实锤; 而 dropfiles 截 WM_KEYDOWN/WM_DROPFILES(输入型)同一手法活得好好的.
+- 根因: 投递型消息在 Tcl 事件分发的 **GIL 释放相位**进来, ctypes 蹦床拿不到
+  线程状态; 输入型消息走另一条分发路(线程状态在) —— **同一手法对不同消息
+  类型结论不同, dropfiles 先例不能类推**.
+- 对策: 专用 `threading.Thread`(Python 线程=永远有线程状态)里
+  RegisterClassW+CreateWindowExW(message-only, HWND_MESSAGE) + GetMessage 循环;
+  wndproc 里只 `queue.put`(纯 Python 零 Tcl), Tk 侧 `root.after` 轮询消费(控件
+  操作全回主线程). 坑位: 同名类二次 Register 必失败(幂等忽略, 类进程级复用,
+  **但类 proc 是谁的? 建窗后按实例子类化**, 不然第二只实例的事件进第一只的
+  蹦床); GetDC 在 user32 不在 gdi32.
+- 出处: agent-term M33 托盘(2026-10-16), 路线史全文在 tray.py 模块头.

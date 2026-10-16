@@ -3471,7 +3471,127 @@ def main():
         pm33.KEY_STORE = k_old33
         root33.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务+真拖拽可选依赖+识图委派/胶囊初始○+滚轮治理/设置页滚动)")
+    # ---- 34) M33 关闭行为: 托盘往返/设置节/整app藏与还原/quit 分流 ----
+    import argparse as ap34
+    import provider as pm34
+    import tray as tray34
+    pm34.fetch_models = lambda p, timeout=30: ["m1"]
+    k_old34 = pm34.KEY_STORE
+    pm34.KEY_STORE = os.path.join(tempfile.mkdtemp(prefix="at_smoke_k34_"),
+                                  "keys.json")
+    prov34 = {"fake": pm34.Provider("fake", {"base_url": "http://x.invalid",
+                                             "model": "m0", "key_env": "FAKE_API_KEY"})}
+    prov34["fake"].key = "sk-t"
+    prov34["fake"].available = True
+    args34 = ap_mod.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                              effort=None, temperature=None, top_p=None,
+                              max_tokens=None, knob=None, resume=False, page=None)
+    ml34 = [m for m in pm34.load_models() if m.get("provider") != "fake"]
+    pm34.save_models(ml34 + [{"provider": "fake", "model": "m0"}])   # 自愈同§5
+    s_path34 = pm34.SETTINGS_STORE
+    s_ex34 = os.path.exists(s_path34)
+    s_bak34 = open(s_path34, encoding="utf-8").read() if s_ex34 else None
+    root34 = tk.Tk()
+    root34.geometry("1160x800")
+    try:
+        shell34 = fe.AppShell(root34, prov34, args34)
+
+        def pump34(n=20):
+            for _ in range(n):
+                root34.update_idletasks()
+                root34.update()
+                time.sleep(0.02)
+
+        pump34()
+        if sys.platform != "win32":
+            print("    (非 Windows: §34 托盘/藏窗段跳过, 只测设置节)")
+
+        def find34(w, text):
+            for ch in w.winfo_children():
+                try:
+                    if ch.cget("text") == text:
+                        return ch
+                except Exception:
+                    pass
+                deep = find34(ch, text)
+                if deep is not None:
+                    return deep
+            return None
+
+        # ① 托盘本体: 真 NIM_ADD + PostMessage 路由(消息线程 + after 轮询)
+        hits34 = {"open": 0}
+        t34 = tray34.TrayIcon(root34,
+                              lambda: hits34.__setitem__("open", hits34["open"] + 1),
+                              None, tip="冒烟34")
+        if sys.platform == "win32":
+            if not t34.ok:
+                print("PANEL SMOKE FAIL(34) 托盘建不起来(ok=False)")
+                return 1
+            pump34(10)
+            tray34._user32.PostMessageW(t34.hwnd, tray34.WM_TRAY, 1,
+                                        tray34.WM_LBUTTONUP)
+            tray34._user32.PostMessageW(t34.hwnd, tray34.WM_TRAY, 1,
+                                        tray34.WM_LBUTTONUP)
+            pump34(30)                    # 轮询 150ms 一拍, 泵足两拍以上
+            if hits34["open"] != 2:
+                print("PANEL SMOKE FAIL(34) 左键路由次数=%d(应2)" % hits34["open"])
+                return 1
+            t34.remove()
+            t34.remove()                  # 幂等
+        # ② 设置节: 「关闭」节渲染(win32 含后台待机 pills) + 落盘回调
+        shell34.show("settings")
+        pump34(10)
+        p34 = shell34.frames["settings"].panel
+        if sys.platform == "win32" and find34(p34.parent, "后台待机(托盘)") is None:
+            print("PANEL SMOKE FAIL(34) 设置页缺「关闭」节的后台待机 pills")
+            return 1
+        p34._set_close_action("tray")
+        if (pm34.load_settings().get("ui") or {}).get("close_action") != "tray":
+            print("PANEL SMOKE FAIL(34) close_action 未落盘")
+            return 1
+        # ③ 整app藏/还原: 关主窗 → 主窗+聊天窗全 withdrawn → 托盘还原全回来
+        if sys.platform == "win32":
+            shell34.open_chat("fake/m0")
+            pump34(15)
+            pan34 = next(iter(shell34.chats.values()))
+            shell34._on_root_close()
+            pump34(10)
+            if (root34.state() != "withdrawn"
+                    or pan34.root.state() != "withdrawn"
+                    or not shell34._tray.ok):
+                print("PANEL SMOKE FAIL(34) 退后台未全藏(root=%s chat=%s)"
+                      % (root34.state(), pan34.root.state()))
+                return 1
+            shell34._tray_restore()
+            pump34(15)
+            if root34.state() == "withdrawn" or pan34.root.state() == "withdrawn":
+                print("PANEL SMOKE FAIL(34) 托盘还原没回来")
+                return 1
+            # ④ quit 分流: 改回直接关闭 → 关主窗真销毁; shutdown 收尾撤托盘不炸
+            shell34.frames["settings"].panel._set_close_action("quit")
+            shell34._on_root_close()
+            pump34(10)
+            try:
+                alive34 = bool(root34.winfo_exists())
+            except Exception:
+                alive34 = False
+            if alive34:
+                print("PANEL SMOKE FAIL(34) quit 分流没真销毁主窗")
+                return 1
+            shell34.shutdown()
+    finally:
+        if s_ex34:
+            with open(s_path34, "w", encoding="utf-8") as f34:
+                f34.write(s_bak34)
+        elif os.path.exists(s_path34):
+            os.remove(s_path34)
+        pm34.KEY_STORE = k_old34
+        try:
+            root34.destroy()
+        except Exception:
+            pass
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务+真拖拽可选依赖+识图委派/胶囊初始○+滚轮治理/设置页滚动+关闭行为/系统托盘)")
     return 0
 
 

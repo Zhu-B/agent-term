@@ -15,7 +15,7 @@ agent-term 开发与使用中踩过的坑, 按类型归档: 症状 → 根因 �
 
 ## 类型目录(从哪到哪是什么类型)
 
-- **A 界面与渲染(tkinter/GUI)**: A1–A17 → [ui-render.md](ui-render.md)
+- **A 界面与渲染(tkinter/GUI)**: A1–A18 → [ui-render.md](ui-render.md)
 - **B 编码与字符(中文 Windows)**: B1–B5 → [encoding.md](encoding.md)
 - **C 测试与验证**: C1–C12 → [testing.md](testing.md)
 - **D 子进程·管道·进程**: D1–D7 → [subprocess.md](subprocess.md)
@@ -33,6 +33,7 @@ agent-term 开发与使用中踩过的坑, 按类型归档: 症状 → 根因 �
 - TclError "invalid command name …" → A8 A9
 - 拖拽/连线不跟鼠标/坐标偏 → A10
 - 滚轮在某个页面失灵/全局绑定互相顶掉 → A17
+- ctypes 窗口回调 fatal GIL 崩 / 托盘·投递型消息 → A18
 - 切页/刷新后状态丢(画布清空) → A11
 - Text 里插图片报错 / 缩略图一闪就没 → A12
 - 按钮点了没反应 / pythonw 下没报错 → A14 A15

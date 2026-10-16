@@ -3440,6 +3440,7 @@ class SettingsPanel:
     ON_OFF = (("on", "开"), ("off", "关"))
     MEM_LEVELS = (("quiet", "保守"), ("standard", "标准"), ("eager", "积极"))
     MEM_OVERWRITE = (("ask", "先问"), ("keep", "不覆盖·另存"), ("auto", "直接覆盖"))
+    CLOSE_ACTIONS = (("quit", "直接关闭"), ("tray", "后台待机(托盘)"))   # M33
 
     def __init__(self, parent):
         self.parent = parent
@@ -3502,6 +3503,23 @@ class SettingsPanel:
         self._pills(row, self.START_PAGES, cur, self._set_start_page)
         tk.Label(row, text="下次启动进哪页(--page 参数优先)", bg=C["asstbg"],
                  fg=C["dim"], font=F(9)).pack(side="left", padx=(12, 0))
+
+        # M33 关闭行为: 直接退出 / 后台待机(托盘, 仅 Windows)
+        self._sec("关闭")
+        card = tk.Frame(self.parent, bg=C["asstbg"])
+        card.pack(fill="x", padx=30, pady=4)
+        row = tk.Frame(card, bg=C["asstbg"])
+        row.pack(fill="x", padx=14, pady=10)
+        tk.Label(row, text="点主窗关闭键时", bg=C["asstbg"], fg=C["text"],
+                 font=F(10)).pack(side="left")
+        cur = (s.get("ui") or {}).get("close_action") or "quit"
+        opts = self.CLOSE_ACTIONS if sys.platform == "win32" \
+            else (("quit", "直接关闭"),)
+        self._pills(row, opts, cur, self._set_close_action)
+        note = ("窗口全藏进系统托盘(左键还原/右键菜单), 定时任务照常跑"
+                if sys.platform == "win32" else "后台待机仅 Windows, 本平台恒为直接关闭")
+        tk.Label(row, text=note, bg=C["asstbg"], fg=C["dim"],
+                 font=F(9)).pack(side="left", padx=(12, 0))
 
         self._sec("记忆")
         card = tk.Frame(self.parent, bg=C["asstbg"])
@@ -3615,6 +3633,15 @@ class SettingsPanel:
         provider_mod.save_settings(s)
         name = dict(self.START_PAGES).get(key, key)
         self._msg.configure(text="✓ 默认启动页: %s —— 下次启动生效" % name)
+
+    def _set_close_action(self, key):
+        """M33: 关闭主窗的行为(quit=直接退出 / tray=藏托盘后台待机)."""
+        s = provider_mod.load_settings()
+        s.setdefault("ui", {})["close_action"] = key
+        provider_mod.save_settings(s)
+        name = dict(self.CLOSE_ACTIONS).get(key, key)
+        self._msg.configure(text="✓ 关闭行为: %s —— 即时生效(下次点关闭键走新值)"
+                            % name)
 
     def _set_auto_memory(self, on_off):
         s = provider_mod.load_settings()
@@ -4917,6 +4944,8 @@ class AppShell:
         # M27: 定时任务心跳(30s 一拍; mainloop 不跑就不触发, 冒烟无干扰)
         self._sched_last = None
         self.root.after(30000, self._sched_tick)
+        self._tray = None       # M33: 托盘(惰性建, 首次退后台才有)
+        self._hidden = False    # M33: 整个应用正藏后台(主窗+全部聊天窗)
         try:
             mem_mod.weekend_purge()      # 周末启动: 遗忘区自动清空(每 ISO 周一次)
         except Exception:
@@ -5132,10 +5161,75 @@ class AppShell:
         panel = self.chats.get(key)
         if panel is None:
             return
+        # M33: 后台待机(整app藏托盘)时到点 —— 目标窗要弹出来, 提醒不能憋在隐藏窗里
+        try:
+            if not panel.root.winfo_ismapped():
+                panel.root.deiconify()
+                panel.root.lift()
+        except Exception:
+            pass
         panel._insert("· ⏰ 定时任务 %s(%s) 触发\n"
                       % (entry.get("label") or entry["id"], entry["id"]), "dim")
         panel._launch("⏰ [定时任务 %s] %s"
                       % (entry.get("label") or entry["id"], entry["prompt"]))
+
+    # ---- M33: 关闭行为(直接退出 / 后台待机托盘) ----
+    def _on_root_close(self):
+        """主窗关闭键: 按 settings.ui.close_action 分流; 托盘不可用一律回退退出."""
+        mode = (provider_mod.load_settings().get("ui") or {}).get(
+            "close_action") or "quit"
+        if mode == "tray" and sys.platform == "win32" and self._ensure_tray():
+            self._hide_to_tray()
+        else:
+            self.root.destroy()
+
+    def _ensure_tray(self):
+        """惰性建托盘(首次退后台才建, 平时零开销). 返回是否可用."""
+        if self._tray is not None:
+            return bool(self._tray.ok)
+        import tray as tray_mod
+        try:
+            t = tray_mod.TrayIcon(self.root, self._tray_restore, self._tray_quit)
+        except Exception:
+            return False
+        self._tray = t
+        return bool(t.ok)
+
+    def _hide_to_tray(self):
+        """整个应用退后台: 主窗 + 全部聊天窗 withdraw(after/线程照常, 定时任务照跑)."""
+        self._hidden = True
+        try:
+            self.root.withdraw()
+            for pan in self.chats.values():
+                try:
+                    pan.root.withdraw()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _tray_restore(self):
+        """托盘左键/菜单「打开」: 全部窗口回来."""
+        self._hidden = False
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            for pan in self.chats.values():
+                try:
+                    pan.root.deiconify()
+                    pan.root.lift()
+                except Exception:
+                    pass
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _tray_quit(self):
+        """托盘菜单「退出」: 走正常退出路(mainloop 退 → main() 里 shutdown 收尾)."""
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     # ---- 同模型多窗(M8.7): 名册键=(label, 序号); 单扇=裸名, 多扇=每扇带 (1)(2) ----
     def _next_chat_no(self, label):
@@ -5466,6 +5560,11 @@ class AppShell:
         return None
 
     def shutdown(self):
+        if self._tray is not None:        # M33: 托盘收尾(退图标/停轮询/消息线程退)
+            try:
+                self._tray.remove()
+            except Exception:
+                pass
         for pan in self.chats.values():
             try:
                 pan.app.shutdown()
@@ -5513,7 +5612,7 @@ def main(argv=None):
 
     root.report_callback_exception = on_cb_exc
     shell = AppShell(root, providers, args)
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.protocol("WM_DELETE_WINDOW", shell._on_root_close)   # M33: 可分流后台待机
     root.mainloop()
     shell.shutdown()
     return 0

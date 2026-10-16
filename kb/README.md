@@ -15,13 +15,13 @@ agent-term 开发与使用中踩过的坑, 按类型归档: 症状 → 根因 �
 
 ## 类型目录(从哪到哪是什么类型)
 
-- **A 界面与渲染(tkinter/GUI)**: A1–A16 → [ui-render.md](ui-render.md)
+- **A 界面与渲染(tkinter/GUI)**: A1–A17 → [ui-render.md](ui-render.md)
 - **B 编码与字符(中文 Windows)**: B1–B5 → [encoding.md](encoding.md)
-- **C 测试与验证**: C1–C10 → [testing.md](testing.md)
+- **C 测试与验证**: C1–C12 → [testing.md](testing.md)
 - **D 子进程·管道·进程**: D1–D7 → [subprocess.md](subprocess.md)
 - **E 文件与存储**: E1–E4 → [files.md](files.md)
 - **F 模型与接口(LLM 通道)**: F1–F5 → [model-api.md](model-api.md)
-- **G 工程习惯与惯例**: G1–G5 → [workflow.md](workflow.md)
+- **G 工程习惯与惯例**: G1–G7 → [workflow.md](workflow.md)
 
 (号段随新增顺延; 以类型文件里实际条目为准, 加条目时把号段一起更新)
 
@@ -32,6 +32,7 @@ agent-term 开发与使用中踩过的坑, 按类型归档: 症状 → 根因 �
 - 状态文字被冲掉/闪回旧值 → A7
 - TclError "invalid command name …" → A8 A9
 - 拖拽/连线不跟鼠标/坐标偏 → A10
+- 滚轮在某个页面失灵/全局绑定互相顶掉 → A17
 - 切页/刷新后状态丢(画布清空) → A11
 - Text 里插图片报错 / 缩略图一闪就没 → A12
 - 按钮点了没反应 / pythonw 下没报错 → A14 A15
@@ -47,6 +48,7 @@ agent-term 开发与使用中踩过的坑, 按类型归档: 症状 → 根因 �
 - 测试全绿但用户一用就出事 → C2 C3 C7
 - 测试偶发红/排序断言飘忽 → C10
 - 老断言突然红但功能没坏/计数对不上 → C11
+- 复制的测试用例断言读空列表 / 闭包捕获错位 → C12
 - 脚本遍历全空或全 False → G6
 - 第三方库集成:注册对但零反应/事件不触发 → G7
 - 工具报 crash 但看不出真错 → C8

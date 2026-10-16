@@ -169,7 +169,14 @@ class ScrollFrame(tk.Frame):
     """可滚动容器(模型页等长页面): 内容挂 `inner`, 高于视口时滚动条可拖.
 
     滚轮不抢别处: bind_all 常驻 + 回调里按指针位置判断(winfo_containing),
-    指针不在本容器内直接放行 —— 聊天区 Text 自身的滚动不受影响."""
+    指针不在本容器内直接放行 —— 聊天区 Text 自身的滚动不受影响.
+
+    注册纪律(2026-10-16 实锤的坑): 全局 <MouseWheel> 只绑**一条类级分发**, 且
+    add="+" 追加 —— 不带 add 的 bind_all 二次注册会把整条序列上的既有绑定静默
+    顶掉(组装厂画布的滚轮进过模型页就失灵, 就是这个); 页面每次进都重建实例,
+    分发时惰性清死件, 绝不累积. 旗标挂各根(多 Tk 根=多解释器, 各绑各的)."""
+
+    _live = []            # 活着的实例(页面重建销毁旧件, 滚轮分发时惰性清)
 
     def __init__(self, parent, bg=None):
         bg = bg or C["bg"]
@@ -189,7 +196,25 @@ class ScrollFrame(tk.Frame):
             scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(
             self._win, width=e.width))
-        self.canvas.bind_all("<MouseWheel>", self._on_wheel)   # 常驻; 指针判定防抢滚
+        ScrollFrame._live.append(self)
+        root = self.winfo_toplevel()
+        if not getattr(root, "_sf_wheel_bound", False):
+            root._sf_wheel_bound = True     # 每根只绑一条(冒烟多根=多解释器)
+            self.canvas.bind_all("<MouseWheel>", ScrollFrame._dispatch_wheel,
+                                 add="+")   # 常驻; 指针判定防抢滚; 不顶别家
+
+    @classmethod
+    def _dispatch_wheel(cls, e):
+        live = []
+        for sf in cls._live:
+            try:
+                if sf.winfo_exists():
+                    live.append(sf)
+            except tk.TclError:
+                pass                      # 已销毁: 惰性清出名单
+        cls._live = live
+        for sf in live:
+            sf._on_wheel(e)
 
     def _on_wheel(self, e):
         try:
@@ -384,6 +409,11 @@ class SessionPanel:
         self._plan_on = False
         self.btn_plan = mk_btn(head, "计划", self._toggle_plan)
         self.btn_plan.pack(side="right", padx=5)
+        # M32: 三个胶囊建窗即套 ○ 视觉 —— 原先裸文案挂着, 第一次点击后才出 ○/●
+        # (用户实报: 像是点过才跳出来), 视为 bug 修掉
+        self._style_plan()
+        self._style_readonly()
+        self._style_allow()
 
         body = tk.Frame(self.root, bg=C["bg"])
         # body 的 pack 延后到输入区之后(见本方法底部): pack 按调用序分配空间,
@@ -570,6 +600,10 @@ class SessionPanel:
         perms = getattr(self.app, "perms", None)
         if perms is not None:
             perms.mode = "readonly" if self._readonly else "normal"
+        self._style_readonly()
+
+    def _style_readonly(self):
+        """只读胶囊视觉(与 _style_plan 同构, 建窗即调)."""
         if self._readonly:
             self.btn_readonly.configure(text="● 只读", bg=C["yellow"],
                                         fg="#ffffff",
@@ -591,6 +625,10 @@ class SessionPanel:
     def _toggle_allow(self):
         """胶囊开关: 点击换底色(开=蓝底白字●, 关=灰底○)."""
         self._allow_all = not self._allow_all
+        self._style_allow()
+
+    def _style_allow(self):
+        """全放行胶囊视觉(与 _style_plan 同构, 建窗即调)."""
         if self._allow_all:
             self.btn_allow.configure(text="● 本会话全放行", bg=C["accent"],
                                      fg="#ffffff", activebackground=C["accent2"],
@@ -5028,12 +5066,12 @@ class AppShell:
             fr = tk.Frame(self.content, bg=C["bg"])
             fr.panel = VersionPanel(fr, shell=self)
             self.frames["rollback"] = fr
-        if mod == "settings":   # 设置页(M11): 每次进重建
-            old = self.frames.pop("settings", None)
+        if mod == "settings":   # 设置页(M11): 每次进重建; M32.1 挂 ScrollFrame
+            old = self.frames.pop("settings", None)   # (条目变多, 窗小时滚轮+滚动条)
             if old is not None:
                 old.destroy()
-            fr = tk.Frame(self.content, bg=C["bg"])
-            fr.panel = SettingsPanel(fr)
+            fr = ScrollFrame(self.content)
+            fr.panel = SettingsPanel(fr.inner)
             self.frames["settings"] = fr
         if mod == "factory":
             # 组装厂(M10+M11.1): **只建一次** —— 画布是内存态, 原先每次进页重建,
@@ -5204,6 +5242,13 @@ class AppShell:
         app.loop.ctx.sub_provider_fn = self._sub_provider_for
         app.sub_models = (lambda: [x["label"] for x in self.available_models()])
         app.loop.ctx.sub_models = app.sub_models   # spawn 报错回喂候选清单用
+        # M32: 视觉档候选清单(look_image 报错回喂/识图分身指路 —— 只列勾了「能看图」的;
+        # 条目能力位或家级 Provider 位, 与 _imagegen_for 同一双源口径)
+        app.sub_vision_models = (lambda: [
+            x["label"] for x in self.available_models()
+            if (x.get("entry") or {}).get("vision")
+            or getattr(self.providers.get(x["name"]), "vision", False)])
+        app.loop.ctx.sub_vision_models = app.sub_vision_models
         # M14: 分身是否允许用非当前对话模型(设置页开关; 实时读 —— 改后下一个 spawn 即生效)
         app.sub_allow_other = (lambda: bool((provider_mod.load_settings()
                                              .get("chat") or {})

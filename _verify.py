@@ -2771,6 +2771,225 @@ def vision_selfcheck() -> list:
     return checks
 
 
+# ------ 识图委派 self-check (M32) ------
+def vision_delegate_selfcheck() -> list:
+    """识图委派: ref_from_path 好坏路径 / user 消息带图缝(合content/注记/超2张闸) /
+    spawn images(工具层清洗+坏路径/超张数拒+子请求真带图+非视觉档⚠回喂) /
+    look_image 三路(当前档视觉/点名解析/非视觉档指路+视觉档候选) + 账本挂账 /
+    注册表与 BASE_RULES 指路行."""
+    import vision as vm
+    import ledger as ledger_mod
+    import prompts as prompts_mod
+    checks = []
+    d = tempfile.mkdtemp(prefix="at_v_m32_")
+    old_media = os.environ.get("AT_MEDIA_DIR")
+    os.environ["AT_MEDIA_DIR"] = os.path.join(d, "media")
+    old_led = ledger_mod.LEDGER_DIR           # 账本指沙箱(挂账断言读得着, 不污染真账)
+    ledger_mod.LEDGER_DIR = os.path.join(d, "ledger")
+    old_sp = agent.build_sub_sysprompt
+    agent.build_sub_sysprompt = lambda cwd, registry=None, provider="", model="", agent_md=None: _SUB_SP
+    try:
+        reg = build_registry()
+        png_path = os.path.join(d, "pic.png")
+        with open(png_path, "wb") as f:
+            f.write(base64.b64decode(PNG_1PX))
+
+        # ① ref_from_path: 好路径(嗅png/sha1稳定) / 坏路径 / 空文件
+        empty_path = os.path.join(d, "empty.png")
+        open(empty_path, "wb").close()
+        ra, rb = vm.ref_from_path(png_path), vm.ref_from_path(png_path)
+        checks.append(("m32:ref_from_path(嗅png/sha1稳定/坏路径空文件拒)",
+                       bool(ra) and ra["mime"] == "image/png"
+                       and os.path.isfile(ra["path"])
+                       and bool(rb) and rb["sha1"] == ra["sha1"]
+                       and vm.ref_from_path(os.path.join(d, "nope.png")) is None
+                       and vm.ref_from_path(empty_path) is None, ""))
+
+        # ② user 消息带图缝: 视觉档并进本消息 content / 非视觉档注记 / 超2张注记 / 原件不动
+        um = [{"role": "user", "content": "看这张", "_images": [ra]}]
+        ua, ub = vm.api_messages(um, True), vm.api_messages(um, False)
+        um3 = [{"role": "user", "content": "三张", "_images": [ra, dict(ra), dict(ra)]}]
+        uc = vm.api_messages(um3, True)
+        checks.append(("m32:user消息带图(视觉档并content/非视觉注记/超2张注记/原件不动)",
+                       isinstance(ua[0]["content"], list)
+                       and [p["type"] for p in ua[0]["content"]] == ["text", "image_url"]
+                       and ua[0]["content"][0]["text"] == "看这张"
+                       and "不支持看图" in ub[0]["content"]
+                       and sum(1 for p in uc[0]["content"]
+                               if isinstance(p, dict) and p.get("type") == "image_url") == 2
+                       and any("上限" in p.get("text", "")
+                               for p in uc[0]["content"] if isinstance(p, dict))
+                       and "_images" in um[0], ""))
+
+        # ③ spawn images 入参: 工具层(非数组拒/路径透传) + loop 层(坏路径/超张数拒)
+        seen_img = []
+        ctx_stub = tools.ToolCtx(
+            cwd=d, spawn=lambda p, l, m, **kw: (
+                seen_img.append(kw.get("images")), tools.ToolRet(True, "ok"))[-1])
+        rA = reg.dispatch("spawn", json.dumps(
+            {"prompt": "x", "images": "pic.png"}), ctx_stub)
+        rB = reg.dispatch("spawn", json.dumps(
+            {"prompt": "x", "images": [png_path, png_path]}), ctx_stub)
+        lp = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_m32", []),
+                             sysprompt="verify", cwd=d)
+        rC = lp._spawn_one("看图", images=[os.path.join(d, "nope.png")])
+        rD = lp._spawn_one("看图", images=[png_path, png_path, png_path])
+        checks.append(("m32:spawn入参(非数组拒/路径透传/坏路径拒/超2张拒)",
+                       (not rA.ok) and "字符串数组" in rA.content
+                       and rB.ok and seen_img and seen_img[-1] == [png_path, png_path]
+                       and (not rC.ok) and "读不到图片文件" in rC.content
+                       and (not rD.ok) and "最多带 2 张" in rD.content, ""))
+
+        # ④ spawn 带图全流程: 视觉档 → 子请求 user 真带图 + label 默认"识图"
+        child_caps = []
+
+        def _is_child(p):
+            return any(m.get("role") == "system" and _SUB_SP in (m.get("content") or "")
+                       for m in p["messages"])
+
+        def _cap_child(p):
+            if _is_child(p):
+                child_caps.append(p)
+                return True
+            return False
+
+        def _fin(p):
+            return not _is_child(p) and any(m.get("role") == "tool" for m in p["messages"])
+
+        prov_p = RuleProvider([
+            (lambda p: not _is_child(p) and not _fin(p),
+             {"content": "", "tool_calls": [
+                 {"id": "s32", "type": "function",
+                  "function": {"name": "spawn", "arguments": json.dumps(
+                      {"prompt": "图里是什么", "images": [png_path]})}}]}),
+            (_cap_child, {"content": "是一只猫"}),
+            (lambda p: True, {"content": "分身说是一只猫"}),
+        ])
+        prov_p.vision = True
+        lp32 = agent.AgentLoop(prov_p, reg, instr.EventBus("v_m32a", []),
+                               sysprompt="verify", cwd=d)
+        lp32.run_turn("派吧")
+        task_a = ([m for m in child_caps[0]["messages"] if m.get("role") == "user"][-1]
+                  if child_caps else {})
+        fin32 = [m for m in lp32.messages if m.get("role") == "tool"]
+        checks.append(("m32:spawn带图全流程(子请求user真带图+label默认识图)",
+                       bool(child_caps) and isinstance(task_a.get("content"), list)
+                       and any(p.get("type") == "image_url"
+                               for p in task_a["content"])
+                       and task_a["content"][0].get("text") == "图里是什么"
+                       and fin32 and fin32[0]["content"].startswith("[分身 s1 · 识图]")
+                       and "是一只猫" in fin32[0]["content"], ""))
+
+        # ④' 非视觉档: 子消息文本注记(图剥掉) + 父侧 ⚠ 指路回喂
+        child_caps2 = []
+
+        def _cap_child2(p):
+            if _is_child(p):
+                child_caps2.append(p)
+                return True
+            return False
+
+        prov_q = RuleProvider([
+            (lambda p: not _is_child(p) and not _fin(p),
+             {"content": "", "tool_calls": [
+                 {"id": "s32b", "type": "function",
+                  "function": {"name": "spawn", "arguments": json.dumps(
+                      {"prompt": "看图", "images": [png_path]})}}]}),
+            (_cap_child2, {"content": "看不到"}),
+            (lambda p: True, {"content": "收工"}),
+        ])
+        lp32b = agent.AgentLoop(prov_q, reg, instr.EventBus("v_m32b", []),
+                                sysprompt="verify", cwd=d)
+        lp32b.run_turn("派吧")
+        task_b = ([m for m in child_caps2[0]["messages"] if m.get("role") == "user"][-1]
+                  if child_caps2 else {})
+        fin_b = [m for m in lp32b.messages if m.get("role") == "tool"]
+        checks.append(("m32:spawn带图非视觉档(子消息注记/父侧⚠指路)",
+                       bool(child_caps2) and isinstance(task_b.get("content"), str)
+                       and "这条消息带 1 张图" in task_b["content"]
+                       and fin_b and "没勾「能看图」" in fin_b[0]["content"], ""))
+
+        # ⑤ look_image: 工具层(未启用指路/缺question拒/三参透传)
+        rL0 = reg.dispatch("look_image", "{}", tools.ToolCtx(cwd=d))
+        rL1 = reg.dispatch("look_image", json.dumps({"path": png_path}),
+                           tools.ToolCtx(cwd=d, look_image=lambda p, q, m: tools.ToolRet(True, "ok")))
+        rL2 = reg.dispatch("look_image", json.dumps({"path": png_path, "question": "看啥"}),
+                           tools.ToolCtx(cwd=d, look_image=lambda p, q, m: tools.ToolRet(
+                               True, "%s|%s|%s" % (p, q, m))))
+        checks.append(("m32:look_image工具层(未启用指路/缺question拒/三参透传)",
+                       (not rL0.ok) and "未启用识图" in rL0.content
+                       and (not rL1.ok) and "缺 question" in rL1.content
+                       and rL2.ok and rL2.content == "%s|看啥|" % png_path, ""))
+
+        # ⑤' look_image 执行三路: 当前档视觉 / 点名解析 / 非视觉档指路(候选回喂两源)
+        fpV = FakeProvider([{"content": "图里是一只戴眼镜的猫"}])
+        fpV.vision = True
+        lpV = agent.AgentLoop(fpV, reg, instr.EventBus("v_m32v", []), sysprompt="v", cwd=d)
+        rV = lpV._look_image_one(png_path, "图里有什么动物?")
+        provW = RuleProvider([(lambda p: True, {"content": "vl看到了狗"})],
+                             name="qwen", model="qwen3-vl-plus")
+        provW.vision = True
+        lpW = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_m32w", []),
+                              sysprompt="v", cwd=d)
+        lpW.ctx.sub_provider_fn = lambda spec: provW
+        lpW.ctx.sub_allow_other = True
+        rW = lpW._look_image_one(png_path, "看一眼", "qwen/qwen3-vl-plus")
+        lpN = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_m32n", []),
+                              sysprompt="v", cwd=d)
+        rN1 = lpN._look_image_one(png_path, "看一眼", "qwen/qwen3-vl-plus")
+        lpN2 = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_m32n2", []),
+                               sysprompt="v", cwd=d)
+        rN2 = lpN2._look_image_one(png_path, "看一眼")
+        lpN2.ctx.sub_models = lambda: ["glm/glm-5.2", "qwen/qwen3-vl-plus"]
+        rN3 = lpN2._look_image_one(png_path, "看一眼")
+        lpN3 = agent.AgentLoop(RuleProvider([]), reg, instr.EventBus("v_m32n3", []),
+                               sysprompt="v", cwd=d)
+        lpN3.ctx.sub_vision_models = lambda: ["qwen/qwen3-vl-plus"]
+        rN4 = lpN3._look_image_one(png_path, "看一眼")
+        led_path = os.path.join(d, "ledger", "ledger.jsonl")
+        led = []
+        if os.path.isfile(led_path):
+            with open(led_path, encoding="utf-8") as f:
+                led = [json.loads(x) for x in f if x.strip()]
+        checks.append(("m32:look_image三路(视觉档直答/点名解析走对家/非视觉档拒)",
+                       rV.ok and "[识图]" in rV.content
+                       and "戴眼镜的猫" in rV.content
+                       and rW.ok and "模型=qwen/qwen3-vl-plus" in rW.content
+                       and "狗" in rW.content, ""))
+        checks.append(("m32:look_image非视觉档指路(无解析器拒/候选回喂两源)",
+                       (not rN1.ok) and "本环境不支持点名识图模型" in rN1.content
+                       and (not rN2.ok) and "不是视觉档" in rN2.content
+                       and (not rN3.ok) and "可用的视觉档: glm/glm-5.2" in rN3.content
+                       and (not rN4.ok) and "可用的视觉档: qwen/qwen3-vl-plus" in rN4.content
+                       and "glm" not in rN4.content, ""))
+        checks.append(("m32:look_image账本挂账(sub=look_image/模型/结论头)",
+                       any(e.get("sub") == "look_image" and e.get("ok")
+                           and e.get("model") == "fake/fake-model"
+                           and "动物" in str(e.get("task") or "")
+                           and "戴眼镜的猫" in str(e.get("result_head") or "")
+                           for e in led), str(len(led))))
+
+        # ⑥ 注册表与提示词: LOOK_IMAGE 入 BUILTIN / SPAWN 有 images / BASE_RULES 指路行
+        sp_imgs = ((reg.get("spawn") or {}).get("input_schema", {})
+                   .get("properties", {}).get("images") or {})
+        checks.append(("m32:注册表+提示词(LOOK_IMAGE入BUILTIN/SPAWN有images/指路行)",
+                       "look_image" in reg.tools
+                       and sp_imgs.get("type") == "array"
+                       and "look_image" in prompts_mod.BASE_RULES
+                       and "识图分身" in prompts_mod.BASE_RULES
+                       and "识图" in ((reg.get("look_image") or {})
+                                      .get("description", "")), ""))
+    finally:
+        if old_media is None:
+            os.environ.pop("AT_MEDIA_DIR", None)
+        else:
+            os.environ["AT_MEDIA_DIR"] = old_media
+        ledger_mod.LEDGER_DIR = old_led
+        agent.build_sub_sysprompt = old_sp
+        shutil.rmtree(d, ignore_errors=True)
+    return checks
+
+
 # ------ 存储守卫 / key 探测 self-check (M15) ------
 def secret_guard_selfcheck() -> list:
     """存 api 的地方 agent 不许碰(read/grep/write/edit 硬拒 + bash 文本扫描);
@@ -3855,6 +4074,12 @@ def main(argv):
 
     print("== 视觉层自检 (M15) ==")
     for name, ok, detail in vision_selfcheck():
+        print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
+        if not ok:
+            n_fail += 1
+
+    print("== 识图委派自检 (M32) ==")
+    for name, ok, detail in vision_delegate_selfcheck():
         print("%-4s %s %s" % ("PASS" if ok else "FAIL", name, detail if not ok else ""))
         if not ok:
             n_fail += 1

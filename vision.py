@@ -5,9 +5,12 @@
   api_messages  回填缝的"每次请求现造"发送视图(canonical messages 永不动):
                   视觉档 → 各 tool 块之后注入一条合成 user 图像消息
                   (两家官方文档只认 user 里的 image_url, tool 内嵌无文档支持);
-                  非视觉档 → 剥引用 + tool 文本尾注"已略过"。
+                  视觉档 → user 消息自带的 _images 直接并进该消息 content
+                  (M32 识图委派: spawn 带图 / look_image 的进图缝);
+                  非视觉档 → 剥引用 + tool 文本尾注"已略过" + user 消息同注记。
   scrub_images  红线 4(图像本体绝不进 trace/事件流): data URI → "media:<sha1>" 占位;
                   不改原件(send 用的仍是真的), 只复制含图的消息。
+  ref_from_path 本地图片文件 → 媒体池 ref(嗅 mime, sha1 去重); M32 识图入口。
   post_generation / fetch_url  图像生成 HTTP, 模块级可打桩(自检不联网)。
 
 大小闸: 单图 base64 > IMG_CAP_B64 不附(注记建议 crop=chat 缩小范围);
@@ -44,8 +47,9 @@ def api_messages(messages, capable):
     """canonical messages → 发送视图(浅拷贝列表; 原列表/原消息对象不动).
 
     capable(当前模型是视觉档) 时: 每个"连续 tool 块"收集其 _images, 块后注入一条
-    合成 user 图像消息 —— 保持 assistant(tool_calls)→tool×N→user(图) 结构合法。
-    非视觉档: 剥掉全部 _images, 有图的 tool 文本追加"已略过"尾注。"""
+    合成 user 图像消息 —— 保持 assistant(tool_calls)→tool×N→user(图) 结构合法;
+    user 消息自带的 _images(识图委派缝) 并进该消息自己的 content。
+    非视觉档: 剥掉全部 _images, 有图的 tool/user 文本追加"已略过"尾注。"""
     out = []
     block_refs = []                       # 当前 tool 块攒的图 ref(跨多条 tool 消息)
 
@@ -86,6 +90,29 @@ def api_messages(messages, capable):
             else:
                 m2["content"] = (m2.get("content") or "") + \
                     "\n(附图 %d 张, 当前模型不支持看图, 已略过)" % len(refs)
+        if role == "user" and refs:
+            if capable:                   # M32: 并进本消息 content(文本+图 parts)
+                base = m2.get("content")
+                parts = list(base) if isinstance(base, list) else \
+                    [{"type": "text", "text": base or ""}]
+                used = skipped = 0
+                for ref in refs:
+                    if used >= IMG_MAX_PER_TURN:
+                        skipped += 1
+                        continue
+                    uri = _data_uri(ref)
+                    if uri is None or len(uri) > IMG_CAP_B64:
+                        skipped += 1
+                        continue
+                    parts.append({"type": "image_url", "image_url": {"url": uri}})
+                    used += 1
+                if skipped:
+                    parts.append({"type": "text",
+                                  "text": "(%d 张超每轮张数或体积上限未附)" % skipped})
+                m2["content"] = parts
+            else:                         # 现状曾静默丢弃 → 必须让模型知道有图没给
+                m2["content"] = (m2.get("content") or "") + \
+                    "\n(这条消息带 %d 张图, 当前模型不支持看图, 已略过)" % len(refs)
         out.append(m2)
     if block_refs:
         flush()
@@ -181,6 +208,20 @@ def _sniff_mime(raw, fallback="image/png"):
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
     return fallback
+
+
+def ref_from_path(path):
+    """本地图片文件 → 媒体池 ref(嗅 mime; save_media 按内容 sha1 去重).
+    读不到/空文件返 None —— 调用方回喂人话错误。M32 识图入口(spawn 带图/look_image)."""
+    try:
+        with open(path or "", "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return instr.save_media(base64.b64encode(raw).decode("ascii"),
+                            _sniff_mime(raw))
 
 
 def run_image_gen(target, prompt, image_path=None):

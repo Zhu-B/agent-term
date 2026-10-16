@@ -38,7 +38,8 @@ class ToolCtx:
     def __init__(self, cwd, bus=None, abort=None, session=None, perms=None,
                  ask_user=None, platform=None, memory_overwrite=None,
                  spawn=None, sub=False, sub_provider_fn=None, sub_models=None,
-                 sub_allow_other=None, image_gen=None, hooks=None):
+                 sub_allow_other=None, image_gen=None, hooks=None,
+                 sub_vision_models=None, look_image=None):
         self.cwd = cwd
         self.bus = bus
         self.abort = abort
@@ -57,6 +58,11 @@ class ToolCtx:
                                        # 拒(回喂原因); 开时由模型自己按任务挑
         self.image_gen = image_gen   # M15: loop 注入绑方法 (prompt,image,model)->ToolRet;
                                      # None=本环境没配画图档(工具层报错指路)
+        self.sub_vision_models = sub_vision_models   # M32: 视觉档候选清单(list 或
+                                       # callable, 前端接线; look_image 报错回喂用, 没接
+                                       # 退回 sub_models 全清单)
+        self.look_image = look_image   # M32: loop 注入绑方法 (path,question,model)->ToolRet;
+                                       # None=未启用识图(工具层报错指路)
         self.hooks = hooks   # M26: {pre_tool,post_tool} 快照(bg 工具的 run 门复用)
         self.todos = []   # M5: todo 工具的会话内任务清单状态
 
@@ -1091,7 +1097,13 @@ def run_spawn(args, ctx):
         return ToolRet(False, "spawn: inherit 要是 0~40 的整数(带给分身的最近对话条数)")
     if not (0 <= inherit <= 40):
         return ToolRet(False, "spawn: inherit 范围 0~40")
-    return ctx.spawn(prompt, label, model, agent_type=agent_type, inherit=inherit)
+    images = args.get("images")            # M32: 识图分身 —— 图路径随任务进子对话
+    if images is not None:
+        if not isinstance(images, list) or not all(isinstance(x, str) for x in images):
+            return ToolRet(False, "spawn: images 要是字符串数组(本地图片文件路径)")
+        images = [p.strip() for p in images if str(p).strip()] or None
+    return ctx.spawn(prompt, label, model, agent_type=agent_type, inherit=inherit,
+                     images=images)
 
 
 SPAWN = {
@@ -1100,7 +1112,9 @@ SPAWN = {
         "派一个分身子代理去干活(多路探查/互相独立的子任务/多方交叉验证): 一条消息里发"
         "多个 spawn = 并行执行(最多 4 个), 每个分身的结论作为本工具的返回值回到你手里, "
         "由你汇总. 派活时把任务写清楚并说清要它带回什么结论(证据/路径/数字) —— 它看不到"
-        "你和用户的对话, 也不会中途问你. 简单任务别用(自己直接做更快)."),
+        "你和用户的对话, 也不会中途问你. 简单任务别用(自己直接做更快)."
+        "带 images = 识图分身: 图会直接喂给分身用的模型看, 须挑视觉档(「模型」页勾了"
+        "「能看图」的条目, 如 qwen-vl / glm-4v-plus) —— 一次最多 2 张."),
     "input_schema": {
         "type": "object",
         "properties": {
@@ -1118,11 +1132,56 @@ SPAWN = {
             "inherit": {"type": "integer",
                         "description": "可选: 带主对话最近 N 条(user/assistant)给分身当"
                                        "背景(0=不带, 默认; 一般不需要, 任务写自包含即可)"},
+            "images": {"type": "array", "items": {"type": "string"},
+                       "description": "可选: 本地图片文件路径(最多 2 张) —— 识图分身: "
+                                      "图喂给分身用的模型看, 须挑视觉档; 当前模型看不了"
+                                      "图时走这里"},
         },
         "required": ["prompt"],
     },
     "risk": "read",   # 起代理本身不碰文件; 分身内层各工具照吃同一个权限门(三键确认不变)
     "run": run_spawn,
+}
+
+
+# ------ Tool: look_image(识图单发; M32) ------
+def run_look_image(args, ctx):
+    """壳: 校验入参 → loop 侧解析视觉档并单轮调用(本地图→结论文字)."""
+    if ctx.look_image is None:
+        return ToolRet(False, "本环境未启用识图 —— 让用户在「模型」页给条目勾上"
+                              "「能看图」, 或换个环境跑.")
+    path = str(args.get("path") or "").strip()
+    if not path:
+        return ToolRet(False, "look_image: 缺 path(哪张图? 本地图片文件路径)")
+    question = str(args.get("question") or "").strip()
+    if not question:
+        return ToolRet(False, "look_image: 缺 question(要看什么? 写具体: 读哪块文字/"
+                              "数什么/对比什么)")
+    model = str(args.get("model") or "").strip()
+    return ctx.look_image(path, question, model)
+
+
+LOOK_IMAGE = {
+    "name": "look_image",
+    "description": (
+        "看一张本地图片, 回传文字结论(单次视觉调用, 不带工具不多轮): 适合读截图文字/"
+        "看图表/认界面元素这类一眼活. 复杂活(看完图还要查文件/多轮追问/对比多图)改用 "
+        "spawn 带 images 派识图分身. path 传本地图片路径(截图/用户拖进来的图); 当前模型"
+        "不是视觉档时点名 model=视觉档(家/型号), 或改走 spawn."),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "本地图片文件路径"},
+            "question": {"type": "string",
+                         "description": "要看什么(写具体: 读哪块文字/数什么/对比什么)"},
+            "model": {"type": "string",
+                      "description": "可选: 点名视觉档模型(家/型号); 当前模型是视觉档"
+                                     "可省略; 受「分身用非当前模型」开关管"},
+        },
+        "required": ["path", "question"],
+    },
+    "risk": "read",   # 只读一张图+一次推理; 跨模型花钱留账本(M19)
+    "run": run_look_image,
 }
 
 
@@ -1732,7 +1791,7 @@ NOTEBOOK = {
 
 
 BUILTIN = [BASH, READ, WRITE, EDIT, GREP, GLOB, TODO, MEMORY, MEMORY_WRITE, ASK_USER,
-           PLATFORM, SPAWN, IMAGE_GEN, SKILL, LEDGER, LEDGER_SCORE,
+           PLATFORM, SPAWN, LOOK_IMAGE, IMAGE_GEN, SKILL, LEDGER, LEDGER_SCORE,
            WEB_FETCH, WEB_SEARCH, PLAN_SUBMIT, BG, SCHEDULE, NOTEBOOK]
 
 

@@ -1,0 +1,7 @@
+{"type": "setup", "files": {"pic.png": "fakepngbytes"}}
+{"type": "vision"}
+{"type": "prompt", "text": "用 look_image 看看 pic.png 里画了什么"}
+{"type": "step", "message": {"content": "", "tool_calls": [{"id": "l1", "type": "function", "function": {"name": "look_image", "arguments": "{\"path\": \"pic.png\", \"question\": \"图里画了什么\"}"}}]}}
+{"type": "step", "message": {"content": "图里是一只橘猫"}}
+{"type": "step", "message": {"content": "图里是一只橘猫."}}
+{"type": "expect", "iterations": 2, "tool_calls": 1, "tool_oks": [true], "final_contains": "橘猫"}

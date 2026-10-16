@@ -3121,8 +3121,8 @@ def main():
         app23 = AgentApp(fp23, cwd=BASE, quiet=True,
                          perms=perms_mod.Perms(ask_fn=None, auto="allow", rules={}))
         pan23 = fe.SessionPanel(tk.Frame(root23), app23)
-        if pan23.btn_readonly.cget("text") != "只读":
-            print("PANEL SMOKE FAIL(23) 只读胶囊初始文案")
+        if pan23.btn_readonly.cget("text") != "○ 只读":
+            print("PANEL SMOKE FAIL(23) 只读胶囊初始文案(M32 起建窗即 ○)")
             return 1
         pan23._toggle_readonly()
         if (app23.perms.mode != "readonly"
@@ -3173,8 +3173,8 @@ def main():
         app24 = AgentApp(fp24, cwd=BASE, quiet=True,
                          perms=perms_mod.Perms(ask_fn=None, auto="deny", rules={}))
         pan24 = fe.SessionPanel(tk.Frame(root24), app24)
-        if pan24.btn_plan.cget("text") != "计划":
-            print("PANEL SMOKE FAIL(24) 计划胶囊初始文案")
+        if pan24.btn_plan.cget("text") != "○ 计划":
+            print("PANEL SMOKE FAIL(24) 计划胶囊初始文案(M32 起建窗即 ○)")
             return 1
         pan24._toggle_plan()
         if (app24.perms.mode != "plan" or pan24.btn_plan.cget("text") != "● 计划"):
@@ -3342,7 +3342,136 @@ def main():
     finally:
         root31.destroy()
 
-    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务+真拖拽可选依赖)")
+    # ---- 32) M32 识图委派: 三胶囊建窗即 ○ 样式 + look_image 绑定/进注册表 ----
+    root32 = tk.Tk()
+    root32.withdraw()
+    try:
+        fp32 = _verify.FakeProvider([{"content": "ok"}])
+        app32 = AgentApp(fp32, cwd=BASE, quiet=True,
+                         perms=perms_mod.Perms(ask_fn=None, auto="deny", rules={}))
+        pan32 = fe.SessionPanel(tk.Frame(root32), app32)
+        # 胶囊初始即 ○(bug 修): §23/§24 已断只读/计划, 这里补全放行
+        if pan32.btn_allow.cget("text") != "○ 本会话全放行":
+            print("PANEL SMOKE FAIL(32) 全放行胶囊初始文案(M32 起建窗即 ○): %r"
+                  % pan32.btn_allow.cget("text"))
+            return 1
+        # look_image: loop 绑定(工具可派) + 进 BUILTIN 清单
+        if app32.loop.ctx.look_image is None:
+            print("PANEL SMOKE FAIL(32) ctx.look_image 未绑定")
+            return 1
+        import tools as tools32
+        if "look_image" not in [t["name"] for t in tools32.BUILTIN]:
+            print("PANEL SMOKE FAIL(32) look_image 不在 BUILTIN")
+            return 1
+        r32 = app32.loop.registry.get("look_image")
+        if (r32 or {}).get("risk") != "read":
+            print("PANEL SMOKE FAIL(32) look_image 注册表缺失或 risk 不对")
+            return 1
+    finally:
+        root32.destroy()
+
+    # ---- 33) M32.1 滚轮治理: 设置页挂 ScrollFrame + bind_all 不顶别家(组装厂失灵根) ----
+    import argparse as ap33
+    import provider as pm33
+    pm33.fetch_models = lambda p, timeout=30: ["m1"]      # 打桩: 不联网
+    k_old33 = pm33.KEY_STORE
+    pm33.KEY_STORE = os.path.join(tempfile.mkdtemp(prefix="at_smoke_k33_"),
+                                  "keys.json")
+    prov33 = {"fake": pm33.Provider("fake", {"base_url": "http://x.invalid",
+                                             "model": "m0", "key_env": "FAKE_API_KEY"})}
+    prov33["fake"].key = "sk-t"
+    prov33["fake"].available = True
+    args33 = ap_mod.Namespace(cwd=BASE, yes=False, provider=None, model=None,
+                              effort=None, temperature=None, top_p=None,
+                              max_tokens=None, knob=None, resume=False, page=None)
+    s_path33 = pm33.SETTINGS_STORE
+    s_ex33 = os.path.exists(s_path33)
+    s_bak33 = open(s_path33, encoding="utf-8").read() if s_ex33 else None
+
+    class _Ev33Wheel:
+        delta = -120
+        x_root = 0
+        y_root = 0
+
+    root33 = tk.Tk()
+    root33.geometry("1160x800")
+    try:
+        shell33 = fe.AppShell(root33, prov33, args33)
+
+        def pump33(n=20):
+            for _ in range(n):
+                root33.update_idletasks()
+                root33.update()
+                time.sleep(0.02)
+
+        pump33()
+        # ① 设置页挂进 ScrollFrame(窗小=滚动条+滚轮), 内容真在 inner 里
+        shell33.show("settings")
+        pump33(10)
+        fr33 = shell33.frames["settings"]
+        if (not isinstance(fr33, fe.ScrollFrame)
+                or getattr(fr33, "panel", None) is None
+                or not fr33.inner.winfo_children()):
+            print("PANEL SMOKE FAIL(33) 设置页未挂 ScrollFrame/内容没进 inner")
+            return 1
+        # ② 修复主锚: 进模型页重建 ScrollFrame 后, 组装厂的滚轮绑定还在
+        #    (修复前: 不带 add 的 bind_all 把整条 <MouseWheel> 顶掉, 组装厂失灵)
+        shell33.show("factory")
+        pump33(10)
+        ed33 = shell33.frames["factory"].editor
+        shell33.show("models")
+        pump33(10)
+        shell33.show("models")            # 再重建一次: 也不累积
+        pump33(10)
+        n_bind33 = len([s for s in
+                        (root33.tk.eval("bind all <MouseWheel>") or "").splitlines()
+                        if s.strip()])
+        if n_bind33 != 2:                 # 组装厂一条 + ScrollFrame 分发一条
+            print("PANEL SMOKE FAIL(33) 全局滚轮绑定数=%d(应为2: 组装厂+分发; "
+                  "修复前模型页重建会把组装厂顶掉)" % n_bind33)
+            return 1
+        # ③ 滚轮行为(直调真处理器, 桩只钉几何: 冒烟无真指针事件; 键盘实况同理)
+        tk.Frame(fr33.inner, height=1500, bg=fe.C["bg"]).pack()   # 撑高确保可滚
+        pump33(5)
+        fr33.winfo_ismapped = lambda: True
+        fr33.winfo_containing = lambda x, y: fr33.inner
+        y033 = fr33.canvas.yview()
+        fe.ScrollFrame._dispatch_wheel(_Ev33Wheel())
+        if fr33.canvas.yview() == y033:
+            print("PANEL SMOKE FAIL(33) 滚轮分发没滚动设置页")
+            return 1
+        # ④ 组装厂画布同法: 进过模型页后滚轮仍滚画布(失灵复现路)
+        ed33._mods = lambda e: (False, False)
+        ed33.cv.winfo_containing = lambda x, y: ed33.cv
+        y033b = ed33.cv.yview()
+        ed33._wheel(_Ev33Wheel())
+        if ed33.cv.yview() == y033b:
+            print("PANEL SMOKE FAIL(33) 进过模型页后组装厂滚轮失灵(绑定被顶掉)")
+            return 1
+        # ⑤ 分发惰性清死件: 造一个销毁掉, 分发一轮后 _live 全活
+        extra33 = fe.ScrollFrame(root33)
+        extra33.destroy()
+        fe.ScrollFrame._dispatch_wheel(_Ev33Wheel())
+        bad33 = []
+        for sf in fe.ScrollFrame._live:
+            try:
+                if not sf.winfo_exists():
+                    bad33.append(sf)
+            except Exception:
+                bad33.append(sf)
+        if bad33:
+            print("PANEL SMOKE FAIL(33) 分发没清死件: %d 个" % len(bad33))
+            return 1
+    finally:
+        if s_ex33:
+            with open(s_path33, "w", encoding="utf-8") as f33:
+                f33.write(s_bak33)
+        elif os.path.exists(s_path33):
+            os.remove(s_path33)
+        pm33.KEY_STORE = k_old33
+        root33.destroy()
+
+    print("PANEL SMOKE PASS (渲染+询问流+全放行执行+key库+多key槽+chips治理+ask_user卡+platform直控+记忆合并/撞车/不覆盖行+覆盖撤回键+读卡确认+覆盖策略设置+模型发现闭环+记忆卡+语音设置+智能组装抽屉+客制化与回滚+客制化agent+分身spawn/子代理卡+Mac按钮平替shim+视觉能力勾选/缩略图/key发送门+自动继续/弹卡状态/卡即已读+技能包页+忆库合并+流水线体检真跑删除+分包账本页+图示四类与导出+私有评分隐私+权限规则/只读胶囊+计划模式+后台任务通知+定时任务+真拖拽可选依赖+识图委派/胶囊初始○+滚轮治理/设置页滚动)")
     return 0
 
 

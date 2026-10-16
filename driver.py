@@ -40,7 +40,8 @@ class AgentApp:
                  stream=False, auto_memory=False, sysprompt_extra=None,
                  ask_user=None, platform=None, memory_level="standard",
                  memory_overwrite=None, sub_provider_fn=None, sub_models=None,
-                 sub_allow_other=None, image_gen=None, hooks=None):
+                 sub_allow_other=None, image_gen=None, hooks=None,
+                 sub_vision_models=None):
         self.provider = provider
         self.hooks = hooks   # M25: 工具前后钩子快照(前端/REPL 注入; None=不挂)
         self.cwd = cwd or os.getcwd()
@@ -62,6 +63,7 @@ class AgentApp:
         self.sub_models = sub_models   # 可调用清单(list/callable)——spawn 报错回喂候选
         self.sub_allow_other = sub_allow_other   # 设置页「分身允许用非当前模型」(bool/callable)
         self.image_gen = image_gen   # M15: 画图档解析器 spec->{base_url,key,model}(前端注入)
+        self.sub_vision_models = sub_vision_models   # M32: 视觉档候选清单(look_image 回喂用)
         self.mcp = []
         self._start(resume=resume, mode=mode)
 
@@ -96,7 +98,8 @@ class AgentApp:
                                     sub_models=self.sub_models,
                                     sub_allow_other=self.sub_allow_other,
                                     image_gen=self.image_gen,
-                                    hooks=self.hooks)
+                                    hooks=self.hooks,
+                                    sub_vision_models=self.sub_vision_models)
 
     def _base_sinks(self):
         sinks = [instr.raw_store_sink(), instr.jsonl_sink(self.trace_path)]

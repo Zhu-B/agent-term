@@ -175,7 +175,7 @@ class AgentLoop:
                  todos=None, stream=False, auto_memory=False, ask_user=None,
                  platform=None, memory_level="standard", memory_overwrite=None,
                  sub_provider_fn=None, sub_models=None, sub_allow_other=None,
-                 image_gen=None, hooks=None):
+                 image_gen=None, hooks=None, sub_vision_models=None):
         self.provider = provider
         self.registry = registry
         self.bus = bus
@@ -192,9 +192,11 @@ class AgentLoop:
                                  bus=bus, session=session, ask_user=ask_user,
                                  platform=platform, memory_overwrite=memory_overwrite,
                                  sub_provider_fn=sub_provider_fn, sub_models=sub_models,
-                                 sub_allow_other=sub_allow_other, hooks=hooks)
+                                 sub_allow_other=sub_allow_other, hooks=hooks,
+                                 sub_vision_models=sub_vision_models)
         self.ctx.spawn = self._spawn_one   # M14: 循环自己实现分身(工具层不知道 loop)
         self.set_image_gen(image_gen)      # M15: 画图解析器(前端注入); 绑方法挂进 ctx
+        self.ctx.look_image = self._look_image_one   # M32: 识图单发(本地图→视觉档模型)
         # M14 分身状态: seq/children 带锁(并行段多线程写); registry 视图与 AGENT.md 惰性一次
         self._sub_seq = 0
         self._sub_lock = threading.Lock()
@@ -228,7 +230,7 @@ class AgentLoop:
                 pass  # transcript 落盘失败不伤主流程
 
     # ------ Main loop ------
-    def run_turn(self, user_text):
+    def run_turn(self, user_text, images=None):
         # 中断旗只该管当轮: 开工复位 —— 否则中断过一次后本窗每轮都在循环头瞬间判
         # aborted(先于本功能就存在的病, 2026-10-13 修; ask/platform 的等待逃生口也吃它)
         self.abort.stop = False
@@ -238,7 +240,10 @@ class AgentLoop:
             self.bus.emit("auto_compact", stats=stats,
                           note=err or "auto compacted before turn")
 
-        self._append({"role": "user", "content": user_text})
+        msg = {"role": "user", "content": user_text}
+        if images:
+            msg["_images"] = list(images)   # M32: 识图委派进图缝(api_messages 按视觉档喂)
+        self._append(msg)
         self.bus.emit("turn_start", user_text=user_text)
 
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -669,17 +674,33 @@ class AgentLoop:
                 pass
 
     # ------ M14: 分身(子代理) ------
-    def _spawn_one(self, prompt, label="", model="", agent_type="general", inherit=0):
+    def _spawn_one(self, prompt, label="", model="", agent_type="general", inherit=0,
+                   images=None):
         """派一个分身子代理跑任务, 结论以 ToolRet 回给父模型. exec 在段线程里
         (见 _run_segment)—— 单条 spawn 也走线程, 父线程才能轮询中断.
         M28: agent_type=explore → 只读探查视图(无 write/edit)+只读系统词;
-        inherit=N → 主对话最近 N 条 user/assistant 以 system 注记带给分身当背景."""
+        inherit=N → 主对话最近 N 条 user/assistant 以 system 注记带给分身当背景;
+        M32: images=[本地图路径] → 识图分身(图随任务进子对话, 须挑视觉档模型)."""
         if self.ctx.sub:
             return tools.ToolRet(False, "分身不能再派分身(深度上限 1 层) —— 自己把活干完.")
         if self.abort.stop:
             return tools.ToolRet(False, "父代理已中断, 分身未启动.")
         explore = agent_type == "explore"
         prompt = prompt.strip()[:SUB_PROMPT_CAP]
+        img_refs = []                            # M32: 识图分身 —— 图随任务进子对话
+        if images:
+            if len(images) > vision_mod.IMG_MAX_PER_TURN:
+                return tools.ToolRet(
+                    False, "spawn: 一次最多带 %d 张图 —— 多图就多派几个分身, 各看各的"
+                           "图各写各的结论, 你来汇总." % vision_mod.IMG_MAX_PER_TURN)
+            for p in images:
+                ref = vision_mod.ref_from_path(tools._resolve(self.ctx, str(p)))
+                if ref is None:
+                    return tools.ToolRet(
+                        False, "spawn: 读不到图片文件 %r —— 检查路径(相对路径相对当前"
+                               "工作目录; 截图/用户拖进来的图都是路径)." % p)
+                img_refs.append(ref)
+            label = label or "识图"
         prov, who = self.provider, "%s/%s" % (self.provider.name, self.provider.model)
         if model:
             fn = self.ctx.sub_provider_fn
@@ -755,7 +776,7 @@ class AgentLoop:
             self._sub_children[sid] = child
         t0 = time.time()                          # M19: 分包墙钟(账本用)
         try:
-            s = child.run_turn(prompt)
+            s = child.run_turn(prompt, images=img_refs or None)
         except Exception as ex:
             return tools.ToolRet(False, "分身崩了: %s: %s" % (type(ex).__name__, ex))
         finally:
@@ -794,6 +815,9 @@ class AgentLoop:
             head += " · 出错: %s" % str(s.error)[:120]
         if s.aborted:
             head += " · 被中断"
+        if img_refs and not getattr(prov, "vision", False):
+            head += (" · ⚠ 带图但该型号没勾「能看图」, 图没喂进去 —— 重派时点名视觉档"
+                     "模型(「模型」页勾了「能看图」的条目)")
         text = head + "\n—— 分身结论 ——\n" + (body or "(分身没有给出结论)")
         return tools.ToolRet(ok, text[:SUB_RESULT_CAP], truncated=len(text) > SUB_RESULT_CAP)
 
@@ -855,6 +879,114 @@ class AgentLoop:
                               for r in (getattr(ret, "images", None) or [])],
                       err="" if ret.ok else str(ret.content)[:200])
         return ret
+
+    # ------ M32: 识图单发(look_image) ------
+    def _vision_candidates(self):
+        """视觉档候选清单: 前端接线 sub_vision_models(只列勾了「能看图」的条目名);
+        没接(TUI/分身)退回 sub_models 全清单 —— 有名字可试总比空着强."""
+        src = getattr(self.ctx, "sub_vision_models", None)
+        try:
+            names = list(src() if callable(src) else src) if src else []
+        except Exception:
+            names = []
+        if names:
+            return names
+        sm = self.ctx.sub_models
+        try:
+            return list(sm() if callable(sm) else sm) if sm else []
+        except Exception:
+            return []
+
+    def _look_image_one(self, path, question, model=""):
+        """look_image 工具的执行: 本地图片 → 媒体池 ref → 单轮视觉调用(不带工具)
+        回传文字结论. 点名模型走分身解析器(同一道 sub_allow_other 门); 不点名用当前
+        档(须视觉档). M19 账本照挂 —— 跨模型花钱得留客观账."""
+        if self.abort.stop:
+            return tools.ToolRet(False, "父代理已中断, 识图未启动.")
+        ref = vision_mod.ref_from_path(tools._resolve(self.ctx, str(path or "")))
+        if ref is None:
+            return tools.ToolRet(
+                False, "look_image: 读不到图片文件 %r —— 检查路径(相对路径相对当前"
+                       "工作目录; 截图/用户拖进来的图都是路径)." % path)
+        prov, who = self.provider, "%s/%s" % (self.provider.name, self.provider.model)
+        if model:
+            fn = self.ctx.sub_provider_fn
+            if fn is None:
+                return tools.ToolRet(
+                    False, "look_image: 本环境不支持点名识图模型(%r) —— 省略 model: 当前"
+                           "模型是视觉档就直接用它; 或到前端聊天窗里跑." % model)
+            allow = self.ctx.sub_allow_other      # 与 spawn 同一道门(live callable)
+            try:
+                allow = bool(allow() if callable(allow) else allow)
+            except Exception:
+                allow = False
+            if not allow:
+                return tools.ToolRet(
+                    False, "look_image: 点名别的模型须先开 设置→分身「允许用非当前模型」"
+                           "(与分身同一道开关) —— 省略 model 则用当前模型(须视觉档).")
+            try:
+                prov2 = fn(model)
+            except Exception:
+                prov2 = None
+            if prov2 is None:                     # 点名了却解析不到: 回喂视觉档候选自纠
+                names = self._vision_candidates()
+                tail = ("可用的视觉档: " + ", ".join(names[:20])) if names else \
+                    "先让用户在「模型」页勾选「能看图」的条目"
+                return tools.ToolRet(
+                    False, "look_image: 清单里没有可用的 %r(写法=家/型号, 如 "
+                           "qwen/qwen3-vl-plus) —— %s." % (model, tail))
+            prov, who = prov2, model
+        elif not getattr(self.provider, "vision", False):
+            names = self._vision_candidates()
+            tail = ("可用的视觉档: " + ", ".join(names[:20])) if names else \
+                "让用户在「模型」页给条目勾上「能看图」"
+            return tools.ToolRet(
+                False, "look_image: 当前模型不是视觉档(没勾「能看图」), 图喂不进去 —— "
+                       "① spawn 带图派识图分身并点名视觉档 ② 换当前模型为视觉档. %s."
+                       % tail)
+        t0 = time.time()
+        looker = AgentLoop(
+            prov, tools.build_registry(tools=[]), SubBusProxy(self.bus, "look", "识图"),
+            sysprompt="你是识图助手: 用户给一张图和一个问题, 只依据图与问题作答, 直接给"
+                      "结论(关键细节别漏, 不确定就说不确定).",
+            max_iters=2, cwd=self.ctx.cwd, session=None,   # 不落 transcript, 不带工具
+            perms=self.perms, knobs=self.knobs, stream=False, auto_memory=False,
+            ask_user=None, platform=None, hooks=self.hooks)
+        try:
+            s = looker.run_turn(question or "描述这张图的内容.", images=[ref])
+        except Exception as ex:
+            return tools.ToolRet(False, "look_image: 识图调用崩了: %s: %s"
+                                       % (type(ex).__name__, ex))
+        with self._sub_lock:                      # 账目并回本轮(同分身口径)
+            for k in self._sub_usage:
+                self._sub_usage[k] += (s.usage_total or {}).get(k, 0) or 0
+        ok = not s.aborted and not s.error
+        body = (s.final_text or "").strip()
+        try:                                      # M19: 跨模型花钱留客观账(失败静默)
+            import ledger as ledger_mod
+            ledger_mod.append({
+                "ts": t0,
+                "sid": (self.session.sid if self.session is not None
+                        else getattr(self.bus, "session", "")),
+                "parent": "%s/%s" % (self.provider.name, self.provider.model),
+                "sub": "look_image", "model": who,
+                "task": (question or "")[:ledger_mod.TASK_HEAD],
+                "ok": ok,
+                "tokens": {"prompt_tokens": s.usage_total.get("prompt_tokens", 0),
+                           "completion_tokens": s.usage_total.get("completion_tokens", 0),
+                           "total_tokens": s.usage_total.get("total_tokens", 0)},
+                "wall_s": round(time.time() - t0, 2),
+                "result_head": body[:ledger_mod.RESULT_HEAD]})
+        except Exception:
+            pass
+        # 头行不带墙钟(账本里有): trace 走 golden 逐字节 diff, 时间量会炸回归
+        head = "[识图] 模型=%s · in %s/out %s tokens" % (
+            who, s.usage_total.get("prompt_tokens", 0),
+            s.usage_total.get("completion_tokens", 0))
+        if s.error:
+            head += " · 出错: %s" % str(s.error)[:120]
+        text = head + "\n—— 识图结论 ——\n" + (body or "(没有得出结论)")
+        return tools.ToolRet(ok, text[:SUB_RESULT_CAP], truncated=len(text) > SUB_RESULT_CAP)
 
     def _gate_and_dispatch(self, name, args_raw):
         """M2 权限门: 过门才执行; 拒绝不是异常 —— 拒绝消息作为 error ToolRet 回喂模型自纠."""

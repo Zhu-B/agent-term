@@ -127,3 +127,16 @@
 - 对策: `SetWindowPos(HWND_TOPMOST)` → `SetWindowPos(HWND_NOTOPMOST)` 落回常规层最顶;
   短命弹窗干脆真 `-topmost`.
 - 出处: desktop-workbench(2026-10-08).
+
+### A17 bind_all 全局滚轮: 不带 add 的二次注册会把别家的绑定静默顶掉
+
+- 现象: 组装厂画布滚轮"有点失灵" —— 刚打开好用, 进过模型页/语音页再回来就死了
+  (页面常驻不重建, 不会再绑).
+- 根因: 两处 `bind_all("<MouseWheel>")` —— 组装厂带 `add="+"` 追加, ScrollFrame
+  **不带 add**; Tk 的绑定表里同一 tag+序列只存一份脚本列表, 不带 add 的 bind
+  整条替换 —— 模型页每次进都重建 ScrollFrame, 重建即把组装厂的滚轮抹掉.
+- 判据: `root.tk.eval("bind all <MouseWheel>")` 的行数比预期少(每行一条脚本).
+- 对策: 全局序列(bind_all)一律 `add="+"`, 且**一个类只注册一条分发**(类级
+  dispatch + 活实例表, 重建不累积, 分发时惰性清死件); 旗标挂各自根(多 Tk 根
+  =多解释器, 各绑各的). 冒烟锚: 页面重建后数全局绑定条数不变.
+- 出处: agent-term M32.1(2026-10-16), 设置页加滚动条时顺藤摸出组装厂失灵根.
